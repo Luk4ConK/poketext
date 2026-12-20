@@ -1,0 +1,677 @@
+{
+  "db_path": "C:\\Users\\pluka\\.t3\\projects\\poketext\\data\\poketext.db",
+  "deals_per_match": 40,
+  "experiments": [
+    {
+      "opponent": "calling_station",
+      "villain_id": "CallingStation_Baseline",
+      "arm_a_gto": {
+        "hero_name": "Poketext_GTO_Pure",
+        "villain_name": "CallingStation_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": -324.628,
+          "std_bb_per_100": 219.54,
+          "se_bb_per_100": 245.453,
+          "ci95_low": -805.708,
+          "ci95_high": 156.451
+        },
+        "all_in_ev": {
+          "bb_per_100": -246.276,
+          "std_bb_per_100": 194.308,
+          "se_bb_per_100": 217.242,
+          "ci95_low": -672.064,
+          "ci95_high": 179.511
+        },
+        "duplicate_paired": {
+          "bb_per_100": -324.628,
+          "std_bb_per_100": 191.246,
+          "se_bb_per_100": 213.82,
+          "ci95_low": -743.707,
+          "ci95_high": 94.451
+        },
+        "aivat": {
+          "bb_per_100": -200.927,
+          "std_bb_per_100": 176.715,
+          "se_bb_per_100": 197.574,
+          "ci95_low": -588.164,
+          "ci95_high": 186.311
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": -200.927,
+          "std_bb_per_100": 152.48,
+          "se_bb_per_100": 170.478,
+          "ci95_low": -535.057,
+          "ci95_high": 133.203
+        },
+        "variance_reduction_aivat_vs_raw": 1.543,
+        "variance_reduction_dup_vs_raw": 1.318,
+        "latency_p50_ms": 65.697,
+        "latency_p95_ms": 236.668,
+        "tier_usage": {
+          "preflop_lookup": 77,
+          "flop_depth_limited_dcfr": 65,
+          "turn_depth_limited_dcfr": 61,
+          "dcfr_river_solver": 43
+        },
+        "ev_by_final_street": {
+          "preflop": -28.689,
+          "river": -52.308,
+          "turn": -1096.627,
+          "flop": -33.438
+        },
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 65
+      },
+      "arm_b_rnr": {
+        "hero_name": "Poketext_Adaptive_RNR",
+        "villain_name": "CallingStation_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": -336.566,
+          "std_bb_per_100": 219.136,
+          "se_bb_per_100": 245.001,
+          "ci95_low": -816.759,
+          "ci95_high": 143.627
+        },
+        "all_in_ev": {
+          "bb_per_100": -258.214,
+          "std_bb_per_100": 193.899,
+          "se_bb_per_100": 216.786,
+          "ci95_low": -683.107,
+          "ci95_high": 166.679
+        },
+        "duplicate_paired": {
+          "bb_per_100": -336.566,
+          "std_bb_per_100": 190.665,
+          "se_bb_per_100": 213.17,
+          "ci95_low": -754.372,
+          "ci95_high": 81.24
+        },
+        "aivat": {
+          "bb_per_100": -212.082,
+          "std_bb_per_100": 176.371,
+          "se_bb_per_100": 197.189,
+          "ci95_low": -598.565,
+          "ci95_high": 174.401
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": -212.082,
+          "std_bb_per_100": 151.994,
+          "se_bb_per_100": 169.935,
+          "ci95_low": -545.148,
+          "ci95_high": 120.984
+        },
+        "variance_reduction_aivat_vs_raw": 1.544,
+        "variance_reduction_dup_vs_raw": 1.321,
+        "latency_p50_ms": 63.849,
+        "latency_p95_ms": 223.674,
+        "tier_usage": {
+          "preflop_lookup": 77,
+          "flop_depth_limited_dcfr": 65,
+          "turn_depth_limited_dcfr": 61,
+          "dcfr_river_solver": 43
+        },
+        "ev_by_final_street": {
+          "preflop": -28.689,
+          "river": -74.619,
+          "turn": -1096.627,
+          "flop": -33.438
+        },
+        "rnr_activations": 86,
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 65
+      },
+      "detected_archetype": "Loose_Passive",
+      "archetype_probs": {
+        "GTO_Reg": 0.0,
+        "TAG": 0.0,
+        "LAG": 0.0,
+        "Nit": 0.0,
+        "Loose_Passive": 1.0,
+        "Maniac": 0.0
+      },
+      "drift_alert": null,
+      "rnr_activations": 86
+    },
+    {
+      "opponent": "nit",
+      "villain_id": "Nit_Baseline",
+      "arm_a_gto": {
+        "hero_name": "Poketext_GTO_Pure",
+        "villain_name": "Nit_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": -166.045,
+          "std_bb_per_100": 115.583,
+          "se_bb_per_100": 129.226,
+          "ci95_low": -419.323,
+          "ci95_high": 87.233
+        },
+        "all_in_ev": {
+          "bb_per_100": -138.062,
+          "std_bb_per_100": 91.72,
+          "se_bb_per_100": 102.546,
+          "ci95_low": -339.049,
+          "ci95_high": 62.925
+        },
+        "duplicate_paired": {
+          "bb_per_100": -166.045,
+          "std_bb_per_100": 113.976,
+          "se_bb_per_100": 127.429,
+          "ci95_low": -415.802,
+          "ci95_high": 83.712
+        },
+        "aivat": {
+          "bb_per_100": -104.261,
+          "std_bb_per_100": 86.475,
+          "se_bb_per_100": 96.682,
+          "ci95_low": -293.754,
+          "ci95_high": 85.232
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": -104.261,
+          "std_bb_per_100": 85.714,
+          "se_bb_per_100": 95.831,
+          "ci95_low": -292.087,
+          "ci95_high": 83.565
+        },
+        "variance_reduction_aivat_vs_raw": 1.787,
+        "variance_reduction_dup_vs_raw": 1.028,
+        "latency_p50_ms": 0.106,
+        "latency_p95_ms": 201.6,
+        "tier_usage": {
+          "preflop_lookup": 52,
+          "flop_depth_limited_dcfr": 19,
+          "turn_depth_limited_dcfr": 8,
+          "dcfr_river_solver": 4
+        },
+        "ev_by_final_street": {
+          "preflop": 28.69,
+          "river": -2126.942,
+          "flop": -337.742,
+          "turn": -152.744
+        },
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 19
+      },
+      "arm_b_rnr": {
+        "hero_name": "Poketext_Adaptive_RNR",
+        "villain_name": "Nit_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": -166.045,
+          "std_bb_per_100": 115.583,
+          "se_bb_per_100": 129.226,
+          "ci95_low": -419.323,
+          "ci95_high": 87.233
+        },
+        "all_in_ev": {
+          "bb_per_100": -138.062,
+          "std_bb_per_100": 91.72,
+          "se_bb_per_100": 102.546,
+          "ci95_low": -339.049,
+          "ci95_high": 62.925
+        },
+        "duplicate_paired": {
+          "bb_per_100": -166.045,
+          "std_bb_per_100": 113.976,
+          "se_bb_per_100": 127.429,
+          "ci95_low": -415.802,
+          "ci95_high": 83.712
+        },
+        "aivat": {
+          "bb_per_100": -104.261,
+          "std_bb_per_100": 86.475,
+          "se_bb_per_100": 96.682,
+          "ci95_low": -293.754,
+          "ci95_high": 85.232
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": -104.261,
+          "std_bb_per_100": 85.714,
+          "se_bb_per_100": 95.831,
+          "ci95_low": -292.087,
+          "ci95_high": 83.565
+        },
+        "variance_reduction_aivat_vs_raw": 1.787,
+        "variance_reduction_dup_vs_raw": 1.028,
+        "latency_p50_ms": 1.238,
+        "latency_p95_ms": 163.878,
+        "tier_usage": {
+          "preflop_lookup": 52,
+          "flop_depth_limited_dcfr": 19,
+          "turn_depth_limited_dcfr": 8,
+          "dcfr_river_solver": 4
+        },
+        "ev_by_final_street": {
+          "preflop": 28.69,
+          "river": -2126.942,
+          "flop": -337.742,
+          "turn": -152.744
+        },
+        "rnr_activations": 0,
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 19
+      },
+      "detected_archetype": "TAG",
+      "archetype_probs": {
+        "GTO_Reg": 0.257115,
+        "TAG": 0.653049,
+        "LAG": 0.007277,
+        "Nit": 0.082559,
+        "Loose_Passive": 0.0,
+        "Maniac": 0.0
+      },
+      "drift_alert": null,
+      "rnr_activations": 0
+    },
+    {
+      "opponent": "lag",
+      "villain_id": "LAG_Baseline",
+      "arm_a_gto": {
+        "hero_name": "Poketext_GTO_Pure",
+        "villain_name": "LAG_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 467.709,
+          "std_bb_per_100": 193.744,
+          "se_bb_per_100": 216.612,
+          "ci95_low": 43.157,
+          "ci95_high": 892.262
+        },
+        "all_in_ev": {
+          "bb_per_100": 397.006,
+          "std_bb_per_100": 162.363,
+          "se_bb_per_100": 181.527,
+          "ci95_low": 41.219,
+          "ci95_high": 752.792
+        },
+        "duplicate_paired": {
+          "bb_per_100": 467.709,
+          "std_bb_per_100": 184.437,
+          "se_bb_per_100": 206.207,
+          "ci95_low": 63.55,
+          "ci95_high": 871.868
+        },
+        "aivat": {
+          "bb_per_100": 348.975,
+          "std_bb_per_100": 144.54,
+          "se_bb_per_100": 161.601,
+          "ci95_low": 32.243,
+          "ci95_high": 665.707
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 348.975,
+          "std_bb_per_100": 137.622,
+          "se_bb_per_100": 153.866,
+          "ci95_low": 47.403,
+          "ci95_high": 650.547
+        },
+        "variance_reduction_aivat_vs_raw": 1.797,
+        "variance_reduction_dup_vs_raw": 1.103,
+        "latency_p50_ms": 34.426,
+        "latency_p95_ms": 223.398,
+        "tier_usage": {
+          "preflop_lookup": 83,
+          "flop_depth_limited_dcfr": 59,
+          "turn_depth_limited_dcfr": 42,
+          "dcfr_river_solver": 31
+        },
+        "ev_by_final_street": {
+          "preflop": -66.088,
+          "river": 1084.197,
+          "turn": 91.014,
+          "flop": -60.646
+        },
+        "flop_cache_hits": 1,
+        "flop_cache_misses": 58
+      },
+      "arm_b_rnr": {
+        "hero_name": "Poketext_Adaptive_RNR",
+        "villain_name": "LAG_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 467.709,
+          "std_bb_per_100": 193.744,
+          "se_bb_per_100": 216.612,
+          "ci95_low": 43.157,
+          "ci95_high": 892.262
+        },
+        "all_in_ev": {
+          "bb_per_100": 397.006,
+          "std_bb_per_100": 162.363,
+          "se_bb_per_100": 181.527,
+          "ci95_low": 41.219,
+          "ci95_high": 752.792
+        },
+        "duplicate_paired": {
+          "bb_per_100": 467.709,
+          "std_bb_per_100": 184.437,
+          "se_bb_per_100": 206.207,
+          "ci95_low": 63.55,
+          "ci95_high": 871.868
+        },
+        "aivat": {
+          "bb_per_100": 348.975,
+          "std_bb_per_100": 144.54,
+          "se_bb_per_100": 161.601,
+          "ci95_low": 32.243,
+          "ci95_high": 665.707
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 348.975,
+          "std_bb_per_100": 137.622,
+          "se_bb_per_100": 153.866,
+          "ci95_low": 47.403,
+          "ci95_high": 650.547
+        },
+        "variance_reduction_aivat_vs_raw": 1.797,
+        "variance_reduction_dup_vs_raw": 1.103,
+        "latency_p50_ms": 43.091,
+        "latency_p95_ms": 227.048,
+        "tier_usage": {
+          "preflop_lookup": 83,
+          "flop_depth_limited_dcfr": 59,
+          "turn_depth_limited_dcfr": 42,
+          "dcfr_river_solver": 31
+        },
+        "ev_by_final_street": {
+          "preflop": -66.088,
+          "river": 1084.197,
+          "turn": 91.014,
+          "flop": -60.646
+        },
+        "rnr_activations": 22,
+        "flop_cache_hits": 1,
+        "flop_cache_misses": 58
+      },
+      "detected_archetype": "Loose_Passive",
+      "archetype_probs": {
+        "GTO_Reg": 0.0,
+        "TAG": 0.0,
+        "LAG": 1e-06,
+        "Nit": 0.0,
+        "Loose_Passive": 0.999995,
+        "Maniac": 4e-06
+      },
+      "drift_alert": null,
+      "rnr_activations": 22
+    },
+    {
+      "opponent": "tag",
+      "villain_id": "TAG_Baseline",
+      "arm_a_gto": {
+        "hero_name": "Poketext_GTO_Pure",
+        "villain_name": "TAG_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 305.712,
+          "std_bb_per_100": 194.051,
+          "se_bb_per_100": 216.956,
+          "ci95_low": -119.514,
+          "ci95_high": 730.937
+        },
+        "all_in_ev": {
+          "bb_per_100": 283.139,
+          "std_bb_per_100": 183.762,
+          "se_bb_per_100": 205.453,
+          "ci95_low": -119.541,
+          "ci95_high": 685.819
+        },
+        "duplicate_paired": {
+          "bb_per_100": 305.712,
+          "std_bb_per_100": 189.658,
+          "se_bb_per_100": 212.044,
+          "ci95_low": -109.887,
+          "ci95_high": 721.311
+        },
+        "aivat": {
+          "bb_per_100": 263.408,
+          "std_bb_per_100": 159.626,
+          "se_bb_per_100": 178.467,
+          "ci95_low": -86.381,
+          "ci95_high": 613.198
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 263.408,
+          "std_bb_per_100": 159.109,
+          "se_bb_per_100": 177.889,
+          "ci95_low": -85.247,
+          "ci95_high": 612.064
+        },
+        "variance_reduction_aivat_vs_raw": 1.478,
+        "variance_reduction_dup_vs_raw": 1.047,
+        "latency_p50_ms": 18.687,
+        "latency_p95_ms": 232.761,
+        "tier_usage": {
+          "preflop_lookup": 65,
+          "flop_depth_limited_dcfr": 30,
+          "turn_depth_limited_dcfr": 23,
+          "dcfr_river_solver": 16
+        },
+        "ev_by_final_street": {
+          "preflop": -22.091,
+          "flop": -53.542,
+          "river": 1467.057,
+          "turn": 127.173
+        },
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 30
+      },
+      "arm_b_rnr": {
+        "hero_name": "Poketext_Adaptive_RNR",
+        "villain_name": "TAG_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 305.712,
+          "std_bb_per_100": 194.051,
+          "se_bb_per_100": 216.956,
+          "ci95_low": -119.514,
+          "ci95_high": 730.937
+        },
+        "all_in_ev": {
+          "bb_per_100": 283.139,
+          "std_bb_per_100": 183.762,
+          "se_bb_per_100": 205.453,
+          "ci95_low": -119.541,
+          "ci95_high": 685.819
+        },
+        "duplicate_paired": {
+          "bb_per_100": 305.712,
+          "std_bb_per_100": 189.658,
+          "se_bb_per_100": 212.044,
+          "ci95_low": -109.887,
+          "ci95_high": 721.311
+        },
+        "aivat": {
+          "bb_per_100": 263.408,
+          "std_bb_per_100": 159.626,
+          "se_bb_per_100": 178.467,
+          "ci95_low": -86.381,
+          "ci95_high": 613.198
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 263.408,
+          "std_bb_per_100": 159.109,
+          "se_bb_per_100": 177.889,
+          "ci95_low": -85.247,
+          "ci95_high": 612.064
+        },
+        "variance_reduction_aivat_vs_raw": 1.478,
+        "variance_reduction_dup_vs_raw": 1.047,
+        "latency_p50_ms": 19.73,
+        "latency_p95_ms": 242.636,
+        "tier_usage": {
+          "preflop_lookup": 65,
+          "flop_depth_limited_dcfr": 30,
+          "turn_depth_limited_dcfr": 23,
+          "dcfr_river_solver": 16
+        },
+        "ev_by_final_street": {
+          "preflop": -22.091,
+          "flop": -53.542,
+          "river": 1467.057,
+          "turn": 127.173
+        },
+        "rnr_activations": 0,
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 30
+      },
+      "detected_archetype": "LAG",
+      "archetype_probs": {
+        "GTO_Reg": 0.011209,
+        "TAG": 1e-06,
+        "LAG": 0.984468,
+        "Nit": 0.0,
+        "Loose_Passive": 4.2e-05,
+        "Maniac": 0.00428
+      },
+      "drift_alert": null,
+      "rnr_activations": 0
+    },
+    {
+      "opponent": "tilt_drift",
+      "villain_id": "NonStationary_Tilt_Baseline",
+      "arm_a_gto": {
+        "hero_name": "Poketext_GTO_Pure",
+        "villain_name": "NonStationary_Tilt_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.454,
+          "se_bb_per_100": 51.937,
+          "ci95_low": -73.753,
+          "ci95_high": 129.838
+        },
+        "all_in_ev": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.454,
+          "se_bb_per_100": 51.937,
+          "ci95_low": -73.753,
+          "ci95_high": 129.838
+        },
+        "duplicate_paired": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.478,
+          "se_bb_per_100": 51.964,
+          "ci95_low": -73.805,
+          "ci95_high": 129.89
+        },
+        "aivat": {
+          "bb_per_100": 21.351,
+          "std_bb_per_100": 43.21,
+          "se_bb_per_100": 48.31,
+          "ci95_low": -73.335,
+          "ci95_high": 116.037
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 21.351,
+          "std_bb_per_100": 43.931,
+          "se_bb_per_100": 49.117,
+          "ci95_low": -74.916,
+          "ci95_high": 117.618
+        },
+        "variance_reduction_aivat_vs_raw": 1.156,
+        "variance_reduction_dup_vs_raw": 0.999,
+        "latency_p50_ms": 0.159,
+        "latency_p95_ms": 210.931,
+        "tier_usage": {
+          "preflop_lookup": 60,
+          "flop_depth_limited_dcfr": 22,
+          "turn_depth_limited_dcfr": 19,
+          "dcfr_river_solver": 10
+        },
+        "ev_by_final_street": {
+          "preflop": 1.983,
+          "river": 383.196,
+          "turn": -200.562,
+          "flop": -25.486
+        },
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 22
+      },
+      "arm_b_rnr": {
+        "hero_name": "Poketext_Adaptive_RNR",
+        "villain_name": "NonStationary_Tilt_Baseline",
+        "hands": 80,
+        "duplicate_pairs": 40,
+        "raw": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.454,
+          "se_bb_per_100": 51.937,
+          "ci95_low": -73.753,
+          "ci95_high": 129.838
+        },
+        "all_in_ev": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.454,
+          "se_bb_per_100": 51.937,
+          "ci95_low": -73.753,
+          "ci95_high": 129.838
+        },
+        "duplicate_paired": {
+          "bb_per_100": 28.042,
+          "std_bb_per_100": 46.478,
+          "se_bb_per_100": 51.964,
+          "ci95_low": -73.805,
+          "ci95_high": 129.89
+        },
+        "aivat": {
+          "bb_per_100": 21.351,
+          "std_bb_per_100": 43.21,
+          "se_bb_per_100": 48.31,
+          "ci95_low": -73.335,
+          "ci95_high": 116.037
+        },
+        "aivat_duplicate_paired": {
+          "bb_per_100": 21.351,
+          "std_bb_per_100": 43.931,
+          "se_bb_per_100": 49.117,
+          "ci95_low": -74.916,
+          "ci95_high": 117.618
+        },
+        "variance_reduction_aivat_vs_raw": 1.156,
+        "variance_reduction_dup_vs_raw": 0.999,
+        "latency_p50_ms": 1.45,
+        "latency_p95_ms": 175.325,
+        "tier_usage": {
+          "preflop_lookup": 60,
+          "flop_depth_limited_dcfr": 22,
+          "turn_depth_limited_dcfr": 19,
+          "dcfr_river_solver": 10
+        },
+        "ev_by_final_street": {
+          "preflop": 1.983,
+          "river": 383.196,
+          "turn": -200.562,
+          "flop": -25.486
+        },
+        "rnr_activations": 0,
+        "flop_cache_hits": 0,
+        "flop_cache_misses": 22
+      },
+      "detected_archetype": "GTO_Reg",
+      "archetype_probs": {
+        "GTO_Reg": 0.922952,
+        "TAG": 0.007877,
+        "LAG": 0.046155,
+        "Nit": 4.1e-05,
+        "Loose_Passive": 0.022975,
+        "Maniac": 0.0
+      },
+      "drift_alert": "tilt_aggression_spike",
+      "rnr_activations": 0
+    }
+  ],
+  "elapsed_sec": 109.24
+}

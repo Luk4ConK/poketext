@@ -1,0 +1,16 @@
+[package]
+name = "poketext-tables"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poketext-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+indexmap = "2"
+
+[dev-dependencies]
+rayon.workspace = true

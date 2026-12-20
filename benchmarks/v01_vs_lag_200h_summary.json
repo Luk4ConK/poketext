@@ -1,0 +1,56 @@
+{
+  "hero_name": "PoketextHybridDCFR",
+  "villain_name": "LAG_Baseline",
+  "hands": 200,
+  "duplicate_pairs": 100,
+  "raw": {
+    "bb_per_100": 310.168,
+    "std_bb_per_100": 348.808,
+    "se_bb_per_100": 246.644,
+    "ci95_low": -173.246,
+    "ci95_high": 793.582
+  },
+  "all_in_ev": {
+    "bb_per_100": 276.077,
+    "std_bb_per_100": 338.48,
+    "se_bb_per_100": 239.342,
+    "ci95_low": -193.024,
+    "ci95_high": 745.178
+  },
+  "duplicate_paired": {
+    "bb_per_100": 310.168,
+    "std_bb_per_100": 239.197,
+    "se_bb_per_100": 169.138,
+    "ci95_low": -21.337,
+    "ci95_high": 641.672
+  },
+  "aivat": {
+    "bb_per_100": 329.42,
+    "std_bb_per_100": 298.015,
+    "se_bb_per_100": 210.728,
+    "ci95_low": -83.6,
+    "ci95_high": 742.44
+  },
+  "aivat_duplicate_paired": {
+    "bb_per_100": 329.42,
+    "std_bb_per_100": 215.898,
+    "se_bb_per_100": 152.663,
+    "ci95_low": 30.206,
+    "ci95_high": 628.634
+  },
+  "variance_reduction_aivat_vs_raw": 1.37,
+  "variance_reduction_dup_vs_raw": 2.126,
+  "latency_p50_ms": 9.151,
+  "latency_p95_ms": 409.836,
+  "tier_usage": {
+    "preflop_lookup": 206,
+    "baseline_fallback": 296,
+    "dcfr_river_solver": 102
+  },
+  "ev_by_final_street": {
+    "preflop": -32.822,
+    "river": 806.373,
+    "turn": 48.271,
+    "flop": -142.178
+  }
+}

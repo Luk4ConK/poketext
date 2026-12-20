@@ -1,0 +1,670 @@
+[
+  {
+    "opponent": "self_play",
+    "seed": 2026,
+    "villain": "Poketext_GTO_Villain",
+    "hands": 1500,
+    "aivat_dup_bb100": -16.61750757575761,
+    "hero_decisions": 3508,
+    "rnr_active": 1457,
+    "rnr_rate": 0.4153363740022805,
+    "rnr_mean_p_when_active": 0.17376280027453692,
+    "rnr_by_node": {
+      "flop_cbet": 198,
+      "preflop_vs_open": 259,
+      "river_bet": 390,
+      "turn_barrel": 610
+    },
+    "rnr_by_reason": {
+      "certified_deviation": 1457
+    },
+    "drift_checks": 1367,
+    "drift_alert_checks": 1,
+    "drift_alert_rate": 0.000731528895391368,
+    "drift_alerts_by_kind": {
+      "tilt_aggression_spike": 1
+    },
+    "drift_first_alert_hand": 1111,
+    "drift_alerts_last_quarter": 1,
+    "final_drift_alert": null,
+    "final_max_drift": 0.132211,
+    "dominant_archetype": "GTO_Reg",
+    "archetype_probs": {
+      "GTO_Reg": 1.0,
+      "TAG": 0.0,
+      "LAG": 0.0,
+      "Nit": 0.0,
+      "Loose_Passive": 0.0,
+      "Maniac": 0.0
+    },
+    "hud": {
+      "vpip": 0.761522,
+      "pfr": 0.518654,
+      "vpip_pfr_gap": 0.242868,
+      "three_bet": 0.144481,
+      "fold_to_3bet": 0.464646,
+      "flop_cbet": 0.30722,
+      "fold_to_flop_cbet": 0.3,
+      "wtsd": 0.510582,
+      "agg_freq": 0.216216
+    },
+    "big_pots_lost": 34,
+    "table_format": "heads_up",
+    "node_stats": {
+      "flop_cbet": {
+        "bet": {
+          "count_total": 200.0,
+          "count_ewma": 6.200829019490656
+        },
+        "check": {
+          "count_total": 451.0,
+          "count_ewma": 18.79917098043746
+        }
+      },
+      "flop_vs_cbet": {
+        "call": {
+          "count_total": 130.0,
+          "count_ewma": 11.389318200435932
+        },
+        "fold": {
+          "count_total": 75.0,
+          "count_ewma": 7.931672281474563
+        },
+        "raise": {
+          "count_total": 45.0,
+          "count_ewma": 5.67808535574586
+        }
+      },
+      "preflop_rfi": {
+        "check": {
+          "count_total": 1.0,
+          "count_ewma": 0.0017151904668213714
+        },
+        "fold": {
+          "count_total": 130.0,
+          "count_ewma": 3.9043834579453307
+        },
+        "raise": {
+          "count_total": 620.0,
+          "count_ewma": 21.093901351586616
+        }
+      },
+      "preflop_vs_3bet": {
+        "call": {
+          "count_total": 45.0,
+          "count_ewma": 11.190106588378478
+        },
+        "fold": {
+          "count_total": 46.0,
+          "count_ewma": 11.904495494761418
+        },
+        "raise": {
+          "count_total": 8.0,
+          "count_ewma": 1.4660666835567033
+        }
+      },
+      "preflop_vs_open": {
+        "call": {
+          "count_total": 331.0,
+          "count_ewma": 13.999169272322241
+        },
+        "fold": {
+          "count_total": 196.0,
+          "count_ewma": 6.301910871356156
+        },
+        "raise": {
+          "count_total": 89.0,
+          "count_ewma": 4.698919856021652
+        }
+      },
+      "river_bet": {
+        "bet": {
+          "count_total": 77.0,
+          "count_ewma": 5.0625372394388855
+        },
+        "check": {
+          "count_total": 340.0,
+          "count_ewma": 19.937461748878714
+        }
+      },
+      "river_vs_bet": {
+        "call": {
+          "count_total": 21.0,
+          "count_ewma": 7.271518337465932
+        },
+        "fold": {
+          "count_total": 39.0,
+          "count_ewma": 14.325782047835759
+        },
+        "raise": {
+          "count_total": 3.0,
+          "count_ewma": 1.492724581990953
+        }
+      },
+      "turn_barrel": {
+        "bet": {
+          "count_total": 102.0,
+          "count_ewma": 4.3744874813219585
+        },
+        "check": {
+          "count_total": 444.0,
+          "count_ewma": 20.62551251345366
+        }
+      },
+      "turn_vs_bet": {
+        "call": {
+          "count_total": 38.0,
+          "count_ewma": 9.65529170382344
+        },
+        "fold": {
+          "count_total": 57.0,
+          "count_ewma": 11.765300223701399
+        },
+        "raise": {
+          "count_total": 13.0,
+          "count_ewma": 3.2751562579850577
+        }
+      }
+    }
+  },
+  {
+    "opponent": "self_play",
+    "seed": 3026,
+    "villain": "Poketext_GTO_Villain",
+    "hands": 1500,
+    "aivat_dup_bb100": 21.607208080808043,
+    "hero_decisions": 3484,
+    "rnr_active": 1492,
+    "rnr_rate": 0.42824339839265213,
+    "rnr_mean_p_when_active": 0.18663310991957086,
+    "rnr_by_node": {
+      "flop_cbet": 524,
+      "flop_vs_cbet": 4,
+      "river_bet": 390,
+      "turn_barrel": 574
+    },
+    "rnr_by_reason": {
+      "certified_deviation": 1492
+    },
+    "drift_checks": 1366,
+    "drift_alert_checks": 0,
+    "drift_alert_rate": 0.0,
+    "drift_alerts_by_kind": {},
+    "drift_first_alert_hand": null,
+    "drift_alerts_last_quarter": 0,
+    "final_drift_alert": null,
+    "final_max_drift": 0.255639,
+    "dominant_archetype": "GTO_Reg",
+    "archetype_probs": {
+      "GTO_Reg": 1.0,
+      "TAG": 0.0,
+      "LAG": 0.0,
+      "Nit": 0.0,
+      "Loose_Passive": 0.0,
+      "Maniac": 0.0
+    },
+    "hud": {
+      "vpip": 0.765007,
+      "pfr": 0.526354,
+      "vpip_pfr_gap": 0.238653,
+      "three_bet": 0.173701,
+      "fold_to_3bet": 0.491071,
+      "flop_cbet": 0.298033,
+      "fold_to_flop_cbet": 0.374486,
+      "wtsd": 0.477632,
+      "agg_freq": 0.214215
+    },
+    "big_pots_lost": 47,
+    "table_format": "heads_up",
+    "node_stats": {
+      "flop_cbet": {
+        "bet": {
+          "count_total": 197.0,
+          "count_ewma": 5.594233197959186
+        },
+        "check": {
+          "count_total": 464.0,
+          "count_ewma": 19.405766801993014
+        }
+      },
+      "flop_vs_cbet": {
+        "call": {
+          "count_total": 102.0,
+          "count_ewma": 11.36550208373943
+        },
+        "fold": {
+          "count_total": 91.0,
+          "count_ewma": 6.896527059530984
+        },
+        "raise": {
+          "count_total": 50.0,
+          "count_ewma": 6.736741013832296
+        }
+      },
+      "preflop_rfi": {
+        "fold": {
+          "count_total": 138.0,
+          "count_ewma": 3.372822870548671
+        },
+        "raise": {
+          "count_total": 612.0,
+          "count_ewma": 21.627177129450043
+        }
+      },
+      "preflop_vs_3bet": {
+        "call": {
+          "count_total": 46.0,
+          "count_ewma": 10.18560433623289
+        },
+        "fold": {
+          "count_total": 55.0,
+          "count_ewma": 12.669992652008121
+        },
+        "raise": {
+          "count_total": 11.0,
+          "count_ewma": 1.885987779748059
+        }
+      },
+      "preflop_vs_open": {
+        "call": {
+          "count_total": 326.0,
+          "count_ewma": 10.098788453728467
+        },
+        "fold": {
+          "count_total": 183.0,
+          "count_ewma": 10.622435576205008
+        },
+        "raise": {
+          "count_total": 107.0,
+          "count_ewma": 4.2787759697665715
+        }
+      },
+      "river_bet": {
+        "bet": {
+          "count_total": 74.0,
+          "count_ewma": 6.393393506804028
+        },
+        "check": {
+          "count_total": 318.0,
+          "count_ewma": 18.60660368606056
+        }
+      },
+      "river_vs_bet": {
+        "call": {
+          "count_total": 29.0,
+          "count_ewma": 10.730547115714725
+        },
+        "fold": {
+          "count_total": 51.0,
+          "count_ewma": 11.471670082407764
+        },
+        "raise": {
+          "count_total": 12.0,
+          "count_ewma": 2.213136175064088
+        }
+      },
+      "turn_barrel": {
+        "bet": {
+          "count_total": 86.0,
+          "count_ewma": 3.9215777910597316
+        },
+        "check": {
+          "count_total": 417.0,
+          "count_ewma": 21.078422178714973
+        }
+      },
+      "turn_vs_bet": {
+        "call": {
+          "count_total": 43.0,
+          "count_ewma": 8.755431002549708
+        },
+        "fold": {
+          "count_total": 66.0,
+          "count_ewma": 11.994647527281344
+        },
+        "raise": {
+          "count_total": 12.0,
+          "count_ewma": 4.070960136962495
+        }
+      }
+    }
+  },
+  {
+    "opponent": "self_play",
+    "seed": 4026,
+    "villain": "Poketext_GTO_Villain",
+    "hands": 1500,
+    "aivat_dup_bb100": 11.945157070707047,
+    "hero_decisions": 3632,
+    "rnr_active": 1979,
+    "rnr_rate": 0.5448788546255506,
+    "rnr_mean_p_when_active": 0.2193636179888832,
+    "rnr_by_node": {
+      "flop_cbet": 785,
+      "preflop_vs_open": 83,
+      "river_bet": 466,
+      "turn_barrel": 645
+    },
+    "rnr_by_reason": {
+      "certified_deviation": 1979
+    },
+    "drift_checks": 1393,
+    "drift_alert_checks": 0,
+    "drift_alert_rate": 0.0,
+    "drift_alerts_by_kind": {},
+    "drift_first_alert_hand": null,
+    "drift_alerts_last_quarter": 0,
+    "final_drift_alert": null,
+    "final_max_drift": 0.335968,
+    "dominant_archetype": "GTO_Reg",
+    "archetype_probs": {
+      "GTO_Reg": 1.0,
+      "TAG": 0.0,
+      "LAG": 0.0,
+      "Nit": 0.0,
+      "Loose_Passive": 0.0,
+      "Maniac": 0.0
+    },
+    "hud": {
+      "vpip": 0.784637,
+      "pfr": 0.541278,
+      "vpip_pfr_gap": 0.24336,
+      "three_bet": 0.169518,
+      "fold_to_3bet": 0.5,
+      "flop_cbet": 0.27551,
+      "fold_to_flop_cbet": 0.406926,
+      "wtsd": 0.498731,
+      "agg_freq": 0.215261
+    },
+    "big_pots_lost": 39,
+    "table_format": "heads_up",
+    "node_stats": {
+      "flop_cbet": {
+        "bet": {
+          "count_total": 189.0,
+          "count_ewma": 11.087355692116724
+        },
+        "check": {
+          "count_total": 497.0,
+          "count_ewma": 13.912644307866033
+        }
+      },
+      "flop_vs_cbet": {
+        "call": {
+          "count_total": 94.0,
+          "count_ewma": 8.968629196689616
+        },
+        "fold": {
+          "count_total": 94.0,
+          "count_ewma": 9.000335259903657
+        },
+        "raise": {
+          "count_total": 43.0,
+          "count_ewma": 7.0290283240299045
+        }
+      },
+      "preflop_rfi": {
+        "call": {
+          "count_total": 1.0,
+          "count_ewma": 0.00013649879033193583
+        },
+        "fold": {
+          "count_total": 104.0,
+          "count_ewma": 4.629357517521721
+        },
+        "raise": {
+          "count_total": 645.0,
+          "count_ewma": 20.370505983686666
+        }
+      },
+      "preflop_vs_3bet": {
+        "call": {
+          "count_total": 54.0,
+          "count_ewma": 9.970957376555875
+        },
+        "fold": {
+          "count_total": 60.0,
+          "count_ewma": 12.592991714748866
+        },
+        "raise": {
+          "count_total": 6.0,
+          "count_ewma": 2.24963285327188
+        }
+      },
+      "preflop_vs_open": {
+        "call": {
+          "count_total": 338.0,
+          "count_ewma": 14.99032399634664
+        },
+        "fold": {
+          "count_total": 196.0,
+          "count_ewma": 4.630300108944559
+        },
+        "raise": {
+          "count_total": 109.0,
+          "count_ewma": 5.37937589460916
+        }
+      },
+      "river_bet": {
+        "bet": {
+          "count_total": 82.0,
+          "count_ewma": 6.2766347484674
+        },
+        "check": {
+          "count_total": 360.0,
+          "count_ewma": 18.72336488692557
+        }
+      },
+      "river_vs_bet": {
+        "call": {
+          "count_total": 27.0,
+          "count_ewma": 7.638893813321214
+        },
+        "fold": {
+          "count_total": 49.0,
+          "count_ewma": 15.875131364985338
+        },
+        "raise": {
+          "count_total": 4.0,
+          "count_ewma": 0.5317764923550206
+        }
+      },
+      "turn_barrel": {
+        "bet": {
+          "count_total": 122.0,
+          "count_ewma": 8.186586970893433
+        },
+        "check": {
+          "count_total": 441.0,
+          "count_ewma": 16.813413026496516
+        }
+      },
+      "turn_vs_bet": {
+        "call": {
+          "count_total": 47.0,
+          "count_ewma": 8.8677612395406
+        },
+        "fold": {
+          "count_total": 57.0,
+          "count_ewma": 12.143907247372066
+        },
+        "raise": {
+          "count_total": 17.0,
+          "count_ewma": 3.809370179880886
+        }
+      }
+    }
+  },
+  {
+    "opponent": "self_play",
+    "seed": 5026,
+    "villain": "Poketext_GTO_Villain",
+    "hands": 1500,
+    "aivat_dup_bb100": 11.137754545454554,
+    "hero_decisions": 3427,
+    "rnr_active": 1958,
+    "rnr_rate": 0.5713451998832798,
+    "rnr_mean_p_when_active": 0.1763270173646578,
+    "rnr_by_node": {
+      "flop_cbet": 676,
+      "preflop_vs_open": 383,
+      "river_bet": 350,
+      "turn_barrel": 549
+    },
+    "rnr_by_reason": {
+      "certified_deviation": 1958
+    },
+    "drift_checks": 1375,
+    "drift_alert_checks": 2,
+    "drift_alert_rate": 0.0014545454545454545,
+    "drift_alerts_by_kind": {
+      "tilt_aggression_spike": 2
+    },
+    "drift_first_alert_hand": 777,
+    "drift_alerts_last_quarter": 0,
+    "final_drift_alert": null,
+    "final_max_drift": 0.23837,
+    "dominant_archetype": "GTO_Reg",
+    "archetype_probs": {
+      "GTO_Reg": 1.0,
+      "TAG": 0.0,
+      "LAG": 0.0,
+      "Nit": 0.0,
+      "Loose_Passive": 0.0,
+      "Maniac": 0.0
+    },
+    "hud": {
+      "vpip": 0.753634,
+      "pfr": 0.515262,
+      "vpip_pfr_gap": 0.238372,
+      "three_bet": 0.1376,
+      "fold_to_3bet": 0.443396,
+      "flop_cbet": 0.282844,
+      "fold_to_flop_cbet": 0.351931,
+      "wtsd": 0.480641,
+      "agg_freq": 0.207509
+    },
+    "big_pots_lost": 31,
+    "table_format": "heads_up",
+    "node_stats": {
+      "flop_cbet": {
+        "bet": {
+          "count_total": 183.0,
+          "count_ewma": 9.751468244606297
+        },
+        "check": {
+          "count_total": 464.0,
+          "count_ewma": 15.248531755309072
+        }
+      },
+      "flop_vs_cbet": {
+        "call": {
+          "count_total": 114.0,
+          "count_ewma": 9.251451575162427
+        },
+        "fold": {
+          "count_total": 82.0,
+          "count_ewma": 9.112749631905414
+        },
+        "raise": {
+          "count_total": 37.0,
+          "count_ewma": 6.633948939554473
+        }
+      },
+      "preflop_rfi": {
+        "call": {
+          "count_total": 1.0,
+          "count_ewma": 0.4995868076798135
+        },
+        "check": {
+          "count_total": 1.0,
+          "count_ewma": 9.547639242443302e-13
+        },
+        "fold": {
+          "count_total": 126.0,
+          "count_ewma": 3.5887835296609576
+        },
+        "raise": {
+          "count_total": 623.0,
+          "count_ewma": 20.91162966265704
+        }
+      },
+      "preflop_vs_3bet": {
+        "call": {
+          "count_total": 51.0,
+          "count_ewma": 11.377378316312113
+        },
+        "fold": {
+          "count_total": 47.0,
+          "count_ewma": 10.56387138425896
+        },
+        "raise": {
+          "count_total": 8.0,
+          "count_ewma": 2.728615952108941
+        }
+      },
+      "preflop_vs_open": {
+        "call": {
+          "count_total": 326.0,
+          "count_ewma": 12.214841481375943
+        },
+        "fold": {
+          "count_total": 213.0,
+          "count_ewma": 9.354153344229033
+        },
+        "raise": {
+          "count_total": 86.0,
+          "count_ewma": 3.431005174187292
+        }
+      },
+      "river_bet": {
+        "bet": {
+          "count_total": 72.0,
+          "count_ewma": 3.7752295128189437
+        },
+        "check": {
+          "count_total": 319.0,
+          "count_ewma": 21.224767563081663
+        }
+      },
+      "river_vs_bet": {
+        "call": {
+          "count_total": 24.0,
+          "count_ewma": 7.933142817638119
+        },
+        "fold": {
+          "count_total": 46.0,
+          "count_ewma": 14.687957698947892
+        },
+        "raise": {
+          "count_total": 5.0,
+          "count_ewma": 1.2086391446179396
+        }
+      },
+      "turn_barrel": {
+        "bet": {
+          "count_total": 95.0,
+          "count_ewma": 5.9739325742198695
+        },
+        "check": {
+          "count_total": 412.0,
+          "count_ewma": 19.026067400108374
+        }
+      },
+      "turn_vs_bet": {
+        "call": {
+          "count_total": 35.0,
+          "count_ewma": 4.867471970433083
+        },
+        "fold": {
+          "count_total": 66.0,
+          "count_ewma": 15.464452971040796
+        },
+        "raise": {
+          "count_total": 17.0,
+          "count_ewma": 4.465798522693461
+        }
+      }
+    }
+  }
+]

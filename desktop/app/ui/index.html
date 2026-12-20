@@ -1,0 +1,1564 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Poketext RTA — Consola Analítica DCFR+ · RNR · AIVAT</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
+            <rect x="1.5" y="1.5" width="33" height="33" rx="9" fill="#0d131f" stroke="#10b981" stroke-opacity="0.45" stroke-width="1.5"/>
+            <path d="M18 7.5C15.1 12.1 10.5 15.2 10.5 19.6C10.5 22.3 12.6 24.2 15.1 24.2C16.4 24.2 17.3 23.6 18 22.7C18.7 23.6 19.6 24.2 20.9 24.2C23.4 24.2 25.5 22.3 25.5 19.6C25.5 15.2 20.9 12.1 18 7.5Z" fill="#10b981"/>
+            <path d="M18 22.3L15.4 27.8H20.6L18 22.3Z" fill="#10b981"/>
+            <circle cx="18" cy="17.5" r="2.1" fill="#0b0f17"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>Poketext RTA</h1>
+            <span class="version-pill" id="hdr-version">v0.1</span>
+          </div>
+          <p class="brand-subtitle">Motor API-Native DCFR+ · Explotación Segura RNR · Benchmark AIVAT</p>
+        </div>
+      </div>
+
+      <div class="topbar-telemetry">
+        <div class="status-pill status-neutral" id="badge-kernel" title="Motor nativo C++17 o fallback NumPy">
+          <span class="status-dot"></span>
+          <span class="status-label">Kernel: —</span>
+        </div>
+        <div class="status-pill status-neutral" id="badge-db" title="Persistencia SQLite en modo WAL">
+          <span class="status-dot"></span>
+          <span class="status-label">SQLite: —</span>
+        </div>
+        <div class="status-pill status-neutral" id="badge-rnr" title="Compuerta de Explotación Segura RNR">
+          <span class="status-dot"></span>
+          <span class="status-label">RNR: —</span>
+        </div>
+        <div class="status-pill status-metric" id="badge-cache" title="Aciertos / fallos en caché isomórfica de Flop">
+          <span class="metric-key">Flop Caché</span>
+          <span class="metric-val mono" id="hdr-cache-val">0 / 0</span>
+        </div>
+        <div class="status-pill status-metric" id="badge-latency" title="Latencia p50 / p95 del enrutador de decisiones">
+          <span class="metric-key">p50 / p95</span>
+          <span class="metric-val mono" id="hdr-latency-val">0.0 / 0.0 ms</span>
+        </div>
+        <button type="button" class="btn-icon" id="btn-refresh-status" title="Actualizar telemetría del servidor">
+          ↻
+        </button>
+      </div>
+    </header>
+
+    <!-- Global Error Banner -->
+    <div class="error-banner hidden" id="global-error" role="alert">
+      <div class="error-banner-inner">
+        <span class="error-icon">⚠</span>
+        <span class="error-text" id="global-error-text"></span>
+        <button type="button" class="error-close" id="global-error-close" aria-label="Cerrar error">✕</button>
+      </div>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tab-nav" role="tablist" aria-label="Secciones principales">
+      <button type="button" class="tab-btn active" data-tab="table" role="tab" aria-selected="true">
+        <span class="tab-icon">♠</span>
+        <span class="tab-title">Mesa Privada en Vivo</span>
+        <span class="tab-tag">HU + Asesor</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="custom" role="tab" aria-selected="false">
+        <span class="tab-icon">✦</span>
+        <span class="tab-title">Simulador Custom (2–9J)</span>
+        <span class="tab-tag">Mesa Real</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="solver" role="tab" aria-selected="false">
+        <span class="tab-icon">⊞</span>
+        <span class="tab-title">Laboratorio DCFR+ / RNR</span>
+        <span class="tab-tag">Matriz 13×13</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="players" role="tab" aria-selected="false">
+        <span class="tab-icon">◉</span>
+        <span class="tab-title">Inteligencia de Jugadores</span>
+        <span class="tab-tag">Bayesiano</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="study" role="tab" aria-selected="false">
+        <span class="tab-icon">✎</span>
+        <span class="tab-title">Estudio</span>
+        <span class="tab-tag">Post-sesión</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="bench" role="tab" aria-selected="false">
+        <span class="tab-icon">▤</span>
+        <span class="tab-title">Arena Benchmark A/B</span>
+        <span class="tab-tag">AIVAT</span>
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- =============================================================== -->
+      <!-- TAB 1: MESA PRIVADA EN VIVO                                     -->
+      <!-- =============================================================== -->
+      <section class="tab-panel active" id="tab-table" role="tabpanel">
+        <!-- Table Config Bar -->
+        <div class="card toolbar-card">
+          <div class="toolbar-grid">
+            <label class="field-inline">
+              <span class="field-label">Player ID</span>
+              <input type="text" id="tbl-player-id" value="Human_Pro" maxlength="32" placeholder="Human_Pro">
+            </label>
+            <label class="field-inline">
+              <span class="field-label">Stack (bb)</span>
+              <select id="tbl-stack">
+                <option value="40">40 bb</option>
+                <option value="100" selected>100 bb</option>
+                <option value="200">200 bb</option>
+              </select>
+            </label>
+            <label class="field-inline">
+              <span class="field-label">Rake %</span>
+              <select id="tbl-rake">
+                <option value="0">0% (Sin Rake)</option>
+                <option value="0.05" selected>5% (Cap 3 bb)</option>
+              </select>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="tbl-advisor-toggle" checked>
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Modo Asesor RTA en vivo</span>
+            </label>
+            <div class="toolbar-actions">
+              <div class="session-pill mono" id="tbl-session-summary" title="Balance acumulado en esta sesión de navegador">
+                Mano #0 · Sesión: 0.00 bb
+              </div>
+              <button type="button" class="btn btn-primary" id="btn-new-hand">Nueva Mano</button>
+              <button type="button" class="btn btn-ghost" id="btn-reset-session" title="Reiniciar contador de manos y sesión">Reiniciar</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-jump-custom" title="Abrir Simulador Custom de 2 a 9 jugadores">✦ Modo 2–9J Custom →</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-workspace">
+          <!-- Left: Poker Felt Arena + Controls -->
+          <div class="table-stage-col">
+            <div class="felt-shell">
+              <div class="poker-felt">
+                <!-- Opponent Seat (Top) -->
+                <div class="seat-box seat-villain">
+                  <div class="seat-header">
+                    <div class="seat-identity">
+                      <span class="pos-badge" id="tbl-ai-pos">BB</span>
+                      <span class="seat-name" id="tbl-ai-name">Poketext_RTA</span>
+                    </div>
+                    <div class="seat-stack mono" id="tbl-ai-stack">100.00 bb</div>
+                  </div>
+                  <div class="seat-body">
+                    <div class="cards-row cards-sm" id="tbl-ai-cards">
+                      <div class="playing-card card-back"><span>PT</span></div>
+                      <div class="playing-card card-back"><span>PT</span></div>
+                    </div>
+                    <div class="seat-meta-stack">
+                      <div class="bet-chip mono hidden" id="tbl-ai-bet">0.00 bb</div>
+                      <div class="telemetry-pill" id="tbl-ai-telemetry">
+                        <span class="muted">En espera de mano</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Center Pot & Board -->
+                <div class="felt-center">
+                  <div class="pot-cluster">
+                    <span class="street-badge" id="tbl-street">PREFLOP</span>
+                    <div class="pot-display">
+                      <span class="pot-label">BOTE</span>
+                      <span class="pot-value mono" id="tbl-pot">0.00 bb</span>
+                    </div>
+                    <span class="rake-pill mono" id="tbl-rake-pill">Rake 5% · 0.00 bb</span>
+                  </div>
+
+                  <div class="board-slots" id="tbl-board">
+                    <div class="card-slot">FLOP</div>
+                    <div class="card-slot">FLOP</div>
+                    <div class="card-slot">FLOP</div>
+                    <div class="card-slot">TURN</div>
+                    <div class="card-slot">RIVER</div>
+                  </div>
+
+                  <!-- Hand Finish Banner -->
+                  <div class="hand-result-banner hidden" id="tbl-result-banner">
+                    <div class="result-text-col">
+                      <div class="result-summary" id="tbl-result-summary"></div>
+                      <div class="result-net mono" id="tbl-result-net"></div>
+                    </div>
+                    <button type="button" class="btn btn-emerald" id="btn-next-hand">Siguiente Mano →</button>
+                  </div>
+                </div>
+
+                <!-- Hero Seat (Bottom) -->
+                <div class="seat-box seat-hero">
+                  <div class="seat-body">
+                    <div class="cards-row cards-lg" id="tbl-hero-cards">
+                      <div class="card-slot card-slot-lg">—</div>
+                      <div class="card-slot card-slot-lg">—</div>
+                    </div>
+                    <div class="seat-meta-stack">
+                      <div class="bet-chip bet-chip-hero mono hidden" id="tbl-hero-bet">0.00 bb</div>
+                      <div class="hero-turn-indicator hidden" id="tbl-turn-pill">Tu turno</div>
+                    </div>
+                  </div>
+                  <div class="seat-header">
+                    <div class="seat-identity">
+                      <span class="pos-badge pos-btn" id="tbl-hero-pos">BTN/SB</span>
+                      <span class="seat-name" id="tbl-hero-name">Human_Pro</span>
+                    </div>
+                    <div class="seat-stack mono" id="tbl-hero-stack">100.00 bb</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Action Controls Dock -->
+            <div class="card action-dock" id="tbl-action-dock">
+              <div class="action-buttons-row">
+                <button type="button" class="btn-action btn-fold" id="act-fold" disabled>
+                  <span>Fold</span>
+                  <kbd>F</kbd>
+                </button>
+                <button type="button" class="btn-action btn-call" id="act-check-call" disabled>
+                  <span id="act-check-call-label">Check</span>
+                  <kbd>C</kbd>
+                </button>
+                <button type="button" class="btn-action btn-raise" id="act-bet-raise" disabled>
+                  <span id="act-bet-raise-label">Bet / Raise</span>
+                  <kbd>↵</kbd>
+                </button>
+              </div>
+
+              <div class="sizing-controls" id="tbl-sizing-controls">
+                <div class="sizing-presets">
+                  <button type="button" class="preset-chip" data-pot-frac="0.33" disabled>33% Pot</button>
+                  <button type="button" class="preset-chip" data-pot-frac="0.50" disabled>50% Pot</button>
+                  <button type="button" class="preset-chip" data-pot-frac="0.75" disabled>75% Pot</button>
+                  <button type="button" class="preset-chip" data-pot-frac="1.00" disabled>100% Pot</button>
+                  <button type="button" class="preset-chip preset-allin" data-pot-frac="allin" disabled>All-In</button>
+                </div>
+                <div class="sizing-slider-row">
+                  <input type="range" id="tbl-bet-slider" min="1" max="100" step="0.5" value="2.5" disabled>
+                  <div class="bet-input-wrap">
+                    <input type="number" id="tbl-bet-input" min="0" max="200" step="0.5" value="2.5" class="mono" disabled>
+                    <span class="input-unit">bb</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Live RTA Advisor & Hand History -->
+          <aside class="table-side-col">
+            <div class="card advisor-card">
+              <div class="card-header">
+                <div>
+                  <h2>Asesor RTA en Vivo</h2>
+                  <p class="card-sub">Estrategia mixta DCFR+ y EV condicional para tu mano</p>
+                </div>
+                <span class="pill pill-emerald" id="adv-status-pill">Activo</span>
+              </div>
+              <div id="tbl-advisor-body" class="advisor-body">
+                <div class="empty-state-compact">
+                  Pulsa <strong>Nueva Mano</strong> para iniciar una partida Heads-Up contra <code>Poketext_RTA</code> y ver la recomendación en tiempo real.
+                </div>
+              </div>
+            </div>
+
+            <div class="card rnr-meta-card">
+              <div class="card-header">
+                <h3>Estado RNR y Telemetría del Motor</h3>
+              </div>
+              <div id="tbl-rnr-meta" class="meta-kv-grid">
+                <div class="empty-state-compact">Sin telemetría de motor todavía.</div>
+              </div>
+            </div>
+
+            <div class="card history-card">
+              <div class="card-header">
+                <h3>Historial de Acciones</h3>
+                <span class="muted mono" id="tbl-action-count">0 eventos</span>
+              </div>
+              <div id="tbl-history-list" class="history-scroll">
+                <div class="empty-state-compact">Las acciones de la mano aparecerán aquí.</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 2: SIMULADOR CUSTOM (2–9 JUGADORES · 100% MANUAL / MIXTO)  -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="tab-custom" role="tabpanel">
+        <datalist id="ct-known-players"></datalist>
+
+        <!-- Preset & Rules Top Bar -->
+        <div class="card toolbar-card ct-topbar-card">
+          <div class="ct-topbar-row">
+            <div class="ct-presets-group">
+              <span class="field-label">Presets 1-Clic</span>
+              <div class="ct-preset-btns">
+                <button type="button" class="btn btn-primary btn-sm ct-preset-btn ct-preset-live" data-ct-preset="live_6max_autopilot">▶ 6-Max En Vivo (Bot)</button>
+                <button type="button" class="btn btn-secondary btn-sm ct-preset-btn" data-ct-preset="hu_100bb">HU 100bb</button>
+                <button type="button" class="btn btn-secondary btn-sm ct-preset-btn" data-ct-preset="sixmax_mixed">6-Max Mixto</button>
+                <button type="button" class="btn btn-secondary btn-sm ct-preset-btn ct-preset-manual" data-ct-preset="sixmax_manual">6-Max 100% Manual</button>
+                <button type="button" class="btn btn-secondary btn-sm ct-preset-btn" data-ct-preset="ninemax_fullring">9-Max Full Ring</button>
+              </div>
+            </div>
+
+            <div class="ct-topbar-actions">
+              <span class="session-pill mono" id="ct-table-badge">Sin mesa activa</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-toggle-import">▣ Importar desde Captura</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-toggle-builder">⚙ Armar Mesa 100% a Mano</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-toggle-rules" disabled>⚖ Reglas en Vivo</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-toggle-add-player" disabled>+ Agregar Jugador</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-ct-next-hand" disabled>Siguiente Mano (Rota BTN) →</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Post-session screenshot digitizer -> fills the builder for review -->
+        <div class="card ct-import-drawer hidden" id="ct-import-drawer">
+          <div class="card-header">
+            <div>
+              <h2>Importar desde Captura</h2>
+              <p class="card-sub">Subí una captura o foto de una mano ya jugada. Claude lee asientos, stacks, botón, cartas del Hero, board y pozo, y completa el builder para que lo revises antes de crear la mesa.</p>
+            </div>
+            <button type="button" class="btn-icon" id="btn-cti-close" title="Cerrar">✕</button>
+          </div>
+
+          <div class="cti-layout">
+            <div class="cti-left">
+              <label class="cti-dropzone" id="cti-dropzone" tabindex="0">
+                <input type="file" id="cti-file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                <img id="cti-preview" class="cti-preview hidden" alt="Vista previa de la captura">
+                <span class="cti-drop-hint" id="cti-drop-hint">
+                  <strong>Elegí una o varias capturas</strong>, arrastralas acá o pegalas con Ctrl+V
+                  <span class="muted">PNG, JPEG o WEBP · se reduce a 2000 px antes de enviarla</span>
+                </span>
+              </label>
+
+              <div class="cti-queue-wrap hidden" id="cti-queue-wrap">
+                <span class="field-label">Capturas de la sesión</span>
+                <ul class="cti-queue" id="cti-queue"></ul>
+              </div>
+
+              <div class="cti-folder-section">
+                <span class="field-label">Importar carpeta</span>
+                <div class="cti-actions">
+                  <button type="button" class="btn btn-secondary" id="btn-cti-folder-pick">Elegir carpeta</button>
+                  <span class="muted" id="cti-folder-name">Ninguna carpeta seleccionada</span>
+                </div>
+                <ul class="cti-queue" id="cti-folder-list"></ul>
+                <button type="button" class="btn btn-secondary" id="btn-cti-folder-analyze" disabled>Analizar carpeta</button>
+              </div>
+
+              <div class="cti-folder-section">
+                <span class="field-label">Ajustes de datos</span>
+                <div class="cti-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-cti-db-import">Usar base de datos existente…</button>
+                  <span class="muted" id="cti-db-path"></span>
+                </div>
+              </div>
+
+              <div class="cti-hints">
+                <label class="field-stack">
+                  <span class="field-label">Ciega grande (opcional)</span>
+                  <input type="number" id="cti-hint-bb" class="mono" min="0" step="0.01" placeholder="Auto">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Montos en pantalla</span>
+                  <select id="cti-hint-units">
+                    <option value="">Auto</option>
+                    <option value="currency">Dinero ($, €)</option>
+                    <option value="big_blinds">Ciegas grandes (BB)</option>
+                    <option value="chips">Fichas</option>
+                  </select>
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Tu nick (opcional)</span>
+                  <input type="text" id="cti-hint-hero" maxlength="32" placeholder="Auto">
+                </label>
+              </div>
+
+              <div class="cti-actions">
+                <button type="button" class="btn btn-primary" id="btn-cti-analyze" disabled>Analizar seleccionada</button>
+                <button type="button" class="btn btn-secondary" id="btn-cti-analyze-all" disabled>Analizar todas</button>
+                <span class="cti-status muted" id="cti-status" role="status" aria-live="polite"></span>
+              </div>
+              <p class="cti-privacy muted">La imagen se envía a la API de Claude (Anthropic) para leerla. Recortá o tapá datos personales que no quieras compartir.</p>
+            </div>
+
+            <div class="cti-right" id="cti-result">
+              <div class="cti-empty muted" id="cti-empty">Acá vas a ver qué conviene revisar después del análisis.</div>
+              <div class="hidden" id="cti-review">
+                <div class="cti-summary" id="cti-summary"></div>
+                <div class="cti-block hidden" id="cti-pending-wrap">
+                  <h3>Apuestas de esta calle para reproducir</h3>
+                  <p class="card-sub">Los stacks se cargaron como estaban al empezar la calle. Después de crear la mesa, repetí estas acciones en orden:</p>
+                  <ol class="cti-list mono" id="cti-pending"></ol>
+                </div>
+                <div class="cti-block hidden" id="cti-warnings-wrap">
+                  <h3>Revisá</h3>
+                  <ul class="cti-list cti-warn-list" id="cti-warnings"></ul>
+                </div>
+                <div class="cti-block hidden" id="cti-notes-wrap">
+                  <h3>Nota del lector</h3>
+                  <p class="cti-notes" id="cti-notes"></p>
+                </div>
+                <div class="cti-review-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cti-open-builder">Ver en el builder ↓</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-cti-compare">Comparar mi decisión ↓</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible 100% Hand-Crafted Table Builder Drawer -->
+        <div class="card ct-builder-drawer hidden" id="ct-builder-drawer">
+          <div class="card-header">
+            <div>
+              <h2>Armar Mesa 100% a Mano (Builder 2–9 Jugadores)</h2>
+              <p class="card-sub">Configura ciegas, ante, straddle, rake, mazo manual/automático, spots mid-hand y el roster completo de asientos</p>
+            </div>
+            <div class="ct-builder-header-actions">
+              <span class="field-label">Plantilla:</span>
+              <button type="button" class="btn btn-ghost btn-sm ct-load-tpl-btn" data-ct-tpl="live_6max_autopilot">6J En Vivo</button>
+              <button type="button" class="btn btn-ghost btn-sm ct-load-tpl-btn" data-ct-tpl="hu_100bb">2J HU</button>
+              <button type="button" class="btn btn-ghost btn-sm ct-load-tpl-btn" data-ct-tpl="sixmax_mixed">6J Mixto</button>
+              <button type="button" class="btn btn-ghost btn-sm ct-load-tpl-btn" data-ct-tpl="sixmax_manual">6J Manual</button>
+              <button type="button" class="btn btn-ghost btn-sm ct-load-tpl-btn" data-ct-tpl="ninemax_fullring">9J Full Ring</button>
+              <button type="button" class="btn-icon" id="btn-ctb-close" title="Contraer Builder">✕</button>
+            </div>
+          </div>
+
+          <!-- Table Rules Grid -->
+          <div class="ct-builder-rules-grid">
+            <label class="field-stack ct-span-2">
+              <span class="field-label">Nombre de la Mesa</span>
+              <input type="text" id="ctb-name" value="Mesa Custom 6-Max Manual" maxlength="64" placeholder="Mi Mesa Real 6-Max">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">SB</span>
+              <input type="number" id="ctb-sb" class="mono" value="0.5" min="0" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">BB</span>
+              <input type="number" id="ctb-bb" class="mono" value="1" min="0.01" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Ante</span>
+              <input type="number" id="ctb-ante" class="mono" value="0" min="0" step="0.1">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Rake %</span>
+              <input type="number" id="ctb-rake-pct" class="mono" value="5" min="0" max="25" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Rake Cap (bb)</span>
+              <input type="number" id="ctb-rake-cap" class="mono" value="3" min="0" max="50" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Modo Mazo</span>
+              <select id="ctb-deck-mode">
+                <option value="auto">Automático (Mazo 52)</option>
+                <option value="manual" selected>100% Manual (Elegir Cartas)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Asiento BTN</span>
+              <select id="ctb-btn-seat"></select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Asiento Hero</span>
+              <select id="ctb-hero-seat"></select>
+            </label>
+            <label class="field-stack ct-span-2">
+              <span class="field-label">Board Inicial Opcional (0, 3, 4 o 5 cartas)</span>
+              <div class="ct-input-with-btn">
+                <input type="text" id="ctb-init-board" class="mono" placeholder="Vacío = Preflop · ej. Ah7d2c">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-ctb-pick-board" title="Elegir cartas con selector visual">🃏 Elegir</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-ctb-clear-board" title="Limpiar board inicial">✕</button>
+              </div>
+              <div class="mini-board-preview" id="ctb-init-board-preview"></div>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Bote Inicial (bb)</span>
+              <input type="number" id="ctb-init-pot" class="mono" min="0" step="0.5" placeholder="Auto">
+            </label>
+          </div>
+
+          <div class="ct-builder-toggles-row">
+            <label class="toggle-check">
+              <input type="checkbox" id="ctb-step-mode" checked>
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Ritmo paso a paso (Simulador en Vivo)</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="ctb-dynamic-eco" checked>
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Tráfico Dinámico (entran/salen/recargan)</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="ctb-straddle">
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Straddle 2×BB (UTG, ≥4J)</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="ctb-advisor" checked>
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Asesor RTA en vivo</span>
+            </label>
+            <label class="toggle-check">
+              <input type="checkbox" id="ctb-autotopup">
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Auto Top-Up entre manos</span>
+            </label>
+          </div>
+
+          <!-- Editable Seat Roster (2..9) -->
+          <div class="ct-roster-builder" id="ct-builder-seats">
+            <div class="ct-roster-builder-head">
+              <div class="ct-roster-title-wrap">
+                <h3>Roster de Asientos</h3>
+                <span class="pill pill-emerald mono" id="ctb-seat-count">6 / 9 asientos</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-ctb-add-seat">+ Agregar Asiento</button>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table ct-builder-table">
+                <thead>
+                  <tr>
+                    <th>Asiento / Pos</th>
+                    <th>Hero</th>
+                    <th>Player ID (SQLite)</th>
+                    <th>Controlador</th>
+                    <th>Stack (bb)</th>
+                    <th>Cartas (Solo Hero)</th>
+                    <th>Estado en la calle</th>
+                    <th>Apuesta calle (bb)</th>
+                    <th class="num">Quitar</th>
+                  </tr>
+                </thead>
+                <tbody id="ctb-roster-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Post-session study: compare the decision you made with the RTA -->
+          <div class="ct-study-box" id="ct-study-box">
+            <div class="ct-study-head">
+              <div>
+                <h3>Comparar mi decisión con el RTA</h3>
+                <p class="card-sub">Para un spot en el que te toca actuar: completá estado y apuesta de cada jugador en la calle, anotá lo que hiciste y recién ahí se muestra la estrategia del RTA. Queda guardado en el Diario de Estudio.</p>
+              </div>
+            </div>
+            <div class="ct-study-form">
+              <label class="field-stack">
+                <span class="field-label">Lo que hiciste</span>
+                <select id="cts-action">
+                  <option value="fold">Fold</option>
+                  <option value="check">Check</option>
+                  <option value="call">Call</option>
+                  <option value="bet">Bet</option>
+                  <option value="raise">Raise</option>
+                  <option value="all_in">All-in</option>
+                </select>
+              </label>
+              <label class="field-stack">
+                <span class="field-label">Monto total en la calle (bb)</span>
+                <input type="number" id="cts-amount" class="mono" min="0" step="0.5" placeholder="Solo bet / raise">
+              </label>
+              <label class="field-stack cts-notes-field">
+                <span class="field-label">Nota (opcional)</span>
+                <input type="text" id="cts-notes" maxlength="200" placeholder="Por qué lo hiciste">
+              </label>
+              <button type="button" class="btn btn-primary" id="btn-cts-compare">Comparar con el RTA</button>
+            </div>
+            <div class="cts-result hidden" id="cts-result" aria-live="polite"></div>
+          </div>
+
+          <div class="ct-builder-footer">
+            <span class="card-sub">Tip: puedes escribir nombres existentes de SQLite para heredar su perfil Bayesiano y RNR al instante.</span>
+            <div class="ct-builder-footer-btns">
+              <button type="button" class="btn btn-ghost" id="btn-ctb-cancel">Ocultar</button>
+              <button type="button" class="btn btn-primary" id="btn-ctb-create">✦ Crear Mesa Custom</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Live "Reglas en Vivo (Sin Detener la Mesa)" Bar -->
+        <div class="card ct-live-rules-bar hidden" id="ct-live-rules-bar">
+          <div class="ct-live-rules-grid">
+            <label class="field-stack">
+              <span class="field-label">SB</span>
+              <input type="number" id="ct-lr-sb" class="mono" value="0.5" min="0" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">BB</span>
+              <input type="number" id="ct-lr-bb" class="mono" value="1" min="0.01" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Ante</span>
+              <input type="number" id="ct-lr-ante" class="mono" value="0" min="0" step="0.1">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Rake %</span>
+              <input type="number" id="ct-lr-rake-pct" class="mono" value="5" min="0" max="25" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Cap (bb)</span>
+              <input type="number" id="ct-lr-rake-cap" class="mono" value="3" min="0" step="0.5">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Aplicación</span>
+              <select id="ct-lr-mode">
+                <option value="next_hand" selected>Próxima mano (sin cortar)</option>
+                <option value="immediate">Inmediato (en vivo)</option>
+              </select>
+            </label>
+            <label class="toggle-check ct-add-redeal-toggle">
+              <input type="checkbox" id="ct-lr-straddle">
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Straddle 2×</span>
+            </label>
+            <div class="ct-add-player-btns">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-ct-lr-apply">✓ Aplicar</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-lr-cancel">Cerrar</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Live "+ Agregar Jugador a la Mesa" Bar (Non-blocking by default!) -->
+        <div class="card ct-add-player-bar hidden" id="ct-add-player-bar">
+          <div class="ct-add-player-grid">
+            <label class="field-stack">
+              <span class="field-label">Player ID</span>
+              <input type="text" id="ct-add-pid" list="ct-known-players" placeholder="Nuevo_Jugador" maxlength="32">
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Controlador</span>
+              <select id="ct-add-ctrl">
+                <option value="bot_tag" selected>Bot TAG</option>
+                <option value="manual">Manual (Mesa Real)</option>
+                <option value="human">Humano</option>
+                <option value="ai_rta">IA Poketext RTA</option>
+                <option value="bot_lag">Bot LAG</option>
+                <option value="bot_calling_station">Bot Calling Station</option>
+                <option value="bot_nit">Bot Nit</option>
+                <option value="bot_tilt">Bot Tilt / Drift</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Stack (bb)</span>
+              <input type="number" id="ct-add-stack" class="mono" value="100" min="1" step="5">
+            </label>
+            <label class="toggle-check ct-add-redeal-toggle" title="Si está desmarcado, entra en la próxima mano sin interrumpir la mano activa">
+              <input type="checkbox" id="ct-add-redeal">
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Forzar reinicio de mano</span>
+            </label>
+            <div class="ct-add-player-btns">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-ct-add-submit">+ Sentar sin cortar</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-add-cancel">Cancelar</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Main Custom Table Workspace -->
+        <div class="table-workspace ct-workspace">
+          <!-- Left Stage Column -->
+          <div class="table-stage-col">
+            <!-- Live Continuous Simulator Control Strip -->
+            <div class="card ct-sim-bar" id="ct-sim-bar">
+              <div class="ct-sim-row">
+                <div class="ct-sim-primary">
+                  <span class="ct-sim-status-pill is-paused" id="ct-sim-status-pill">⏸ PAUSADO</span>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-ct-sim-toggle" disabled>▶ Iniciar Bot</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-sim-step" disabled title="Avanzar 1 acción de rival o iniciar siguiente mano">⏭ +1 Acción</button>
+                  <label class="field-inline ct-sim-speed-field">
+                    <span class="field-label">Velocidad</span>
+                    <select id="ct-sim-speed">
+                      <option value="1400">Lento 1.4s</option>
+                      <option value="750" selected>Normal 0.75s</option>
+                      <option value="300">Rápido 0.3s</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="ct-sim-toggles">
+                  <label class="toggle-check ct-mini-toggle" title="El bot de sala agrega/saca/reemplaza jugadores, hace sit-out y recarga stacks sin detener la mesa">
+                    <input type="checkbox" id="ct-sim-eco">
+                    <span class="toggle-track"></span>
+                    <span class="toggle-text">🌐 Tráfico Sala (Bot)</span>
+                  </label>
+                  <label class="toggle-check ct-mini-toggle">
+                    <input type="checkbox" id="ct-sim-autonext" checked>
+                    <span class="toggle-track"></span>
+                    <span class="toggle-text">Auto-Siguiente Mano</span>
+                  </label>
+                  <label class="toggle-check ct-mini-toggle">
+                    <input type="checkbox" id="ct-sim-hero-auto">
+                    <span class="toggle-track"></span>
+                    <span class="toggle-text">Hero Autopilot</span>
+                  </label>
+                </div>
+              </div>
+              <div class="ct-sync-row">
+                <div class="ct-sync-left">
+                  <span class="field-label">📡 Mesa / Bot Externo:</span>
+                  <select id="ct-session-select" class="ct-session-select mono" title="Cambiar a cualquier sesión activa creada por un bot externo"></select>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-sessions-refresh" title="Actualizar lista de mesas activas">↻</button>
+                </div>
+                <div class="ct-sync-right">
+                  <label class="toggle-check ct-mini-toggle" title="Sincroniza automáticamente cambios enviados por un bot externo vía API (live-patch / action)">
+                    <input type="checkbox" id="ct-sim-sync">
+                    <span class="toggle-track"></span>
+                    <span class="toggle-text">Auto-Sync API (600ms)</span>
+                  </label>
+                  <span class="pill pill-neutral mono" id="ct-state-version" title="Versión de estado en tiempo real">v0</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Oval 2..9 Seat Emerald Poker Table -->
+            <div class="felt-shell ct-felt-shell">
+              <div class="ct-table-stage" id="ct-table-stage">
+                <div class="ct-oval-felt">
+                  <div class="ct-felt-center" id="ct-felt-center">
+                    <div class="ct-empty-felt" id="ct-empty-felt">
+                      <div class="empty-icon">✦</div>
+                      <h3>Simulador Custom de 2 a 9 Jugadores</h3>
+                      <p>Haz clic en un preset superior o configura tu propia mesa en el Builder para simular manos reales con Asesor RTA y perfilado SQLite en vivo.</p>
+                    </div>
+
+                    <div class="ct-active-center hidden" id="ct-active-center">
+                      <div class="pot-cluster">
+                        <span class="street-badge" id="ct-street">PREFLOP · MANO #1</span>
+                        <div class="pot-display">
+                          <span class="pot-label">BOTE</span>
+                          <span class="pot-value mono" id="ct-pot">0.00 bb</span>
+                        </div>
+                      </div>
+                      <div class="ct-rules-pills" id="ct-rules-pills"></div>
+                      <div class="board-slots ct-board-slots" id="ct-board">
+                        <div class="card-slot">FLOP</div>
+                        <div class="card-slot">FLOP</div>
+                        <div class="card-slot">FLOP</div>
+                        <div class="card-slot">TURN</div>
+                        <div class="card-slot">RIVER</div>
+                      </div>
+                      <!-- Finished Hand Banner + Side Pots -->
+                      <div class="ct-result-banner hidden" id="ct-result-banner">
+                        <div class="ct-result-head">
+                          <div class="result-summary" id="ct-result-summary"></div>
+                          <button type="button" class="btn btn-emerald btn-sm" id="btn-ct-banner-next">Siguiente Mano →</button>
+                        </div>
+                        <div class="ct-side-pots" id="ct-side-pots"></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <!-- Dynamic 2..9 Seats Layer -->
+                <div class="ct-seats-layer" id="ct-seats-layer"></div>
+              </div>
+              <div class="ct-stage-hint">
+                <span>Tip: haz clic en cualquier asiento para editar nombre, stack, controlador o quitar jugador (solo Hero ve/asigna sus cartas).</span>
+                <label class="toggle-check ct-mini-toggle">
+                  <input type="checkbox" id="ct-live-advisor-toggle" checked>
+                  <span class="toggle-track"></span>
+                  <span class="toggle-text">Asesor RTA</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Inline Interactive 52-Card Deck Picker (auto-shown when awaiting_cards != null) -->
+            <div class="card ct-picker-panel hidden" id="ct-card-picker-panel">
+              <div class="ct-picker-header">
+                <div>
+                  <div class="ct-picker-title-row">
+                    <span class="pill pill-amber">SELECCIÓN MANUAL</span>
+                    <h3 id="ct-picker-title">Elegí cartas</h3>
+                  </div>
+                  <p class="card-sub" id="ct-picker-subtitle">Las cartas ya en juego están deshabilitadas para impedir duplicados.</p>
+                </div>
+                <div class="ct-picker-selected-preview" id="ct-picker-preview"></div>
+              </div>
+
+              <!-- Showdown Target Selector + Manual Winner Row (only visible in showdown mode) -->
+              <div class="ct-showdown-bar hidden" id="ct-showdown-bar">
+                <div class="ct-sd-section">
+                  <span class="field-label">Revelar cartas por asiento en Showdown:</span>
+                  <div class="ct-sd-seats-row" id="ct-sd-seats-row"></div>
+                </div>
+                <div class="ct-sd-section ct-sd-manual-winner">
+                  <span class="field-label">O elegir ganador manual sin cartas:</span>
+                  <div class="ct-sd-winner-btns" id="ct-sd-winner-btns"></div>
+                </div>
+              </div>
+
+              <!-- 4x13 4-Color Visual Deck Grid -->
+              <div class="ct-deck-grid" id="ct-inline-deck-grid"></div>
+
+              <div class="ct-picker-footer">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-picker-clear">Limpiar selección</button>
+                <div class="ct-picker-footer-right">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-picker-autodeal">🎲 Repartir al azar</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-ct-picker-confirm" disabled>Confirmar Cartas</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Action Dock for Active Seat + Undo + Apply RTA -->
+            <div class="card action-dock ct-action-dock" id="ct-action-dock">
+              <div class="ct-turn-bar">
+                <div class="ct-turn-banner" id="ct-turn-banner">
+                  <span class="muted">Crea o selecciona una mesa para comenzar a operar.</span>
+                </div>
+                <div class="ct-turn-tools">
+                  <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-ct-apply-rta" title="Ejecutar la acción recomendada por el Asesor RTA">⚡ Aplicar sugerencia RTA</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-undo" disabled title="Revertir la última acción manual (Z)">↩ Deshacer (Undo)</button>
+                </div>
+              </div>
+
+              <div class="action-buttons-row">
+                <button type="button" class="btn-action btn-fold" id="ct-act-fold" disabled>
+                  <span>Fold</span>
+                  <kbd>F</kbd>
+                </button>
+                <button type="button" class="btn-action btn-call" id="ct-act-check-call" disabled>
+                  <span id="ct-act-check-call-label">Check</span>
+                  <kbd>C</kbd>
+                </button>
+                <button type="button" class="btn-action btn-raise" id="ct-act-bet-raise" disabled>
+                  <span id="ct-act-bet-raise-label">Bet / Raise</span>
+                  <kbd>↵</kbd>
+                </button>
+              </div>
+
+              <div class="sizing-controls" id="ct-sizing-controls">
+                <div class="sizing-presets">
+                  <button type="button" class="preset-chip" data-ct-frac="0.33" disabled>33% Pot</button>
+                  <button type="button" class="preset-chip" data-ct-frac="0.50" disabled>50% Pot</button>
+                  <button type="button" class="preset-chip" data-ct-frac="0.75" disabled>75% Pot</button>
+                  <button type="button" class="preset-chip" data-ct-frac="1.00" disabled>100% Pot</button>
+                  <button type="button" class="preset-chip preset-allin" data-ct-frac="allin" disabled>All-In</button>
+                </div>
+                <div class="sizing-slider-row">
+                  <input type="range" id="ct-bet-slider" min="1" max="100" step="0.5" value="2.5" disabled>
+                  <div class="bet-input-wrap">
+                    <input type="number" id="ct-bet-input" min="0" max="500" step="0.5" value="2.5" class="mono" disabled>
+                    <span class="input-unit">bb</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Sidebar: Live RTA Advisor + Active Rivals + Hand Log -->
+          <aside class="table-side-col ct-side-col">
+            <div class="card advisor-card">
+              <div class="card-header">
+                <div>
+                  <h2>Asesor RTA en Vivo</h2>
+                  <p class="card-sub" id="ct-adv-sub">Estrategia mixta DCFR+, EV condicional y estado RNR</p>
+                </div>
+                <span class="pill pill-neutral" id="ct-adv-status-pill">En espera</span>
+              </div>
+              <div id="ct-advisor-body" class="advisor-body">
+                <div class="empty-state-compact">
+                  Crea una mesa Custom o elige un preset para recibir recomendaciones DCFR+ / RNR en tiempo real.
+                </div>
+              </div>
+            </div>
+
+            <div class="card ct-feed-card">
+              <div class="card-header">
+                <div>
+                  <h3>Feed en Vivo de la Mesa</h3>
+                  <p class="card-sub">Acciones de rivales, cambios de stack, rebuys y botes en tiempo real</p>
+                </div>
+                <span class="pill pill-neutral mono" id="ct-feed-count">0 eventos</span>
+              </div>
+              <div id="ct-event-feed" class="ct-event-feed">
+                <div class="empty-state-compact">Los eventos en vivo de la mesa aparecerán aquí.</div>
+              </div>
+            </div>
+
+            <div class="card ct-rivals-card">
+              <div class="card-header">
+                <div>
+                  <h3>Rivales Activos en Mano</h3>
+                  <p class="card-sub">Perfil Bayesiano SQLite en vivo (VPIP/PFR y deriva)</p>
+                </div>
+                <span class="pill pill-neutral mono" id="ct-rivals-count">0 activos</span>
+              </div>
+              <div id="ct-rivals-list" class="ct-rivals-list">
+                <div class="empty-state-compact">Los rivales de la mesa aparecerán aquí.</div>
+              </div>
+            </div>
+
+            <div class="card history-card">
+              <div class="card-header">
+                <h3>Registro de la Mano</h3>
+                <span class="muted mono" id="ct-action-count">0 eventos</span>
+              </div>
+              <div id="ct-history-list" class="history-scroll">
+                <div class="empty-state-compact">Las acciones de la mano aparecerán agrupadas por calle aquí.</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- Seat Editor Modal Popover -->
+        <div class="ct-modal-backdrop hidden" id="ct-seat-modal" role="dialog" aria-modal="true" aria-labelledby="ct-sm-title">
+          <div class="card ct-modal-dialog ct-seat-modal-dialog">
+            <div class="card-header">
+              <div>
+                <h2 id="ct-sm-title">Editor de Asiento</h2>
+                <p class="card-sub" id="ct-sm-subtitle">Edita propiedades del asiento en vivo</p>
+              </div>
+              <button type="button" class="btn-icon" id="btn-ct-sm-close" aria-label="Cerrar editor">✕</button>
+            </div>
+            <div class="ct-modal-body">
+              <div class="form-row-2">
+                <label class="field-stack">
+                  <span class="field-label">Player ID (autocompleta SQLite)</span>
+                  <input type="text" id="ct-sm-pid" list="ct-known-players" maxlength="32">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Aplicación del Cambio</span>
+                  <select id="ct-sm-apply-mode">
+                    <option value="next_hand" selected>Próxima mano (sin cortar)</option>
+                    <option value="immediate">Inmediato (en vivo)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label class="field-stack">
+                  <span class="field-label">Controlador</span>
+                  <select id="ct-sm-ctrl">
+                    <option value="human">Humano</option>
+                    <option value="manual">Manual (Mesa Real)</option>
+                    <option value="ai_rta">IA Poketext RTA</option>
+                    <option value="bot_tag">Bot TAG</option>
+                    <option value="bot_lag">Bot LAG</option>
+                    <option value="bot_calling_station">Bot Calling Station</option>
+                    <option value="bot_nit">Bot Nit</option>
+                    <option value="bot_tilt">Bot Tilt / Drift</option>
+                  </select>
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Stack Objetivo (bb)</span>
+                  <input type="number" id="ct-sm-stack" class="mono" min="1" step="1">
+                </label>
+              </div>
+              <div class="ct-sm-quick-row">
+                <label class="field-stack" style="flex:1">
+                  <span class="field-label">Recarga Rápida (+bb)</span>
+                  <input type="number" id="ct-sm-add-bb" class="mono" value="50" step="10">
+                </label>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-sm-rebuy">💵 Recargar Stack</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-sm-swap" title="Reemplaza el jugador en este asiento reiniciando su balance neto">🔄 Swap Jugador</button>
+              </div>
+              <div class="form-row-2">
+                <label class="toggle-check">
+                  <input type="checkbox" id="ct-sm-sitout">
+                  <span class="toggle-track"></span>
+                  <span class="toggle-text">Sit-Out (sin repartir)</span>
+                </label>
+                <label class="toggle-check">
+                  <input type="checkbox" id="ct-sm-hero">
+                  <span class="toggle-track"></span>
+                  <span class="toggle-text">Asignar como Hero</span>
+                </label>
+              </div>
+              <div class="ct-sm-cards-box">
+                <div class="ct-sm-cards-row" id="ct-sm-cards-controls">
+                  <div>
+                    <div class="field-label">Cartas Exactas (Hero)</div>
+                    <div class="ct-sm-cards-preview" id="ct-sm-cards-preview"></div>
+                  </div>
+                  <div class="ct-sm-cards-btns">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-ct-sm-pick-cards">🃏 Elegir Cartas</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-sm-clear-cards">Limpiar</button>
+                  </div>
+                </div>
+                <div class="ct-sm-cards-hidden-note hidden" id="ct-sm-cards-hidden-note">
+                  Cartas ocultas (en una partida real solo se revelan al showdown)
+                </div>
+              </div>
+            </div>
+            <div class="ct-modal-footer">
+              <button type="button" class="btn btn-danger btn-sm" id="btn-ct-sm-remove">🚪 Salir de Mesa</button>
+              <div class="ct-modal-footer-right">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-sm-cancel">Cancelar</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-ct-sm-save">Guardar Cambios</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- On-Demand 52-Card Picker Modal (for Seat Editor, Builder & Add Player) -->
+        <div class="ct-modal-backdrop hidden" id="ct-picker-modal" role="dialog" aria-modal="true" aria-labelledby="ct-pm-title">
+          <div class="card ct-modal-dialog ct-picker-modal-dialog">
+            <div class="card-header">
+              <div>
+                <h2 id="ct-pm-title">Selector de Mazo (52 Cartas · 4 Colores)</h2>
+                <p class="card-sub" id="ct-pm-subtitle">Selecciona cartas únicas; las cartas ocupadas aparecen bloqueadas.</p>
+              </div>
+              <button type="button" class="btn-icon" id="btn-ct-pm-close" aria-label="Cerrar selector">✕</button>
+            </div>
+            <div class="ct-picker-selected-preview" id="ct-pm-preview"></div>
+            <div class="ct-deck-grid" id="ct-modal-deck-grid"></div>
+            <div class="ct-modal-footer">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-pm-clear">Limpiar</button>
+              <div class="ct-modal-footer-right">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-ct-pm-cancel">Cancelar</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-ct-pm-confirm">Confirmar Selección</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 2: LABORATORIO DCFR+ / RNR / RAKE                           -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="tab-solver" role="tabpanel">
+        <div class="solver-layout">
+          <!-- Left Controls Panel -->
+          <div class="card solver-controls">
+            <div class="card-header">
+              <div>
+                <h2>Configuración del Subjuego</h2>
+                <p class="card-sub">Flop isomórfico, Turn 4-card o River exacto</p>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="block-label">Presets de Demostración Instantánea</div>
+              <div class="preset-grid-2">
+                <button type="button" class="spot-preset-btn" data-spot="clairvoyance">
+                  <span class="sp-title">River Polarizado</span>
+                  <span class="sp-sub">Clairvoyance · 0% Rake</span>
+                </button>
+                <button type="button" class="spot-preset-btn" data-spot="river_rake">
+                  <span class="sp-title">Set vs Bluff-Catchers</span>
+                  <span class="sp-sub">River · Rake 5%</span>
+                </button>
+                <button type="button" class="spot-preset-btn" data-spot="turn_exact">
+                  <span class="sp-title">Turn 4-Card Exacto</span>
+                  <span class="sp-sub">Depth-Limited DCFR+</span>
+                </button>
+                <button type="button" class="spot-preset-btn" data-spot="flop_iso">
+                  <span class="sp-title">Flop Isomórfico</span>
+                  <span class="sp-sub">Caché Canónica</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <label class="field-stack">
+                <span class="field-label">Board (3, 4 o 5 cartas)</span>
+                <input type="text" id="slv-board" class="mono" value="AsKd7c2s9h" placeholder="AsKd7c2s9h">
+              </label>
+              <div class="mini-board-preview" id="slv-board-preview"></div>
+
+              <label class="field-stack">
+                <span class="field-label">Rango OOP (Jugador 0)</span>
+                <textarea id="slv-oop" class="mono" rows="2">AA,KK,99,77,76s,65s,54s</textarea>
+              </label>
+              <label class="field-stack">
+                <span class="field-label">Rango IP (Jugador 1)</span>
+                <textarea id="slv-ip" class="mono" rows="2">QQ,JJ,TT,AKs,AQs,AQo,KQs</textarea>
+              </label>
+
+              <div class="form-row-2">
+                <label class="field-stack">
+                  <span class="field-label">Bote (bb)</span>
+                  <input type="number" id="slv-pot" class="mono" value="20" min="1" step="1">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Stack Efectivo (bb)</span>
+                  <input type="number" id="slv-stack" class="mono" value="40" min="1" step="1">
+                </label>
+              </div>
+
+              <div class="form-row-2">
+                <label class="field-stack">
+                  <span class="field-label">Jugador Activo</span>
+                  <select id="slv-acting">
+                    <option value="0" selected>0 = OOP (Fuera de Posición)</option>
+                    <option value="1">1 = IP (En Posición)</option>
+                  </select>
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Bet Sizes (fracc. pot)</span>
+                  <input type="text" id="slv-bets" class="mono" value="0.5, 1.0" placeholder="0.5, 1.0">
+                </label>
+              </div>
+
+              <div class="form-row-3">
+                <label class="field-stack">
+                  <span class="field-label">Rake %</span>
+                  <input type="number" id="slv-rake-pct" class="mono" value="0" min="0" max="15" step="0.5">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Rake Cap</span>
+                  <input type="number" id="slv-rake-cap" class="mono" value="0" min="0" max="20" step="0.5">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Iteraciones</span>
+                  <input type="number" id="slv-iters" class="mono" value="250" min="50" max="1000" step="50">
+                </label>
+              </div>
+            </div>
+
+            <!-- RNR Safe Exploitation Controls -->
+            <div class="section-block rnr-box">
+              <div class="rnr-box-head">
+                <span class="block-label">Explotación Segura RNR</span>
+                <span class="pill pill-violet mono" id="slv-rnr-p-badge">p = 0.00 · GTO</span>
+              </div>
+              <input type="range" id="slv-rnr-p" min="0" max="0.80" step="0.05" value="0">
+
+              <div class="bias-preset-row">
+                <button type="button" class="bias-btn active" data-bias="neutral">Neutral GTO</button>
+                <button type="button" class="bias-btn" data-bias="nit">Over-Folder (80% F)</button>
+                <button type="button" class="bias-btn" data-bias="station">Calling St. (80% C)</button>
+                <button type="button" class="bias-btn" data-bias="maniac">Maniac (50% R)</button>
+              </div>
+
+              <div class="form-row-3">
+                <label class="field-stack">
+                  <span class="field-label">Sesgo Fold</span>
+                  <input type="number" id="slv-bias-fold" class="mono" value="0.40" min="0" max="1" step="0.05">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Sesgo Call</span>
+                  <input type="number" id="slv-bias-call" class="mono" value="0.45" min="0" max="1" step="0.05">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Sesgo Raise</span>
+                  <input type="number" id="slv-bias-raise" class="mono" value="0.15" min="0" max="1" step="0.05">
+                </label>
+              </div>
+
+              <label class="toggle-check compact-toggle">
+                <input type="checkbox" id="slv-compare-gto" checked>
+                <span class="toggle-track"></span>
+                <span class="toggle-text">Comparar vs GTO puro (p = 0)</span>
+              </label>
+            </div>
+
+            <button type="button" class="btn btn-primary btn-full" id="btn-solve-spot">
+              <span class="btn-spinner hidden" id="slv-spinner"></span>
+              <span id="slv-btn-label">Resolver Subjuego</span>
+            </button>
+          </div>
+
+          <!-- Right Results Workspace -->
+          <div class="solver-results">
+            <!-- KPI Strip -->
+            <div class="kpi-strip" id="slv-kpi-strip">
+              <div class="kpi-card">
+                <span class="kpi-label">Calle / Flop Iso</span>
+                <span class="kpi-value mono" id="kpi-street">—</span>
+                <span class="kpi-sub" id="kpi-iso">Esperando cálculo</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">OOP EV</span>
+                <span class="kpi-value mono text-cyan" id="kpi-oop-ev">—</span>
+                <span class="kpi-sub mono" id="kpi-oop-combos">0 combos</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">IP EV</span>
+                <span class="kpi-value mono text-emerald" id="kpi-ip-ev">—</span>
+                <span class="kpi-sub mono" id="kpi-ip-combos">0 combos</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Exploitability</span>
+                <span class="kpi-value mono" id="kpi-exploit">—</span>
+                <span class="kpi-sub mono" id="kpi-iters">0 iters</span>
+              </div>
+              <div class="kpi-card kpi-highlight-violet">
+                <span class="kpi-label">Certificado Seguridad GTO</span>
+                <span class="kpi-value mono" id="kpi-safety">—</span>
+                <span class="kpi-sub" id="kpi-safety-sub">Peor caso vs GTO</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Latencia</span>
+                <span class="kpi-value mono" id="kpi-latency">—</span>
+                <span class="kpi-sub mono" id="kpi-rake">Rake 0%</span>
+              </div>
+            </div>
+
+            <!-- RNR vs GTO Delta Comparison Banner -->
+            <div class="card rnr-delta-card hidden" id="slv-gto-delta-card"></div>
+
+            <!-- Aggregate Strategy Bar + Legend -->
+            <div class="card agg-card">
+              <div class="agg-head">
+                <div>
+                  <h3>Frecuencia Agregada del Rango</h3>
+                  <span class="card-sub" id="slv-agg-sub">Distribución media en el nodo raíz</span>
+                </div>
+                <div class="legend-row" id="slv-legend"></div>
+              </div>
+              <div class="stacked-bar-lg" id="slv-agg-bar">
+                <div class="stacked-placeholder">Resuelve un spot para ver la distribución de acciones</div>
+              </div>
+            </div>
+
+            <!-- 13x13 Matrix + Cell Inspector -->
+            <div class="matrix-workspace">
+              <div class="card matrix-card">
+                <div class="card-header">
+                  <div>
+                    <h3>Matriz Canónica 13×13</h3>
+                    <p class="card-sub">Diagonal: pares · Superior derecha: suited · Inferior izquierda: offsuit</p>
+                  </div>
+                  <span class="pill pill-neutral" id="slv-pin-hint">Hover o clic para fijar celda</span>
+                </div>
+                <div class="hand-matrix-13x13" id="slv-matrix"></div>
+              </div>
+
+              <div class="card inspector-card">
+                <div class="card-header">
+                  <h3>Inspector de Celda</h3>
+                  <button type="button" class="btn-link hidden" id="slv-unpin-btn">Soltar pin</button>
+                </div>
+                <div id="slv-cell-inspector" class="inspector-body">
+                  <div class="empty-state-compact">
+                    Pasa el cursor o haz clic en cualquier celda en rango dentro de la matriz 13×13 para inspeccionar sus combos, frecuencias exactas y EV condicional.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 3: INTELIGENCIA DE JUGADORES                                -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="tab-players" role="tabpanel">
+        <div class="card toolbar-card">
+          <div class="players-toolbar">
+            <div class="players-toolbar-left">
+              <h2>Perfilado Bayesiano Jerárquico (3 Niveles)</h2>
+              <p class="card-sub">Dirichlet-Multinomial · Decaimiento EWMA · Compuerta Segura RNR p(I) · Censura de Showdown</p>
+            </div>
+            <div class="players-toolbar-right">
+              <span class="pill pill-neutral mono" id="ply-pool-summary">Pool: 0 jugadores · 0 manos recientes</span>
+              <button type="button" class="btn btn-secondary" id="btn-refresh-players">↻ Actualizar Base de Datos</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="players-layout">
+          <!-- Left: Selectable Player Roster -->
+          <div class="card roster-card">
+            <div class="roster-head">
+              <h3>Roster de Jugadores</h3>
+              <input type="search" id="ply-search" placeholder="Filtrar player_id..." class="roster-search">
+            </div>
+            <div class="table-scroll">
+              <table class="data-table roster-table">
+                <thead>
+                  <tr>
+                    <th>Jugador</th>
+                    <th class="num">Manos</th>
+                    <th>Arquetipo</th>
+                    <th class="num">VPIP/PFR</th>
+                    <th class="num">Neto</th>
+                  </tr>
+                </thead>
+                <tbody id="ply-roster-body">
+                  <tr><td colspan="5" class="empty-cell">Cargando jugadores...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Right: Detailed Bayesian Opponent Profile -->
+          <div class="player-detail-col" id="ply-detail-pane">
+            <div class="card empty-detail-card">
+              <div class="empty-state-lg">
+                <div class="empty-icon">◉</div>
+                <h3>Selecciona un jugador del roster</h3>
+                <p>Inspecciona sus estadísticas HUD, distribución posterior Dirichlet de 6 arquetipos, estado de la compuerta segura RNR p(I) por nodo y análisis de censura en showdowns.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom: Pool Priors & Recent Hands -->
+        <div class="card pool-card">
+          <div class="card-header">
+            <div>
+              <h3>Historial Reciente en SQLite y Priors Empíricos del Pool</h3>
+              <p class="card-sub">Últimas manos persistidas desde Mesa Privada o Arena Benchmark</p>
+            </div>
+            <span class="muted mono" id="ply-recent-count">0 manos</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Hand ID</th>
+                  <th>Hero vs Villain</th>
+                  <th>Board</th>
+                  <th>Calle</th>
+                  <th class="num">Bote</th>
+                  <th class="num">Hero Neto</th>
+                  <th class="num">AIVAT Neto</th>
+                  <th>SD</th>
+                </tr>
+              </thead>
+              <tbody id="ply-recent-hands-body">
+                <tr><td colspan="8" class="empty-cell">Sin manos persistidas todavía.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 4: ARENA BENCHMARK A/B                                      -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="tab-study" role="tabpanel">
+        <div class="study-grid">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Importar historiales de mano</h2>
+                <p class="card-sub">Exportá tus manos desde la sala (PokerStars o GGPoker, cash NLHE) y cargalas acá después de la sesión. Cada mano se reproduce en el simulador y alimenta los perfiles de jugadores en SQLite.</p>
+              </div>
+            </div>
+            <div class="sth-form">
+              <label class="sth-file">
+                <span class="field-label">Archivos .txt</span>
+                <input type="file" id="sth-files" accept=".txt,text/plain" multiple>
+              </label>
+              <label class="field-stack">
+                <span class="field-label">O pegá el texto</span>
+                <textarea id="sth-text" rows="5" class="mono" placeholder="PokerStars Hand #… / Poker Hand #RC…"></textarea>
+              </label>
+              <div class="sth-options">
+                <label class="toggle-check">
+                  <input type="checkbox" id="sth-review" checked>
+                  <span class="toggle-track"></span>
+                  <span class="toggle-text">Comparar cada decisión del Hero con el RTA (más lento)</span>
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Rake %</span>
+                  <input type="number" id="sth-rake-pct" class="mono" value="5" min="0" max="25" step="0.5">
+                </label>
+                <label class="field-stack">
+                  <span class="field-label">Tope de rake (bb)</span>
+                  <input type="number" id="sth-rake-cap" class="mono" value="3" min="0" step="0.5">
+                </label>
+              </div>
+              <div class="cti-actions">
+                <button type="button" class="btn btn-primary" id="btn-sth-import">Importar manos</button>
+                <button type="button" class="btn btn-ghost" id="btn-sth-cancel" disabled>Detener</button>
+                <span class="muted" id="sth-status" role="status" aria-live="polite"></span>
+              </div>
+              <div class="sth-progress hidden" id="sth-progress"><span id="sth-progress-fill"></span></div>
+              <div class="sth-result hidden" id="sth-result"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Diario de estudio</h2>
+                <p class="card-sub">Tus decisiones comparadas con el RTA: de capturas, del builder y de historiales importados.</p>
+              </div>
+              <div class="std-filters">
+                <select id="std-source" aria-label="Filtrar por origen">
+                  <option value="">Todo</option>
+                  <option value="screenshot">Capturas</option>
+                  <option value="hand_history">Historiales</option>
+                  <option value="manual">Builder</option>
+                </select>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-std-refresh">Actualizar</button>
+              </div>
+            </div>
+            <div class="kpi-strip std-kpis" id="std-kpis"></div>
+            <div class="std-breakdown" id="std-breakdown"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Decisiones revisadas</h2>
+              <p class="card-sub">Ordenadas de la más reciente a la más vieja. Tocá una fila para ver la estrategia completa del RTA.</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table std-table">
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>Origen</th>
+                  <th>Spot</th>
+                  <th>Cartas</th>
+                  <th>Board</th>
+                  <th>Tu jugada</th>
+                  <th>RTA</th>
+                  <th class="num">Tu frec.</th>
+                  <th>Veredicto</th>
+                  <th class="num">EV cedido</th>
+                  <th class="num"></th>
+                </tr>
+              </thead>
+              <tbody id="std-body">
+                <tr><td colspan="11" class="empty-cell">Todavía no hay decisiones revisadas.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="tab-bench" role="tabpanel">
+        <!-- Launch Controls -->
+        <div class="card toolbar-card">
+          <div class="bench-controls-grid">
+            <label class="field-stack">
+              <span class="field-label">Arquetipo Oponente</span>
+              <select id="bnc-opponent">
+                <option value="calling_station" selected>Calling Station (Loose Passive)</option>
+                <option value="nit">Nit (Over-Folder)</option>
+                <option value="lag">LAG (Loose Aggressive)</option>
+                <option value="tag">TAG (Tight Aggressive)</option>
+                <option value="tilt_drift">Tilt / Drift No Estacionario</option>
+                <option value="random">Aleatorio Legal (Sanity Check)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Deals Duplicados (×2 manos espejadas)</span>
+              <select id="bnc-deals">
+                <option value="20">20 deals (40 manos espejadas)</option>
+                <option value="40" selected>40 deals (80 manos espejadas)</option>
+                <option value="80">80 deals (160 manos espejadas)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Rake %</span>
+              <select id="bnc-rake">
+                <option value="0">0% (Sin Rake)</option>
+                <option value="0.05" selected>5% (Cap 3 bb)</option>
+              </select>
+            </label>
+            <label class="field-stack">
+              <span class="field-label">Semilla</span>
+              <input type="number" id="bnc-seed" class="mono" value="2026" step="1">
+            </label>
+            <label class="toggle-check bench-toggle">
+              <input type="checkbox" id="bnc-ab-mode" checked>
+              <span class="toggle-track"></span>
+              <span class="toggle-text">Comparación A/B: GTO Puro vs RNR Adaptativo</span>
+            </label>
+            <button type="button" class="btn btn-primary bench-run-btn" id="btn-run-bench">
+              <span class="btn-spinner hidden" id="bnc-spinner"></span>
+              <span id="bnc-btn-label">Ejecutar Benchmark A/B</span>
+            </button>
+          </div>
+          <div class="bench-progress hidden" id="bnc-progress">
+            <div class="progress-bar-indeterminate"></div>
+            <span class="mono" id="bnc-progress-text">Ejecutando Duplicate Match + estimador AIVAT...</span>
+          </div>
+        </div>
+
+        <!-- A/B Delta Strip -->
+        <div class="card ab-delta-banner hidden" id="bnc-delta-banner"></div>
+
+        <!-- Arm A vs Arm B Side-by-Side Cards -->
+        <div class="bench-arms-grid" id="bnc-arms-grid">
+          <div class="card empty-detail-card bench-empty-span">
+            <div class="empty-state-lg">
+              <div class="empty-icon">▤</div>
+              <h3>Arena de Evaluación Estadística A/B</h3>
+              <p>Ejecuta un Duplicate Match con corrección de suerte AIVAT para comparar <strong>Brazo A (GTO Puro)</strong> frente a <strong>Brazo B (RNR Adaptativo)</strong>, o selecciona cualquier ejecución guardada en el historial inferior.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Charts Row: Forest Plot CI95% + EV by Street -->
+        <div class="bench-charts-grid hidden" id="bnc-charts-grid">
+          <div class="card chart-card">
+            <div class="card-header">
+              <div>
+                <h3>Forest Plot — Intervalos de Confianza 95% (bb/100)</h3>
+                <p class="card-sub">Comparativa visual de reducción de varianza: Raw vs Duplicate vs AIVAT</p>
+              </div>
+              <div class="legend-row" id="bnc-forest-legend"></div>
+            </div>
+            <div class="svg-chart-wrap" id="bnc-forest-svg"></div>
+          </div>
+
+          <div class="card chart-card">
+            <div class="card-header">
+              <div>
+                <h3>EV por Calle Final (AIVAT bb/100)</h3>
+                <p class="card-sub">Desglose de rentabilidad por calle de cierre de la mano</p>
+              </div>
+            </div>
+            <div id="bnc-street-chart" class="street-bars-wrap"></div>
+          </div>
+        </div>
+
+        <!-- Post-match Villain Profile Summary -->
+        <div class="card hidden" id="bnc-villain-after"></div>
+
+        <!-- Saved Benchmarks History -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Historial de Benchmarks Guardados</h3>
+              <p class="card-sub">Haz clic en cualquier fila para inspeccionar sus métricas y gráficos</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-bench">↻ Recargar</button>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table clickable-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Experimento</th>
+                  <th>Enfrentamiento</th>
+                  <th class="num">Manos</th>
+                  <th class="num">Raw bb/100</th>
+                  <th class="num">AIVAT+Dup bb/100</th>
+                  <th class="num">Var. Red.</th>
+                  <th class="num">p50 / p95</th>
+                </tr>
+              </thead>
+              <tbody id="bnc-history-body">
+                <tr><td colspan="8" class="empty-cell">Cargando historial de benchmarks...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

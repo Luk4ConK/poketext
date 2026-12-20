@@ -1,0 +1,19 @@
+{
+ "player_id": "tilter",
+ "node_key": "preflop_rfi",
+ "rnr_p": 0.134408,
+ "villain_posterior": {
+  "fold": 0.296335,
+  "call": 0.144983,
+  "raise": 0.558682
+ },
+ "gto_reference": {
+  "fold": 0.68,
+  "call": 0.04,
+  "raise": 0.28
+ },
+ "dominant_archetype": "Maniac",
+ "confidence_gap": 0.067513,
+ "drift_alert": null,
+ "reason": "certified_deviation+kl_budget_scaled"
+}

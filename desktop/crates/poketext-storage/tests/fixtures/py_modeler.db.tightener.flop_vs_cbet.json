@@ -1,0 +1,19 @@
+{
+ "player_id": "tightener",
+ "node_key": "flop_vs_cbet",
+ "rnr_p": 0.0,
+ "villain_posterior": {
+  "fold": 0.289036,
+  "call": 0.491891,
+  "raise": 0.219073
+ },
+ "gto_reference": {
+  "fold": 0.38,
+  "call": 0.48,
+  "raise": 0.14
+ },
+ "dominant_archetype": "LAG",
+ "confidence_gap": -0.157687,
+ "drift_alert": "tightening_down",
+ "reason": "within_ci95_gto_anchor"
+}

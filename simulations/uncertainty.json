@@ -1,0 +1,150 @@
+{
+ "believed_wr": 4.0,
+ "true_wr_prior": {
+  "mean": 2.0,
+  "sd": 2.0
+ },
+ "p_true_lt_0": 0.15865525393145713,
+ "p_true_lt_1": 0.30853753872598694,
+ "p_true_lt_2": 0.5,
+ "p_true_lt_believed": 0.8413447460685428,
+ "configs": [
+  {
+   "stake": "NL25",
+   "rakeback": 0.3,
+   "hands_month": 72000,
+   "exp_annual_believed": 13276.199622515656,
+   "exp_annual_uncertain": 8966.785029778523,
+   "median_annual_uncertain": 8977.386316489086,
+   "p10_annual_uncertain": 2757.480003516483,
+   "p90_annual_uncertain": 15179.711359181008,
+   "p_annual_ge_target_believed": 0.145685,
+   "p_annual_ge_target_uncertain": 0.085705,
+   "p_annual_neg_believed": 0.0,
+   "p_annual_neg_uncertain": 0.03271,
+   "p_month_ge_target_believed": 0.37929,
+   "p_month_ge_target_uncertain": 0.22494,
+   "p_month_neg_believed": 0.042095,
+   "p_month_neg_uncertain": 0.153195
+  },
+  {
+   "stake": "NL50",
+   "rakeback": 0.3,
+   "hands_month": 72000,
+   "exp_annual_believed": 25133.889062854127,
+   "exp_annual_uncertain": 16522.499856702867,
+   "median_annual_uncertain": 16512.501908006496,
+   "p10_annual_uncertain": 4054.929306437984,
+   "p90_annual_uncertain": 29024.56342951268,
+   "p_annual_ge_target_believed": 0.984615,
+   "p_annual_ge_target_uncertain": 0.537785,
+   "p_annual_neg_believed": 0.0,
+   "p_annual_neg_uncertain": 0.04471,
+   "p_month_ge_target_believed": 0.7347,
+   "p_month_ge_target_uncertain": 0.52015,
+   "p_month_neg_believed": 0.049955,
+   "p_month_neg_uncertain": 0.17399
+  },
+  {
+   "stake": "NL25",
+   "rakeback": 0.0,
+   "hands_month": 72000,
+   "exp_annual_believed": 7446.325139891364,
+   "exp_annual_uncertain": 3124.1580289654507,
+   "median_annual_uncertain": 3126.15888820955,
+   "p10_annual_uncertain": -3078.6254416732545,
+   "p90_annual_uncertain": 9322.778582205046,
+   "p_annual_ge_target_believed": 0.00011,
+   "p_annual_ge_target_uncertain": 0.004885,
+   "p_annual_neg_believed": 0.000375,
+   "p_annual_neg_uncertain": 0.260345,
+   "p_month_ge_target_believed": 0.144115,
+   "p_month_ge_target_uncertain": 0.07782,
+   "p_month_neg_believed": 0.166135,
+   "p_month_neg_uncertain": 0.359955
+  },
+  {
+   "stake": "NL50",
+   "rakeback": 0.0,
+   "hands_month": 72000,
+   "exp_annual_believed": 16075.043705943417,
+   "exp_annual_uncertain": 7386.882231847899,
+   "median_annual_uncertain": 7409.861952545531,
+   "p10_annual_uncertain": -5050.488106927935,
+   "p90_annual_uncertain": 19787.900140974005,
+   "p_annual_ge_target_believed": 0.54326,
+   "p_annual_ge_target_uncertain": 0.198195,
+   "p_annual_neg_believed": 0.000215,
+   "p_annual_neg_uncertain": 0.222735,
+   "p_month_ge_target_believed": 0.51299,
+   "p_month_ge_target_uncertain": 0.319825,
+   "p_month_neg_believed": 0.146385,
+   "p_month_neg_uncertain": 0.336315
+  }
+ ],
+ "posterior_after_observing_believed": [
+  {
+   "hands": 10000,
+   "se_observed": 9.5,
+   "post_mean": 2.08,
+   "post_sd": 1.96,
+   "p_true_gt_0": 0.857,
+   "p_true_ge_2": 0.517,
+   "p_true_ge_believed": 0.164
+  },
+  {
+   "hands": 25000,
+   "se_observed": 6.01,
+   "post_mean": 2.2,
+   "post_sd": 1.9,
+   "p_true_gt_0": 0.877,
+   "p_true_ge_2": 0.542,
+   "p_true_ge_believed": 0.171
+  },
+  {
+   "hands": 50000,
+   "se_observed": 4.25,
+   "post_mean": 2.36,
+   "post_sd": 1.81,
+   "p_true_gt_0": 0.904,
+   "p_true_ge_2": 0.579,
+   "p_true_ge_believed": 0.183
+  },
+  {
+   "hands": 100000,
+   "se_observed": 3.0,
+   "post_mean": 2.61,
+   "post_sd": 1.66,
+   "p_true_gt_0": 0.942,
+   "p_true_ge_2": 0.644,
+   "p_true_ge_believed": 0.203
+  },
+  {
+   "hands": 250000,
+   "se_observed": 1.9,
+   "post_mean": 3.05,
+   "post_sd": 1.38,
+   "p_true_gt_0": 0.987,
+   "p_true_ge_2": 0.777,
+   "p_true_ge_believed": 0.245
+  },
+  {
+   "hands": 500000,
+   "se_observed": 1.34,
+   "post_mean": 3.38,
+   "post_sd": 1.12,
+   "p_true_gt_0": 0.999,
+   "p_true_ge_2": 0.892,
+   "p_true_ge_believed": 0.289
+  },
+  {
+   "hands": 1000000,
+   "se_observed": 0.95,
+   "post_mean": 3.63,
+   "post_sd": 0.86,
+   "p_true_gt_0": 1.0,
+   "p_true_ge_2": 0.971,
+   "p_true_ge_believed": 0.334
+  }
+ ]
+}

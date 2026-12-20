@@ -1,0 +1,12 @@
+[package]
+name = "poketext-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+once_cell.workspace = true

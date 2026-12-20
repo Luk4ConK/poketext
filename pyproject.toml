@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "poketext"
+version = "0.1.0"
+description = "API-native real-time NLHE poker decision engine, DCFR river solver, and Duplicate/AIVAT benchmark harness for consented research platforms."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+vision = [
+    "anthropic>=2.23",
+]
+
+[project.scripts]
+poketext = "poketext.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

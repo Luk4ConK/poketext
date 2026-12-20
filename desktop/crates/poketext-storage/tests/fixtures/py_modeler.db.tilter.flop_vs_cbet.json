@@ -1,0 +1,19 @@
+{
+ "player_id": "tilter",
+ "node_key": "flop_vs_cbet",
+ "rnr_p": 0.0,
+ "villain_posterior": {
+  "fold": 0.146988,
+  "call": 0.470949,
+  "raise": 0.382063
+ },
+ "gto_reference": {
+  "fold": 0.38,
+  "call": 0.48,
+  "raise": 0.14
+ },
+ "dominant_archetype": "Maniac",
+ "confidence_gap": -0.076657,
+ "drift_alert": null,
+ "reason": "within_ci95_gto_anchor"
+}

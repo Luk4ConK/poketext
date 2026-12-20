@@ -1,0 +1,25 @@
+[package]
+name = "poketext-desktop"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+poketext-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-window-state = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+base64.workspace = true
+percent-encoding = "2"
+poketext-storage = { path = "../crates/poketext-storage" }
+poketext-vision = { path = "../crates/poketext-vision" }
+poketext-engine = { path = "../crates/poketext-engine" }
+poketext-tables = { path = "../crates/poketext-tables" }
+poketext-study = { path = "../crates/poketext-study" }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

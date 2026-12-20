@@ -1,0 +1,23 @@
+[package]
+name = "track-d-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Stand-alone diagnostic crate (NOT a workspace member): runs the same RNR-arm matches as
+# poketext-bench and dumps the villain's per-node counts, the router's RNR activations per
+# villain node / reason, and a per-hand drift-alert timeline from the opponent modeler.
+[workspace]
+
+[dependencies]
+poketext-core = { path = "../../../crates/poketext-core" }
+poketext-engine = { path = "../../../crates/poketext-engine" }
+poketext-tables = { path = "../../../crates/poketext-tables" }
+poketext-storage = { path = "../../../crates/poketext-storage" }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16

@@ -1,0 +1,21 @@
+AA 6max BTN RFI after 3 folds, rake 0%                     {"fold": 0.07499999999999996, "raise": 0.925}
+AA 6max BTN RFI after 3 folds, rake 5%                     {"fold": 0.135, "raise": 0.865}
+AA 9max BTN RFI after 6 folds, rake 0%                     {"fold": 0.15000000000000002, "raise": 0.85}
+KK HU BTN RFI, rake 5%                                     {"fold": 0.06000000000000005, "raise": 0.94}
+AA BB vs UTG open-shove 25bb (6max)                        {"call": 0.03, "fold": 0.97}
+AA HU BB vs BTN open-shove 10bb                            {"call": 0.03, "fold": 0.97}
+AA UTG vs BB 3-bet shove 25bb (6max)                       {"fold": 1.0}
+AA BB vs UTG 4-bet shove 100bb (6max)                      {"fold": 1.0}
+AKo HJ vs UTG 4-bet 100bb (6max)                           {"fold": 0.5, "raise": 0.5}
+72o BB vs UTG open 40bb (6max)                             {"call": 0.03, "fold": 0.97}
+KQo BB vs open 40bb, call NOT legal                        {"call": 0.03, "fold": 0.97}
+JJ HU BTN vs 3-bet 100bb rake 10%                          {"call": 0.85, "fold": 0.15000000000000002}
+AA BB vs open, RNR p=1 villain fold 5%                     {"fold": 0.12, "raise": 0.88}
+
+thread 'main' (18208) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core\src\num\f64.rs:1643:9:
+min > max, or either was NaN. min = 50.0, max = 10.0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+router decide with min_amount 50 > max_amount 10           PANIC
+river solve, one combo weight=inf, rnr_p=NaN               rnr_p=0 strategy[0]=[0.3333333333333333, 0.3333333333333333, 0.3333333333333333] oop_ev=NaN
+river solve, stack=NaN                                     oop_ev=10 strategy=[1.0]
+river solve, max_combos_per_side=0                         Ok(false)

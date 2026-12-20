@@ -1,0 +1,57 @@
+total violations: 40
+dead_hand_never_calls                                       30189 evaluated      0 violations worst 0.00000
+ev_sum_equals_pot_minus_rake                                12500 evaluated      0 violations worst 0.00000
+exploitability_at_400_below_target.flop                       375 evaluated      0 violations worst 0.00000
+exploitability_at_400_below_target.river                     2000 evaluated      0 violations worst 0.00000
+exploitability_at_400_below_target.turn                       750 evaluated      0 violations worst 0.00000
+exploitability_below_target.flop                             1500 evaluated      2 violations worst 1.06090
+    e.g. [flop:1148] flop oop_first board=AsJc5h pot=23.38 stack=148.68 acting=0 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=262 ip=49 expl=1.0609% iters=120
+    e.g. [flop:1162] flop oop_first board=3h4hKc pot=69.33 stack=503.57 acting=0 c0=0.00 c1=0.00 rake=0.032 cap=0.00 oop=218 ip=54 expl=0.4458% iters=120
+exploitability_below_target.river                            8000 evaluated      0 violations worst 0.00000
+exploitability_below_target.turn                             3000 evaluated      1 violations worst 0.39481
+    e.g. [turn:1062] turn oop_first board=AsAhQd8s pot=20.53 stack=152.66 acting=0 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=229 ip=93 expl=0.3948% iters=160
+exploitability_non_negative                                 12500 evaluated      0 violations worst 0.00000
+exploitability_trend_down_with_iterations.flop                375 evaluated      0 violations worst 0.00000
+exploitability_trend_down_with_iterations.river              2000 evaluated      0 violations worst 0.00000
+exploitability_trend_down_with_iterations.turn                750 evaluated      1 violations worst 0.03605
+    e.g. [turn:2056] turn ip_after_check board=4d2dAsKc pot=10.05 stack=49.77 acting=1 c0=0.00 c1=0.00 rake=0.036 cap=1.66 oop=221 ip=229 seq=[0.3189558994087987, 0.07004424217045124, 0.018863204556578066, 0.006475358136160299, 0.10609296694250768]
+info_exploitability_step_monotone.flop                        375 evaluated      4 violations worst 6.38152
+    e.g. [flop:124] flop ip_after_check board=As5s7s pot=83.93 stack=160.77 acting=1 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=122 ip=11 seq=[0.22602518845435682, 0.06764016868095746, 0.23368204861917707, 0.04318056526884939, 0.008111934571883306]
+    e.g. [flop:780] flop ip_after_check board=Ah2h6s pot=13.69 stack=78.14 acting=1 c0=0.00 c1=0.00 rake=0.049 cap=0.00 oop=228 ip=141 seq=[0.27539842561476735, 0.07628278568918567, 0.3321705525646118, 0.08353870205670688, 0.015938972364343273]
+info_exploitability_step_monotone.river                      2000 evaluated     24 violations worst 2.51231
+    e.g. [river:1012] river ip_vs_bet board=7d9c9dAc5s pot=64.94 stack=515.87 acting=1 c0=21.43 c1=0.00 rake=0.000 cap=0.00 oop=163 ip=45 seq=[0.3793675264077471, 0.7397914180440126, 0.155932983681312, 0.021771011328946214, 0.0050968795503711405]
+    e.g. [river:1024] river oop_vs_bet board=QcTd9s5sTh pot=83.53 stack=449.37 acting=0 c0=0.00 c1=27.56 rake=0.074 cap=4.45 oop=120 ip=120 seq=[0.36100920791292684, 0.11550258729933763, 0.2560794684833664, 0.058351553115015845, 0.009786781391078308]
+info_exploitability_step_monotone.turn                        750 evaluated      8 violations worst 0.48320
+    e.g. [turn:724] turn oop_first board=8s3dQh2h pot=90.59 stack=68.46 acting=0 c0=0.00 c1=0.00 rake=0.023 cap=0.00 oop=57 ip=57 seq=[0.3446953029767232, 0.10893177849048577, 0.14946663863016066, 0.03395512397409555, 0.00713723400182138]
+    e.g. [turn:1776] turn oop_vs_bet board=7d8h9c7s pot=29.15 stack=145.52 acting=0 c0=0.00 c1=9.62 rake=0.000 cap=0.00 oop=229 ip=110 seq=[0.2164899582059989, 0.054500708915841765, 0.013362998462237591, 0.12064843155301931, 0.020714479860327695]
+info_rake_defend_not_higher_with_raises.flop                  488 evaluated      0 violations worst 0.00000
+info_rake_defend_not_higher_with_raises.river                2762 evaluated      0 violations worst 0.00000
+info_rake_defend_not_higher_with_raises.turn                 1014 evaluated      0 violations worst 0.00000
+no_nan_or_inf                                               12500 evaluated      0 violations worst 0.00000
+nuts_never_fold                                             25839 evaluated      0 violations worst 0.00000
+rake_never_more_calls_call_or_fold.flop                       488 evaluated      0 violations worst 0.00000
+rake_never_more_calls_call_or_fold.river                     2762 evaluated      0 violations worst 0.00000
+rake_never_more_calls_call_or_fold.turn                      1014 evaluated      0 violations worst 0.00000
+rnr_outputs_valid                                            3125 evaluated      0 violations worst 0.00000
+rnr_p0_equals_gto                                            3125 evaluated      0 violations worst 0.00000
+root_actions_legal                                          12500 evaluated      0 violations worst 0.00000
+router_action_legal.flop                                     3000 evaluated      0 violations worst 0.00000
+router_action_legal.river                                    3000 evaluated      0 violations worst 0.00000
+router_action_legal.turn                                     3000 evaluated      0 violations worst 0.00000
+router_amount_legal.flop                                     3000 evaluated      0 violations worst 0.00000
+router_amount_legal.river                                    3000 evaluated      0 violations worst 0.00000
+router_amount_legal.turn                                     3000 evaluated      0 violations worst 0.00000
+router_ok.flop                                               3000 evaluated      0 violations worst 0.00000
+router_ok.river                                              3000 evaluated      0 violations worst 0.00000
+router_ok.turn                                               3000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.flop                           3000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.river                          3000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.turn                           3000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.flop                         3000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.river                        3000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.turn                         3000 evaluated      0 violations worst 0.00000
+router_values_finite.flop                                    3000 evaluated      0 violations worst 0.00000
+router_values_finite.river                                   3000 evaluated      0 violations worst 0.00000
+router_values_finite.turn                                    3000 evaluated      0 violations worst 0.00000
+solve_ok                                                    12500 evaluated      0 violations worst 0.00000
+strategy_is_distribution                                    12500 evaluated      0 violations worst 0.00000

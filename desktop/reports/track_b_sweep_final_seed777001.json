@@ -1,0 +1,687 @@
+{
+  "seed": 777001,
+  "max_combos": 80,
+  "extra_every": 4,
+  "counts": {
+    "river": 6000,
+    "turn": 3000,
+    "flop": 1500,
+    "router_per_street": 3000,
+    "preflop_grid": false
+  },
+  "elapsed_s": 102.7716117,
+  "total_violations": 39,
+  "sections": {
+    "river": {
+      "checks": {
+        "dead_hand_never_calls": {
+          "evaluated": 15938,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "ev_sum_equals_pot_minus_rake": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_at_400_below_target.river": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_below_target.river": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_non_negative": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_trend_down_with_iterations.river": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "info_exploitability_400_below_50.river": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "info_exploitability_step_monotone.river": {
+          "evaluated": 1500,
+          "violations": 22,
+          "worst": 4.9298389448563045,
+          "examples": [
+            "[river:412] river ip_after_check board=8d3s9cTcQd pot=14.52 stack=26.35 acting=1 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=219 ip=114 seq=[0.3643843859004471, 0.09443187863484852, 0.018711537605825397, 0.051264811698736, 0.009350492650678664]",
+            "[river:728] river oop_first board=3dTs9cTh2s pot=10.42 stack=18.87 acting=0 c0=0.00 c1=0.00 rake=0.066 cap=1.31 oop=27 ip=230 seq=[1.1580026808999047, 0.3653889446078383, 0.10813442533562408, 0.03603649599880534, 0.09986998269364761]",
+            "[river:1012] river ip_vs_bet board=7d9c9dAc5s pot=64.94 stack=515.87 acting=1 c0=21.43 c1=0.00 rake=0.000 cap=0.00 oop=163 ip=45 seq=[0.4723889347994457, 0.19614301534532025, 0.058645174297879576, 0.00955213677984174, 0.03341641757635283]",
+            "[river:1024] river oop_vs_bet board=QcTd9s5sTh pot=83.53 stack=449.37 acting=0 c0=0.00 c1=27.56 rake=0.074 cap=4.45 oop=120 ip=120 seq=[0.41482451289476785, 0.10893284460463684, 0.23922582513417423, 0.04321221799422847, 0.006507223116031817]",
+            "[river:1084] river ip_after_check board=5d4dAcJh2h pot=30.24 stack=48.45 acting=1 c0=0.00 c1=0.00 rake=0.065 cap=4.27 oop=126 ip=220 seq=[0.27189613578242705, 0.0912227775422244, 0.026359645587477963, 0.05399948624772043, 0.011771761885000304]"
+          ]
+        },
+        "info_rake_defend_not_higher_with_raises.river": {
+          "evaluated": 2060,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "no_nan_or_inf": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "nuts_never_fold": {
+          "evaluated": 10719,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rake_never_more_calls_call_or_fold.river": {
+          "evaluated": 2060,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_outputs_valid": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_p0_equals_gto": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "root_actions_legal": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "solve_ok": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "strategy_is_distribution": {
+          "evaluated": 6000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        }
+      },
+      "samples": {
+        "exploitability_at_400.river": {
+          "n": 1500,
+          "non_finite": 0,
+          "mean": 0.004697401940871775,
+          "p50": 0.0011322026814536235,
+          "p95": 0.02217420160218067,
+          "max": 0.09986998269364761,
+          "min": 1.3806690643482284e-6
+        },
+        "exploitability_pct_pot.river": {
+          "n": 6000,
+          "non_finite": 0,
+          "mean": 0.08010866003380702,
+          "p50": 0.06913970293709076,
+          "p95": 0.21788270788557784,
+          "max": 0.24987760296601347,
+          "min": 0.0004622380668882991
+        },
+        "iterations.river": {
+          "n": 6000,
+          "non_finite": 0,
+          "mean": 64.21666666666667,
+          "p50": 50.0,
+          "p95": 100.0,
+          "max": 200.0,
+          "min": 50.0
+        },
+        "latency_ms.river": {
+          "n": 6000,
+          "non_finite": 0,
+          "mean": 22.371301266666638,
+          "p50": 7.9988,
+          "p95": 99.9168,
+          "max": 202.1368,
+          "min": 0.3327
+        },
+        "rake_call_delta_call_or_fold.river": {
+          "n": 2060,
+          "non_finite": 0,
+          "mean": -0.00958360425657955,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0,
+          "min": -0.15686175298218474
+        },
+        "rake_defend_delta_with_raises.river": {
+          "n": 2060,
+          "non_finite": 0,
+          "mean": -0.009652945499813872,
+          "p50": 0.0,
+          "p95": 0.0009150164092208701,
+          "max": 0.016514209684311165,
+          "min": -0.15686175298218474
+        }
+      }
+    },
+    "turn": {
+      "checks": {
+        "dead_hand_never_calls": {
+          "evaluated": 229,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "ev_sum_equals_pot_minus_rake": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_at_400_below_target.turn": {
+          "evaluated": 750,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_below_target.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_non_negative": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_trend_down_with_iterations.turn": {
+          "evaluated": 750,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "info_exploitability_400_below_50.turn": {
+          "evaluated": 750,
+          "violations": 1,
+          "worst": 0.06725804104224954,
+          "examples": [
+            "[turn:1672] turn ip_vs_bet board=7h2h7c5c pot=43.33 stack=263.09 acting=1 c0=10.83 c1=0.00 rake=0.000 cap=0.00 oop=243 ip=249 seq=[0.3669361956923858, 0.10843320137380734, 0.028128204620274773, 0.006341035805103317, 0.17569124241605688]"
+          ]
+        },
+        "info_exploitability_step_monotone.turn": {
+          "evaluated": 750,
+          "violations": 9,
+          "worst": 0.3789735749858293,
+          "examples": [
+            "[turn:724] turn oop_first board=8s3dQh2h pot=90.59 stack=68.46 acting=0 c0=0.00 c1=0.00 rake=0.023 cap=0.00 oop=57 ip=57 seq=[0.3446953029767232, 0.10893177849048577, 0.14946663863016066, 0.03395512397409555, 0.00713723400182138]",
+            "[turn:1640] turn ip_after_check board=Ah4s3d6h pot=13.60 stack=69.93 acting=1 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=119 ip=52 seq=[0.24817658577167814, 0.6271501607575074, 0.10361942712250347, 0.020018554225510965, 0.0033952020090520737]",
+            "[turn:1672] turn ip_vs_bet board=7h2h7c5c pot=43.33 stack=263.09 acting=1 c0=10.83 c1=0.00 rake=0.000 cap=0.00 oop=243 ip=249 seq=[0.3669361956923858, 0.10843320137380734, 0.028128204620274773, 0.006341035805103317, 0.17569124241605688]",
+            "[turn:1852] turn oop_first board=8hQd7d3c pot=88.52 stack=115.86 acting=0 c0=0.00 c1=0.00 rake=0.036 cap=10.72 oop=195 ip=20 seq=[0.5803668178774041, 0.1571313684983203, 0.3105072139238081, 0.07524531367131847, 0.01286679949968161]",
+            "[turn:2056] turn ip_after_check board=4d2dAsKc pot=10.05 stack=49.77 acting=1 c0=0.00 c1=0.00 rake=0.036 cap=1.66 oop=221 ip=229 seq=[0.3984564348425347, 0.5857093590666715, 0.15739579206533347, 0.029850616687599793, 0.00750680842923828]"
+          ]
+        },
+        "info_rake_defend_not_higher_with_raises.turn": {
+          "evaluated": 1014,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "no_nan_or_inf": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "nuts_never_fold": {
+          "evaluated": 4485,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rake_never_more_calls_call_or_fold.turn": {
+          "evaluated": 1014,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_outputs_valid": {
+          "evaluated": 750,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_p0_equals_gto": {
+          "evaluated": 750,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "root_actions_legal": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "solve_ok": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "strategy_is_distribution": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        }
+      },
+      "samples": {
+        "exploitability_at_400.turn": {
+          "n": 750,
+          "non_finite": 0,
+          "mean": 0.002874732940320965,
+          "p50": 0.000303844350443282,
+          "p95": 0.014691001610873559,
+          "max": 0.17569124241605688,
+          "min": 1.0011740278989253e-6
+        },
+        "exploitability_pct_pot.turn": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 0.08464112875645737,
+          "p50": 0.04233760112221206,
+          "p95": 0.279376743809949,
+          "max": 0.3497555413672687,
+          "min": 0.0009067830514670836
+        },
+        "iterations.turn": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 47.10666666666667,
+          "p50": 40.0,
+          "p95": 80.0,
+          "max": 160.0,
+          "min": 40.0
+        },
+        "latency_ms.turn": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 16.42918826666664,
+          "p50": 6.396599999999999,
+          "p95": 80.0676,
+          "max": 187.2414,
+          "min": 0.30820000000000003
+        },
+        "rake_call_delta_call_or_fold.turn": {
+          "n": 1014,
+          "non_finite": 0,
+          "mean": -0.014007450884171078,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0,
+          "min": -0.1919860688652434
+        },
+        "rake_defend_delta_with_raises.turn": {
+          "n": 1014,
+          "non_finite": 0,
+          "mean": -0.012527880085540736,
+          "p50": -3.7888333647151384e-6,
+          "p95": 0.00003668110787258261,
+          "max": 0.0165791940579485,
+          "min": -0.19198606886524328
+        }
+      }
+    },
+    "flop": {
+      "checks": {
+        "ev_sum_equals_pot_minus_rake": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_at_400_below_target.flop": {
+          "evaluated": 375,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_below_target.flop": {
+          "evaluated": 1500,
+          "violations": 2,
+          "worst": 0.5180607054143003,
+          "examples": [
+            "[flop:1] flop oop_first board=ThAs3d pot=27.07 stack=212.83 acting=0 c0=0.00 c1=0.00 rake=0.035 cap=4.05 oop=395 ip=50 expl=0.4957% iters=120",
+            "[flop:1162] flop oop_first board=3h4hKc pot=69.33 stack=503.57 acting=0 c0=0.00 c1=0.00 rake=0.032 cap=0.00 oop=218 ip=54 expl=0.5181% iters=120"
+          ]
+        },
+        "exploitability_non_negative": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "exploitability_trend_down_with_iterations.flop": {
+          "evaluated": 375,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "info_exploitability_400_below_50.flop": {
+          "evaluated": 375,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "info_exploitability_step_monotone.flop": {
+          "evaluated": 375,
+          "violations": 5,
+          "worst": 0.17448386423471463,
+          "examples": [
+            "[flop:452] flop oop_vs_bet board=6c7dKh pot=50.79 stack=138.93 acting=0 c0=0.00 c1=25.40 rake=0.000 cap=0.00 oop=410 ip=194 seq=[0.10497568582193001, 0.02347452762993113, 0.1463303752975334, 0.027172801907522637, 0.005123333638733241]",
+            "[flop:912] flop ip_vs_bet board=8cAhQs pot=36.20 stack=74.04 acting=1 c0=9.05 c1=0.00 rake=0.000 cap=0.00 oop=205 ip=52 seq=[0.05575834611588337, 0.017770404407366214, 0.09445009568010976, 0.017649770262131992, 0.0024891945585137076]",
+            "[flop:996] flop ip_vs_bet board=3d7s5c pot=55.03 stack=322.07 acting=1 c0=18.16 c1=0.00 rake=0.000 cap=0.00 oop=135 ip=432 seq=[0.28060938004960123, 0.08635277282596221, 0.02849859772392216, 0.11930982780874733, 0.02362260441691466]",
+            "[flop:1284] flop oop_first board=Qc5c8c pot=78.50 stack=299.09 acting=0 c0=0.00 c1=0.00 rake=0.000 cap=0.00 oop=285 ip=412 seq=[0.9592793000707894, 0.28282352956090495, 0.08804440132733349, 0.02281123796171458, 0.1972951021964292]",
+            "[flop:1468] flop ip_vs_bet board=3h7h9h pot=26.86 stack=148.43 acting=1 c0=6.72 c1=0.00 rake=0.021 cap=0.00 oop=61 ip=88 seq=[0.11273991286621099, 0.03198923509059037, 0.007782128781383402, 0.0646905181073687, 0.008763634472350179]"
+          ]
+        },
+        "info_rake_defend_not_higher_with_raises.flop": {
+          "evaluated": 488,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "no_nan_or_inf": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "nuts_never_fold": {
+          "evaluated": 1928,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rake_never_more_calls_call_or_fold.flop": {
+          "evaluated": 488,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_outputs_valid": {
+          "evaluated": 375,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "rnr_p0_equals_gto": {
+          "evaluated": 375,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "root_actions_legal": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "solve_ok": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "strategy_is_distribution": {
+          "evaluated": 1500,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        }
+      },
+      "samples": {
+        "exploitability_at_400.flop": {
+          "n": 375,
+          "non_finite": 0,
+          "mean": 0.0022964028143369736,
+          "p50": 0.00019424935883416428,
+          "p95": 0.010255583489068854,
+          "max": 0.1972951021964292,
+          "min": 9.782291782167718e-7
+        },
+        "exploitability_pct_pot.flop": {
+          "n": 1500,
+          "non_finite": 0,
+          "mean": 0.07255938486129046,
+          "p50": 0.03301847214533804,
+          "p95": 0.2703064202183747,
+          "max": 0.5180607054143003,
+          "min": 0.0007020393499701516
+        },
+        "iterations.flop": {
+          "n": 1500,
+          "non_finite": 0,
+          "mean": 45.17333333333333,
+          "p50": 40.0,
+          "p95": 80.0,
+          "max": 120.0,
+          "min": 40.0
+        },
+        "latency_ms.flop": {
+          "n": 1500,
+          "non_finite": 0,
+          "mean": 15.5182742,
+          "p50": 6.4231,
+          "p95": 80.81230000000001,
+          "max": 120.6232,
+          "min": 0.3332
+        },
+        "rake_call_delta_call_or_fold.flop": {
+          "n": 488,
+          "non_finite": 0,
+          "mean": -0.01665915043535211,
+          "p50": 0.0,
+          "p95": 0.0,
+          "max": 0.0,
+          "min": -0.21457061279131523
+        },
+        "rake_defend_delta_with_raises.flop": {
+          "n": 488,
+          "non_finite": 0,
+          "mean": -0.015428243589658188,
+          "p50": -0.0002917138573672595,
+          "p95": 0.0,
+          "max": 0.010240065178420132,
+          "min": -0.19312533976188828
+        }
+      }
+    },
+    "router": {
+      "checks": {
+        "router_action_legal.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_action_legal.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_action_legal.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_amount_legal.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_amount_legal.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_amount_legal.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_ok.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_ok.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_ok.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_actions_legal.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_actions_legal.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_actions_legal.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_is_distribution.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_is_distribution.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_strategy_is_distribution.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_values_finite.flop": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_values_finite.river": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        },
+        "router_values_finite.turn": {
+          "evaluated": 3000,
+          "violations": 0,
+          "worst": 0.0,
+          "examples": []
+        }
+      },
+      "samples": {
+        "router_exploitability_pct_pot.flop": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 0.12504252167312455,
+          "p50": 0.08830128156628037,
+          "p95": 0.3396947752478702,
+          "max": 2.187059571304389,
+          "min": 0.0
+        },
+        "router_exploitability_pct_pot.river": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 0.07204402641588716,
+          "p50": 0.038767399122871186,
+          "p95": 0.22282844146678957,
+          "max": 0.8591697901952688,
+          "min": 0.0
+        },
+        "router_exploitability_pct_pot.turn": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 0.10628518434533307,
+          "p50": 0.0649759865514811,
+          "p95": 0.31963670422503493,
+          "max": 1.320689398757784,
+          "min": 0.0
+        },
+        "router_latency_ms.flop": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 30.33758686666671,
+          "p50": 18.355900000000002,
+          "p95": 115.1477,
+          "max": 184.2933,
+          "min": 1.1154
+        },
+        "router_latency_ms.river": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 26.21385523333337,
+          "p50": 12.0949,
+          "p95": 104.8539,
+          "max": 312.9407,
+          "min": 0.2773
+        },
+        "router_latency_ms.turn": {
+          "n": 3000,
+          "non_finite": 0,
+          "mean": 26.741764133333305,
+          "p50": 14.0884,
+          "p95": 93.53649999999999,
+          "max": 1317.4506999999999,
+          "min": 0.9097000000000001
+        }
+      }
+    }
+  }
+}

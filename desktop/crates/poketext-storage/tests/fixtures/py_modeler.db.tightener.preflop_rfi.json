@@ -1,0 +1,19 @@
+{
+ "player_id": "tightener",
+ "node_key": "preflop_rfi",
+ "rnr_p": 0.0,
+ "villain_posterior": {
+  "fold": 0.577145,
+  "call": 0.063235,
+  "raise": 0.359621
+ },
+ "gto_reference": {
+  "fold": 0.68,
+  "call": 0.04,
+  "raise": 0.28
+ },
+ "dominant_archetype": "LAG",
+ "confidence_gap": -0.111473,
+ "drift_alert": "tightening_down",
+ "reason": "within_ci95_gto_anchor"
+}

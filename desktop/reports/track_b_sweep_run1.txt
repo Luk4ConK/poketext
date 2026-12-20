@@ -1,0 +1,75 @@
+total violations: 284
+dead_hand_never_calls                                       10767 evaluated    129 violations worst 0.00367
+    e.g. [river:354] river oop_vs_bet board=Th2s8dAdTs pot=95.54 stack=294.44 acting=0 c0=0.00 c1=31.53 rake=0.000 cap=0.00 oop=478 ip=108 combo=(10, 14) call=0.0026
+    e.g. [river:354] river oop_vs_bet board=Th2s8dAdTs pot=95.54 stack=294.44 acting=0 c0=0.00 c1=31.53 rake=0.000 cap=0.00 oop=478 ip=108 combo=(12, 16) call=0.0025
+ev_sum_equals_pot_minus_rake                                 7000 evaluated      0 violations worst 0.00000
+exploitability_below_target.flop                             1000 evaluated      0 violations worst 0.00000
+exploitability_below_target.river                            4000 evaluated      0 violations worst 0.00000
+exploitability_below_target.turn                             2000 evaluated      0 violations worst 0.00000
+exploitability_decreases_with_iterations.flop                 250 evaluated      2 violations worst 0.09407
+    e.g. [flop:204] flop ip_vs_bet board=QhTh2h pot=59.69 stack=178.26 acting=1 c0=19.70 c1=0.00 rake=0.066 cap=7.28 oop=408 ip=51 seq=[0.05961266506511048, 0.014220051994037752, 0.09489481986563603, 0.016732652687206917, 0.0027422475869620655]
+    e.g. [flop:684] flop oop_first board=2s3s6h pot=80.62 stack=495.77 acting=0 c0=0.00 c1=0.00 rake=0.022 cap=9.16 oop=135 ip=116 seq=[0.7255510139808741, 0.24082295634748896, 0.06014069157098123, 0.017465184582077242, 0.1115348063382593]
+exploitability_decreases_with_iterations.river               1000 evaluated     12 violations worst 0.18204
+    e.g. [river:60] river oop_vs_bet board=TsKc2c3h5h pot=89.21 stack=470.02 acting=0 c0=0.00 c1=58.88 rake=0.000 cap=0.00 oop=105 ip=170 seq=[0.6138538636488731, 0.20533875687169556, 0.3873763864090782, 0.08605997473222485, 0.020646593217234423]
+    e.g. [river:388] river ip_vs_bet board=5d3sJc5sQd pot=60.65 stack=230.08 acting=1 c0=30.33 c1=0.00 rake=0.047 cap=0.00 oop=387 ip=48 seq=[0.47011353374680537, 0.17704291056257795, 0.0422235796832541, 0.007400099585883785, 0.036561704084990244]
+exploitability_decreases_with_iterations.turn                 500 evaluated      5 violations worst 0.74047
+    e.g. [turn:256] turn oop_first board=6sQdJh2d pot=71.01 stack=218.43 acting=0 c0=0.00 c1=0.00 rake=0.024 cap=10.97 oop=53 ip=152 seq=[0.7906051966799813, 0.28749712990882337, 0.09906888416306309, 0.026100892713569024, 0.1884216489569981]
+    e.g. [turn:684] turn oop_vs_bet board=7sKs6hQs pot=71.76 stack=375.25 acting=0 c0=0.00 c1=89.71 rake=0.000 cap=0.00 oop=116 ip=70 seq=[0.26840596743451, 0.48805817573067495, 0.10445528173835185, 0.020671773896428804, 0.004066986760915529]
+exploitability_non_negative                                  7000 evaluated      0 violations worst 0.00000
+no_nan_or_inf                                                7000 evaluated      0 violations worst 0.00000
+nuts_never_fold                                             11544 evaluated      0 violations worst 0.00000
+preflop_3bet_range_contains_premiums                         6048 evaluated      0 violations worst 0.00000
+preflop_actions_legal                                     1108640 evaluated      0 violations worst 0.00000
+preflop_open_widens_utg_to_btn                                588 evaluated      0 violations worst 0.00000
+preflop_premium_always_opens                                 6048 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.rfi                              6048 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_3bet                          5184 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_3bet_shove                    6048 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_4bet                          3456 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_4bet_shove                    5184 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_open                          6048 evaluated      0 violations worst 0.00000
+preflop_premium_never_folds.vs_open_shove                    6048 evaluated      0 violations worst 0.00000
+preflop_rake_never_more_call                               831480 evaluated      0 violations worst 0.00000
+preflop_rake_never_more_raise                              127764 evaluated      0 violations worst 0.00000
+preflop_rnr_p0_equals_gto                                  277160 evaluated      0 violations worst 0.00000
+preflop_short_stack_premium_calls_shove                      6912 evaluated      0 violations worst 0.00000
+preflop_strategy_is_distribution                          1108640 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_3bet                        8640 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_3bet_shove                 10080 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_4bet                        5760 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_4bet_shove                  8640 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_open                       10080 evaluated      0 violations worst 0.00000
+preflop_trash_never_continues.vs_open_shove                 10080 evaluated      0 violations worst 0.00000
+preflop_trash_never_opens                                   10080 evaluated      0 violations worst 0.00000
+rake_never_more_calls.flop                                    322 evaluated     19 violations worst 0.21769
+    e.g. [flop:64] flop ip_vs_bet board=2cQhAd pot=83.31 stack=123.28 acting=1 c0=83.31 c1=0.00 rake=0.034 cap=0.00 oop=48 ip=530 rake 0.064->0.114 call 0.1494->0.1741
+    e.g. [flop:176] flop ip_vs_bet board=7d3s6c pot=27.78 stack=95.16 acting=1 c0=13.89 c1=0.00 rake=0.000 cap=0.00 oop=576 ip=236 rake 0.030->0.080 call 0.2367->0.2766
+rake_never_more_calls.river                                  1294 evaluated     73 violations worst 0.16734
+    e.g. [river:44] river oop_vs_bet board=7d8c6d7h7c pot=36.75 stack=90.32 acting=0 c0=0.00 c1=27.56 rake=0.064 cap=0.00 oop=9 ip=399 rake 0.094->0.144 call 0.2848->0.3994
+    e.g. [river:64] river oop_vs_bet board=7sJcJs3h6s pot=94.87 stack=28.75 acting=0 c0=0.00 c1=23.72 rake=0.000 cap=0.00 oop=111 ip=124 rake 0.000->0.030 call 0.3537->0.3764
+rake_never_more_calls.turn                                    668 evaluated     44 violations worst 0.17600
+    e.g. [turn:132] turn ip_vs_bet board=Jc9s2c4d pot=62.53 stack=402.45 acting=1 c0=20.63 c1=0.00 rake=0.000 cap=0.00 oop=150 ip=104 rake 0.000->0.030 call 0.4661->0.4923
+    e.g. [turn:132] turn ip_vs_bet board=Jc9s2c4d pot=62.53 stack=402.45 acting=1 c0=20.63 c1=0.00 rake=0.000 cap=0.00 oop=150 ip=104 rake 0.030->0.080 call 0.4923->0.5131
+rnr_outputs_valid                                            1750 evaluated      0 violations worst 0.00000
+rnr_p0_equals_gto                                            1750 evaluated      0 violations worst 0.00000
+root_actions_legal                                           7000 evaluated      0 violations worst 0.00000
+router_action_legal.flop                                     2000 evaluated      0 violations worst 0.00000
+router_action_legal.river                                    2000 evaluated      0 violations worst 0.00000
+router_action_legal.turn                                     2000 evaluated      0 violations worst 0.00000
+router_amount_legal.flop                                     2000 evaluated      0 violations worst 0.00000
+router_amount_legal.river                                    2000 evaluated      0 violations worst 0.00000
+router_amount_legal.turn                                     2000 evaluated      0 violations worst 0.00000
+router_ok.flop                                               2000 evaluated      0 violations worst 0.00000
+router_ok.river                                              2000 evaluated      0 violations worst 0.00000
+router_ok.turn                                               2000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.flop                           2000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.river                          2000 evaluated      0 violations worst 0.00000
+router_strategy_actions_legal.turn                           2000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.flop                         2000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.river                        2000 evaluated      0 violations worst 0.00000
+router_strategy_is_distribution.turn                         2000 evaluated      0 violations worst 0.00000
+router_values_finite.flop                                    2000 evaluated      0 violations worst 0.00000
+router_values_finite.river                                   2000 evaluated      0 violations worst 0.00000
+router_values_finite.turn                                    2000 evaluated      0 violations worst 0.00000
+solve_ok                                                     7000 evaluated      0 violations worst 0.00000
+strategy_is_distribution                                     7000 evaluated      0 violations worst 0.00000

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Rust & Tauri build outputs
+target/
+target-*/
+**/target/
+desktop/dist/
+
+# SQLite transient files
+*.db-wal
+*.db-shm
+*.db-journal
+
+# OS / temporary logs
+.DS_Store
+Thumbs.db
+desktop/reports/**/*.log
+desktop/reports/*.log
+
+# Compiled native extensions
+*.dll
+*.so
+*.pyd

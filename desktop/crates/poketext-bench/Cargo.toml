@@ -1,0 +1,14 @@
+[package]
+name = "poketext-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poketext-core.workspace = true
+poketext-engine = { path = "../poketext-engine" }
+poketext-tables = { path = "../poketext-tables" }
+poketext-storage = { path = "../poketext-storage" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+rayon.workspace = true

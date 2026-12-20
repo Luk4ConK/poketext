@@ -1,0 +1,366 @@
+{
+ "player_id": "tilter",
+ "hands_played": 30,
+ "archetype_probs": {
+  "GTO_Reg": 0.0,
+  "TAG": 0.0,
+  "LAG": 0.008121,
+  "Nit": 0.0,
+  "Loose_Passive": 0.0,
+  "Maniac": 0.991879
+ },
+ "dominant_archetype": "Maniac",
+ "archetype_confidence": 0.991879,
+ "node_posteriors": {
+  "preflop_rfi": {
+   "node_key": "preflop_rfi",
+   "prior": {
+    "fold": 0.282274,
+    "call": 0.099675,
+    "raise": 0.618051
+   },
+   "posterior": {
+    "fold": 0.296335,
+    "call": 0.144983,
+    "raise": 0.558682
+   },
+   "cumulative": {
+    "fold": 0.333333,
+    "call": 0.2,
+    "raise": 0.466667
+   },
+   "ewma": {
+    "fold": 0.318443,
+    "call": 0.216223,
+    "raise": 0.465333
+   },
+   "gto_reference": {
+    "fold": 0.68,
+    "call": 0.04,
+    "raise": 0.28
+   },
+   "n_total": 15.0,
+   "n_ewma": 11.4478,
+   "ci95_radius": 0.316152,
+   "kl_divergence": 0.326496,
+   "tv_distance": 0.383665,
+   "drift_score": 0.032447
+  },
+  "preflop_vs_open": {
+   "node_key": "preflop_vs_open",
+   "prior": {
+    "fold": 0.241462,
+    "call": 0.439594,
+    "raise": 0.318944
+   },
+   "posterior": {
+    "fold": 0.229351,
+    "call": 0.575694,
+    "raise": 0.194955
+   },
+   "cumulative": {
+    "fold": 0.2,
+    "call": 0.8,
+    "raise": 0.0
+   },
+   "ewma": {
+    "fold": 0.21031,
+    "call": 0.78969,
+    "raise": 0.0
+   },
+   "gto_reference": {
+    "fold": 0.56,
+    "call": 0.32,
+    "raise": 0.12
+   },
+   "n_total": 15.0,
+   "n_ewma": 11.4478,
+   "ci95_radius": 0.315177,
+   "kl_divergence": 0.227948,
+   "tv_distance": 0.330649,
+   "drift_score": 0.020619
+  },
+  "preflop_vs_3bet": {
+   "node_key": "preflop_vs_3bet",
+   "prior": {
+    "fold": 0.221462,
+    "call": 0.419756,
+    "raise": 0.358782
+   },
+   "posterior": {
+    "fold": 0.190901,
+    "call": 0.361831,
+    "raise": 0.447268
+   },
+   "cumulative": {
+    "fold": 0.0,
+    "call": 0.0,
+    "raise": 1.0
+   },
+   "ewma": {
+    "fold": 0.0,
+    "call": 0.0,
+    "raise": 1.0
+   },
+   "gto_reference": {
+    "fold": 0.52,
+    "call": 0.34,
+    "raise": 0.14
+   },
+   "n_total": 3.0,
+   "n_ewma": 2.8816,
+   "ci95_radius": 0.563645,
+   "kl_divergence": 0.350729,
+   "tv_distance": 0.329099,
+   "drift_score": 0.0
+  },
+  "flop_cbet": {
+   "node_key": "flop_cbet",
+   "prior": {
+    "check": 0.150893,
+    "bet": 0.849107
+   },
+   "posterior": {
+    "check": 0.144498,
+    "bet": 0.855502
+   },
+   "cumulative": {
+    "check": 0.142857,
+    "bet": 0.857143
+   },
+   "ewma": {
+    "check": 0.125971,
+    "bet": 0.874029
+   },
+   "gto_reference": {
+    "check": 0.45,
+    "bet": 0.55
+   },
+   "n_total": 7.0,
+   "n_ewma": 6.2138,
+   "ci95_radius": 0.441328,
+   "kl_divergence": 0.213789,
+   "tv_distance": 0.305502,
+   "drift_score": 0.033773
+  },
+  "flop_vs_cbet": {
+   "node_key": "flop_vs_cbet",
+   "prior": {
+    "fold": 0.170975,
+    "call": 0.460244,
+    "raise": 0.368782
+   },
+   "posterior": {
+    "fold": 0.146988,
+    "call": 0.470949,
+    "raise": 0.382063
+   },
+   "cumulative": {
+    "fold": 0.133333,
+    "call": 0.466667,
+    "raise": 0.4
+   },
+   "ewma": {
+    "fold": 0.109274,
+    "call": 0.487781,
+    "raise": 0.402945
+   },
+   "gto_reference": {
+    "fold": 0.38,
+    "call": 0.48,
+    "raise": 0.14
+   },
+   "n_total": 15.0,
+   "n_ewma": 11.4478,
+   "ci95_radius": 0.31872,
+   "kl_divergence": 0.234991,
+   "tv_distance": 0.242063,
+   "drift_score": 0.048119
+  },
+  "turn_barrel": {
+   "node_key": "turn_barrel",
+   "prior": {
+    "check": 0.200975,
+    "bet": 0.799025
+   },
+   "posterior": {
+    "check": 0.180757,
+    "bet": 0.819243
+   },
+   "cumulative": {
+    "check": 0.166667,
+    "bet": 0.833333
+   },
+   "ewma": {
+    "check": 0.143171,
+    "bet": 0.856829
+   },
+   "gto_reference": {
+    "check": 0.48,
+    "bet": 0.52
+   },
+   "n_total": 12.0,
+   "n_ewma": 9.6823,
+   "ci95_radius": 0.352018,
+   "kl_divergence": 0.195855,
+   "tv_distance": 0.299243,
+   "drift_score": 0.046991
+  },
+  "turn_vs_bet": {
+   "node_key": "turn_vs_bet",
+   "prior": {
+    "fold": 0.181137,
+    "call": 0.480081,
+    "raise": 0.338782
+   },
+   "posterior": {
+    "fold": 0.166039,
+    "call": 0.447176,
+    "raise": 0.386786
+   },
+   "cumulative": {
+    "fold": 0.125,
+    "call": 0.375,
+    "raise": 0.5
+   },
+   "ewma": {
+    "fold": 0.127021,
+    "call": 0.362139,
+    "raise": 0.51084
+   },
+   "gto_reference": {
+    "fold": 0.4,
+    "call": 0.48,
+    "raise": 0.12
+   },
+   "n_total": 8.0,
+   "n_ewma": 6.9653,
+   "ci95_radius": 0.415222,
+   "kl_divergence": 0.275022,
+   "tv_distance": 0.266786,
+   "drift_score": 0.025722
+  },
+  "river_bet": {
+   "node_key": "river_bet",
+   "prior": {
+    "check": 0.261137,
+    "bet": 0.738863
+   },
+   "posterior": {
+    "check": 0.271193,
+    "bet": 0.728807
+   },
+   "cumulative": {
+    "check": 0.285714,
+    "bet": 0.714286
+   },
+   "ewma": {
+    "check": 0.287825,
+    "bet": 0.712175
+   },
+   "gto_reference": {
+    "check": 0.56,
+    "bet": 0.44
+   },
+   "n_total": 14.0,
+   "n_ewma": 10.8832,
+   "ci95_radius": 0.317598,
+   "kl_divergence": 0.171137,
+   "tv_distance": 0.288807,
+   "drift_score": 0.004221
+  },
+  "river_vs_bet": {
+   "node_key": "river_vs_bet",
+   "prior": {
+    "fold": 0.221137,
+    "call": 0.48,
+    "raise": 0.298863
+   },
+   "posterior": {
+    "fold": 0.255876,
+    "call": 0.506257,
+    "raise": 0.237867
+   },
+   "cumulative": {
+    "fold": 0.4,
+    "call": 0.6,
+    "raise": 0.0
+   },
+   "ewma": {
+    "fold": 0.391348,
+    "call": 0.608652,
+    "raise": 0.0
+   },
+   "gto_reference": {
+    "fold": 0.44,
+    "call": 0.46,
+    "raise": 0.1
+   },
+   "n_total": 5.0,
+   "n_ewma": 4.6157,
+   "ci95_radius": 0.472134,
+   "kl_divergence": 0.115925,
+   "tv_distance": 0.184124,
+   "drift_score": 0.017305
+  }
+ },
+ "hud_stats": {
+  "vpip": 0.733333,
+  "pfr": 0.233333,
+  "vpip_pfr_gap": 0.5,
+  "three_bet": 0.0,
+  "fold_to_3bet": 0.0,
+  "flop_cbet": 0.857143,
+  "fold_to_flop_cbet": 0.133333,
+  "wtsd": 0.772727,
+  "agg_freq": 0.590164
+ },
+ "sizing_tells": {
+  "small": {
+   "sizing_bucket": "small",
+   "total_bets": 0,
+   "shown_count": 0,
+   "censored_count": 0,
+   "censoring_rate": 0.0,
+   "avg_shown_strength": null,
+   "censoring_adjusted_strength": null,
+   "tell_flag": null
+  },
+  "medium": {
+   "sizing_bucket": "medium",
+   "total_bets": 12,
+   "shown_count": 0,
+   "censored_count": 0,
+   "censoring_rate": 0.0,
+   "avg_shown_strength": null,
+   "censoring_adjusted_strength": null,
+   "tell_flag": null
+  },
+  "large": {
+   "sizing_bucket": "large",
+   "total_bets": 24,
+   "shown_count": 0,
+   "censored_count": 0,
+   "censoring_rate": 0.0,
+   "avg_shown_strength": null,
+   "censoring_adjusted_strength": null,
+   "tell_flag": null
+  },
+  "overbet": {
+   "sizing_bucket": "overbet",
+   "total_bets": 10,
+   "shown_count": 0,
+   "censored_count": 0,
+   "censoring_rate": 0.0,
+   "avg_shown_strength": null,
+   "censoring_adjusted_strength": null,
+   "tell_flag": null
+  }
+ },
+ "drift_alert": null,
+ "max_drift_score": 0.048119,
+ "session_net_bb": -1050.0,
+ "recent_net_bb_ewma": -335.1631,
+ "big_pots_lost": 30,
+ "avg_decision_ms": 777.84
+}

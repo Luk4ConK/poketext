@@ -1,0 +1,200 @@
+before-full|7-card evaluation: 47.16M hands/s, cpu 47.90M hands/cpu-s
+before-full|river 100x100: 0.129 ms avg (4002 warmed runs), cpu 0.125 ms
+before-full|turn 100x100: 1.193 ms avg (431 warmed runs), cpu 1.160 ms
+before-full|flop 100x100 sampled/180: 9.418 ms avg (54 warmed runs), cpu 9.259 ms
+before-full|flop 100x100 exact: 31.808 ms avg (16 warmed runs), cpu 31.250 ms
+before-full|river solve 120x120 200it: 149.569 ms avg (5 warmed runs), cpu 146.875 ms
+before-full|turn solve 100x100 120it: 69.735 ms avg (8 warmed runs), cpu 68.359 ms
+before-full|flop solve 100x100 80it (no cache): 65.204 ms avg (8 warmed runs), cpu 64.453 ms
+before-full|preflop evaluate 338 decisions: 4.638 ms avg (109 warmed runs), cpu 4.587 ms
+before-full|router decide river (default config): 929.736 ms avg (5 warmed runs), cpu 915.625 ms
+after|7-card evaluation: 53.69M hands/s, cpu 53.60M hands/cpu-s
+after|river 100x100: 0.187 ms avg (2838 warmed runs), cpu 0.176 ms
+after|turn 100x100: 1.569 ms avg (318 warmed runs), cpu 1.621 ms
+after|flop 100x100 sampled/180: 9.991 ms avg (48 warmed runs), cpu 10.417 ms
+after|flop 100x100 exact: 43.361 ms avg (12 warmed runs), cpu 44.271 ms
+after|river solve 120x120 200it: 162.689 ms avg (5 warmed runs), cpu 162.500 ms
+after|turn solve 100x100 120it: 71.708 ms avg (8 warmed runs), cpu 70.312 ms
+after|flop solve 100x100 80it (no cache): 64.399 ms avg (8 warmed runs), cpu 64.453 ms
+after|preflop evaluate 338 decisions: 0.977 ms avg (508 warmed runs), cpu 0.984 ms
+after|router decide river (default config): 941.728 ms avg (5 warmed runs), cpu 943.750 ms
+before-full|7-card evaluation: 50.36M hands/s, cpu 48.30M hands/cpu-s
+before-full|river 100x100: 0.171 ms avg (3014 warmed runs), cpu 0.166 ms
+before-full|turn 100x100: 1.667 ms avg (289 warmed runs), cpu 1.730 ms
+before-full|flop 100x100 sampled/180: 10.473 ms avg (49 warmed runs), cpu 10.204 ms
+before-full|flop 100x100 exact: 38.763 ms avg (13 warmed runs), cpu 38.462 ms
+before-full|river solve 120x120 200it: 153.876 ms avg (5 warmed runs), cpu 156.250 ms
+before-full|turn solve 100x100 120it: 66.863 ms avg (8 warmed runs), cpu 66.406 ms
+before-full|flop solve 100x100 80it (no cache): 72.136 ms avg (7 warmed runs), cpu 71.429 ms
+before-full|preflop evaluate 338 decisions: 2.918 ms avg (170 warmed runs), cpu 2.941 ms
+before-full|router decide river (default config): 810.758 ms avg (5 warmed runs), cpu 809.375 ms
+after|7-card evaluation: 55.40M hands/s, cpu 54.50M hands/cpu-s
+after|river 100x100: 0.136 ms avg (3910 warmed runs), cpu 0.128 ms
+after|turn 100x100: 1.527 ms avg (327 warmed runs), cpu 1.529 ms
+after|flop 100x100 sampled/180: 9.277 ms avg (53 warmed runs), cpu 9.434 ms
+after|flop 100x100 exact: 32.068 ms avg (16 warmed runs), cpu 31.250 ms
+after|river solve 120x120 200it: 145.141 ms avg (5 warmed runs), cpu 143.750 ms
+after|turn solve 100x100 120it: 66.731 ms avg (8 warmed runs), cpu 66.406 ms
+after|flop solve 100x100 80it (no cache): 62.502 ms avg (8 warmed runs), cpu 62.500 ms
+after|preflop evaluate 338 decisions: 1.083 ms avg (462 warmed runs), cpu 1.082 ms
+after|router decide river (default config): 830.167 ms avg (5 warmed runs), cpu 831.250 ms
+before-full|7-card evaluation: 51.42M hands/s, cpu 52.30M hands/cpu-s
+before-full|river 100x100: 0.141 ms avg (3544 warmed runs), cpu 0.141 ms
+before-full|turn 100x100: 1.367 ms avg (365 warmed runs), cpu 1.370 ms
+before-full|flop 100x100 sampled/180: 9.181 ms avg (54 warmed runs), cpu 9.259 ms
+before-full|flop 100x100 exact: 31.882 ms avg (16 warmed runs), cpu 32.227 ms
+before-full|river solve 120x120 200it: 151.702 ms avg (5 warmed runs), cpu 153.125 ms
+before-full|turn solve 100x100 120it: 67.114 ms avg (8 warmed runs), cpu 66.406 ms
+before-full|flop solve 100x100 80it (no cache): 65.425 ms avg (8 warmed runs), cpu 64.453 ms
+before-full|preflop evaluate 338 decisions: 2.595 ms avg (188 warmed runs), cpu 2.660 ms
+before-full|router decide river (default config): 769.437 ms avg (5 warmed runs), cpu 762.500 ms
+after|7-card evaluation: 55.25M hands/s, cpu 53.80M hands/cpu-s
+after|river 100x100: 0.237 ms avg (2107 warmed runs), cpu 0.237 ms
+after|turn 100x100: 1.737 ms avg (260 warmed runs), cpu 1.923 ms
+after|flop 100x100 sampled/180: 10.266 ms avg (48 warmed runs), cpu 10.417 ms
+after|flop 100x100 exact: 42.109 ms avg (13 warmed runs), cpu 42.067 ms
+after|river solve 120x120 200it: 226.707 ms avg (5 warmed runs), cpu 218.750 ms
+after|turn solve 100x100 120it: 76.316 ms avg (7 warmed runs), cpu 75.893 ms
+after|flop solve 100x100 80it (no cache): 63.977 ms avg (8 warmed runs), cpu 62.500 ms
+after|preflop evaluate 338 decisions: 1.206 ms avg (427 warmed runs), cpu 1.171 ms
+after|router decide river (default config): 824.091 ms avg (5 warmed runs), cpu 815.625 ms
+before-full|7-card evaluation: 49.39M hands/s, cpu 48.00M hands/cpu-s
+before-full|river 100x100: 0.282 ms avg (1828 warmed runs), cpu 0.274 ms
+before-full|turn 100x100: 1.583 ms avg (304 warmed runs), cpu 1.645 ms
+before-full|flop 100x100 sampled/180: 9.998 ms avg (50 warmed runs), cpu 10.000 ms
+before-full|flop 100x100 exact: 48.450 ms avg (11 warmed runs), cpu 46.875 ms
+before-full|river solve 120x120 200it: 192.954 ms avg (5 warmed runs), cpu 190.625 ms
+before-full|turn solve 100x100 120it: 92.682 ms avg (6 warmed runs), cpu 88.542 ms
+before-full|flop solve 100x100 80it (no cache): 72.400 ms avg (8 warmed runs), cpu 70.312 ms
+before-full|preflop evaluate 338 decisions: 3.442 ms avg (143 warmed runs), cpu 3.497 ms
+before-full|router decide river (default config): 816.750 ms avg (5 warmed runs), cpu 815.625 ms
+after|7-card evaluation: 54.23M hands/s, cpu 53.00M hands/cpu-s
+after|river 100x100: 0.126 ms avg (3967 warmed runs), cpu 0.126 ms
+after|turn 100x100: 1.314 ms avg (367 warmed runs), cpu 1.362 ms
+after|flop 100x100 sampled/180: 9.407 ms avg (55 warmed runs), cpu 9.091 ms
+after|flop 100x100 exact: 32.633 ms avg (15 warmed runs), cpu 33.333 ms
+after|river solve 120x120 200it: 144.682 ms avg (5 warmed runs), cpu 143.750 ms
+after|turn solve 100x100 120it: 69.122 ms avg (8 warmed runs), cpu 68.359 ms
+after|flop solve 100x100 80it (no cache): 66.248 ms avg (8 warmed runs), cpu 64.453 ms
+after|preflop evaluate 338 decisions: 0.864 ms avg (564 warmed runs), cpu 0.887 ms
+after|router decide river (default config): 784.088 ms avg (5 warmed runs), cpu 781.250 ms
+before-full|7-card evaluation: 57.51M hands/s, cpu 55.90M hands/cpu-s
+before-full|river 100x100: 0.170 ms avg (2939 warmed runs), cpu 0.170 ms
+before-full|turn 100x100: 1.650 ms avg (311 warmed runs), cpu 1.608 ms
+before-full|flop 100x100 sampled/180: 9.774 ms avg (51 warmed runs), cpu 9.804 ms
+before-full|flop 100x100 exact: 36.639 ms avg (14 warmed runs), cpu 36.830 ms
+before-full|river solve 120x120 200it: 161.235 ms avg (5 warmed runs), cpu 162.500 ms
+before-full|turn solve 100x100 120it: 92.518 ms avg (6 warmed runs), cpu 88.542 ms
+before-full|flop solve 100x100 80it (no cache): 137.832 ms avg (5 warmed runs), cpu 121.875 ms
+before-full|preflop evaluate 338 decisions: 5.440 ms avg (93 warmed runs), cpu 5.376 ms
+before-full|router decide river (default config): 1096.687 ms avg (5 warmed runs), cpu 1053.125 ms
+after|7-card evaluation: 48.54M hands/s, cpu 47.10M hands/cpu-s
+after|river 100x100: 0.140 ms avg (3574 warmed runs), cpu 0.140 ms
+after|turn 100x100: 1.510 ms avg (330 warmed runs), cpu 1.515 ms
+after|flop 100x100 sampled/180: 9.619 ms avg (51 warmed runs), cpu 9.804 ms
+after|flop 100x100 exact: 36.623 ms avg (14 warmed runs), cpu 36.830 ms
+after|river solve 120x120 200it: 152.757 ms avg (5 warmed runs), cpu 153.125 ms
+after|turn solve 100x100 120it: 66.053 ms avg (8 warmed runs), cpu 66.406 ms
+after|flop solve 100x100 80it (no cache): 61.353 ms avg (9 warmed runs), cpu 60.764 ms
+after|preflop evaluate 338 decisions: 1.012 ms avg (487 warmed runs), cpu 1.027 ms
+after|router decide river (default config): 823.888 ms avg (5 warmed runs), cpu 821.875 ms
+before-full|7-card evaluation: 52.51M hands/s, cpu 51.10M hands/cpu-s
+before-full|river 100x100: 0.137 ms avg (3647 warmed runs), cpu 0.137 ms
+before-full|turn 100x100: 1.294 ms avg (384 warmed runs), cpu 1.302 ms
+before-full|flop 100x100 sampled/180: 9.294 ms avg (59 warmed runs), cpu 8.475 ms
+before-full|flop 100x100 exact: 31.080 ms avg (17 warmed runs), cpu 30.331 ms
+before-full|river solve 120x120 200it: 144.167 ms avg (5 warmed runs), cpu 143.750 ms
+before-full|turn solve 100x100 120it: 66.837 ms avg (8 warmed runs), cpu 66.406 ms
+before-full|flop solve 100x100 80it (no cache): 61.240 ms avg (9 warmed runs), cpu 60.764 ms
+before-full|preflop evaluate 338 decisions: 2.494 ms avg (197 warmed runs), cpu 2.538 ms
+before-full|router decide river (default config): 764.285 ms avg (5 warmed runs), cpu 762.500 ms
+after|7-card evaluation: 48.21M hands/s, cpu 47.80M hands/cpu-s
+after|river 100x100: 0.162 ms avg (3080 warmed runs), cpu 0.162 ms
+after|turn 100x100: 1.504 ms avg (341 warmed runs), cpu 1.466 ms
+after|flop 100x100 sampled/180: 9.116 ms avg (54 warmed runs), cpu 9.259 ms
+after|flop 100x100 exact: 31.803 ms avg (16 warmed runs), cpu 32.227 ms
+after|river solve 120x120 200it: 147.491 ms avg (5 warmed runs), cpu 143.750 ms
+after|turn solve 100x100 120it: 67.609 ms avg (8 warmed runs), cpu 66.406 ms
+after|flop solve 100x100 80it (no cache): 64.355 ms avg (8 warmed runs), cpu 66.406 ms
+after|preflop evaluate 338 decisions: 0.909 ms avg (546 warmed runs), cpu 0.916 ms
+after|router decide river (default config): 780.625 ms avg (5 warmed runs), cpu 778.125 ms
+before-full|7-card evaluation: 54.09M hands/s, cpu 53.40M hands/cpu-s
+before-full|river 100x100: 0.123 ms avg (4060 warmed runs), cpu 0.123 ms
+before-full|turn 100x100: 1.201 ms avg (402 warmed runs), cpu 1.244 ms
+before-full|flop 100x100 sampled/180: 8.309 ms avg (60 warmed runs), cpu 8.333 ms
+before-full|flop 100x100 exact: 31.404 ms avg (16 warmed runs), cpu 31.250 ms
+before-full|river solve 120x120 200it: 145.821 ms avg (5 warmed runs), cpu 140.625 ms
+before-full|turn solve 100x100 120it: 66.834 ms avg (8 warmed runs), cpu 66.406 ms
+before-full|flop solve 100x100 80it (no cache): 63.211 ms avg (8 warmed runs), cpu 62.500 ms
+before-full|preflop evaluate 338 decisions: 2.678 ms avg (182 warmed runs), cpu 2.747 ms
+before-full|router decide river (default config): 755.517 ms avg (5 warmed runs), cpu 756.250 ms
+after|7-card evaluation: 56.76M hands/s, cpu 55.20M hands/cpu-s
+after|river 100x100: 0.132 ms avg (3905 warmed runs), cpu 0.128 ms
+after|turn 100x100: 1.406 ms avg (355 warmed runs), cpu 1.408 ms
+after|flop 100x100 sampled/180: 9.382 ms avg (55 warmed runs), cpu 9.091 ms
+after|flop 100x100 exact: 30.815 ms avg (16 warmed runs), cpu 31.250 ms
+after|river solve 120x120 200it: 138.436 ms avg (5 warmed runs), cpu 137.500 ms
+after|turn solve 100x100 120it: 65.261 ms avg (8 warmed runs), cpu 64.453 ms
+after|flop solve 100x100 80it (no cache): 61.477 ms avg (9 warmed runs), cpu 60.764 ms
+after|preflop evaluate 338 decisions: 0.930 ms avg (561 warmed runs), cpu 0.891 ms
+after|router decide river (default config): 773.679 ms avg (5 warmed runs), cpu 775.000 ms
+before-full|7-card evaluation: 51.59M hands/s, cpu 50.60M hands/cpu-s
+before-full|river 100x100: 0.139 ms avg (3603 warmed runs), cpu 0.139 ms
+before-full|turn 100x100: 1.352 ms avg (369 warmed runs), cpu 1.355 ms
+before-full|flop 100x100 sampled/180: 8.285 ms avg (60 warmed runs), cpu 8.333 ms
+before-full|flop 100x100 exact: 32.941 ms avg (15 warmed runs), cpu 33.333 ms
+before-full|river solve 120x120 200it: 153.908 ms avg (5 warmed runs), cpu 153.125 ms
+before-full|turn solve 100x100 120it: 68.498 ms avg (8 warmed runs), cpu 68.359 ms
+before-full|flop solve 100x100 80it (no cache): 65.428 ms avg (8 warmed runs), cpu 66.406 ms
+before-full|preflop evaluate 338 decisions: 2.535 ms avg (194 warmed runs), cpu 2.577 ms
+before-full|router decide river (default config): 756.886 ms avg (5 warmed runs), cpu 750.000 ms
+after|7-card evaluation: 58.21M hands/s, cpu 56.60M hands/cpu-s
+after|river 100x100: 0.142 ms avg (3525 warmed runs), cpu 0.142 ms
+after|turn 100x100: 1.385 ms avg (360 warmed runs), cpu 1.389 ms
+after|flop 100x100 sampled/180: 9.749 ms avg (51 warmed runs), cpu 9.804 ms
+after|flop 100x100 exact: 39.355 ms avg (13 warmed runs), cpu 39.663 ms
+after|river solve 120x120 200it: 367.020 ms avg (5 warmed runs), cpu 306.250 ms
+after|turn solve 100x100 120it: 138.960 ms avg (5 warmed runs), cpu 137.500 ms
+after|flop solve 100x100 80it (no cache): 157.944 ms avg (5 warmed runs), cpu 131.250 ms
+after|preflop evaluate 338 decisions: 2.513 ms avg (202 warmed runs), cpu 2.475 ms
+after|router decide river (default config): 1530.202 ms avg (5 warmed runs), cpu 1500.000 ms
+before-full|7-card evaluation: 39.23M hands/s, cpu 39.60M hands/cpu-s
+before-full|river 100x100: 0.241 ms avg (2063 warmed runs), cpu 0.242 ms
+before-full|turn 100x100: 1.730 ms avg (279 warmed runs), cpu 1.792 ms
+before-full|flop 100x100 sampled/180: 13.395 ms avg (37 warmed runs), cpu 13.936 ms
+before-full|flop 100x100 exact: 44.887 ms avg (12 warmed runs), cpu 44.271 ms
+before-full|river solve 120x120 200it: 214.934 ms avg (5 warmed runs), cpu 215.625 ms
+before-full|turn solve 100x100 120it: 96.585 ms avg (6 warmed runs), cpu 96.354 ms
+before-full|flop solve 100x100 80it (no cache): 80.548 ms avg (7 warmed runs), cpu 78.125 ms
+before-full|preflop evaluate 338 decisions: 3.020 ms avg (163 warmed runs), cpu 3.067 ms
+before-full|router decide river (default config): 1007.776 ms avg (5 warmed runs), cpu 1003.125 ms
+after|7-card evaluation: 42.57M hands/s, cpu 43.10M hands/cpu-s
+after|river 100x100: 0.196 ms avg (2547 warmed runs), cpu 0.196 ms
+after|turn 100x100: 1.663 ms avg (290 warmed runs), cpu 1.724 ms
+after|flop 100x100 sampled/180: 11.339 ms avg (44 warmed runs), cpu 11.364 ms
+after|flop 100x100 exact: 40.368 ms avg (13 warmed runs), cpu 39.663 ms
+after|river solve 120x120 200it: 182.833 ms avg (5 warmed runs), cpu 184.375 ms
+after|turn solve 100x100 120it: 80.331 ms avg (7 warmed runs), cpu 80.357 ms
+after|flop solve 100x100 80it (no cache): 80.119 ms avg (7 warmed runs), cpu 80.357 ms
+after|preflop evaluate 338 decisions: 1.071 ms avg (457 warmed runs), cpu 1.094 ms
+after|router decide river (default config): 906.004 ms avg (5 warmed runs), cpu 903.125 ms
+before-full|7-card evaluation: 49.52M hands/s, cpu 49.50M hands/cpu-s
+before-full|river 100x100: 0.148 ms avg (3377 warmed runs), cpu 0.148 ms
+before-full|turn 100x100: 1.276 ms avg (389 warmed runs), cpu 1.285 ms
+before-full|flop 100x100 sampled/180: 9.840 ms avg (51 warmed runs), cpu 9.804 ms
+before-full|flop 100x100 exact: 33.630 ms avg (15 warmed runs), cpu 34.375 ms
+before-full|river solve 120x120 200it: 157.059 ms avg (5 warmed runs), cpu 156.250 ms
+before-full|turn solve 100x100 120it: 70.986 ms avg (7 warmed runs), cpu 71.429 ms
+before-full|flop solve 100x100 80it (no cache): 68.439 ms avg (8 warmed runs), cpu 68.359 ms
+before-full|preflop evaluate 338 decisions: 4.070 ms avg (121 warmed runs), cpu 4.132 ms
+before-full|router decide river (default config): 999.136 ms avg (5 warmed runs), cpu 987.500 ms
+after|7-card evaluation: 51.18M hands/s, cpu 52.80M hands/cpu-s
+after|river 100x100: 0.148 ms avg (3479 warmed runs), cpu 0.144 ms
+after|turn 100x100: 1.330 ms avg (386 warmed runs), cpu 1.295 ms
+after|flop 100x100 sampled/180: 9.637 ms avg (52 warmed runs), cpu 9.615 ms
+after|flop 100x100 exact: 33.529 ms avg (15 warmed runs), cpu 34.375 ms
+after|river solve 120x120 200it: 158.428 ms avg (5 warmed runs), cpu 156.250 ms
+after|turn solve 100x100 120it: 74.797 ms avg (8 warmed runs), cpu 70.312 ms
+after|flop solve 100x100 80it (no cache): 72.876 ms avg (7 warmed runs), cpu 73.661 ms
+after|preflop evaluate 338 decisions: 0.966 ms avg (513 warmed runs), cpu 0.975 ms
+after|router decide river (default config): 857.490 ms avg (5 warmed runs), cpu 853.125 ms

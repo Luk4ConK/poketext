@@ -1,0 +1,14 @@
+[package]
+name = "poketext-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+poketext-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+once_cell.workspace = true
