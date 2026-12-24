@@ -9,8 +9,11 @@
 //!   through a blocker-aware Chance Node over `K` river cards (all 48 remaining deck cards for
 //!   exact mode—44 valid rivers per compatible hand pair—or `K < 44` deterministically stratified
 //!   representative rivers), playing a coupled River street starting with OOP acting first (`p = 0`)
-//!   and reusing `subgame_cfr`'s zero-allocation DCFR+ kernels and `O(n0 + n1)` `RiverSweep` /
-//!   `CardBlocker` payoff engines.
+//!   and evaluated with `subgame_cfr`'s `O(n0 + n1)` `RiverSweep` / `CardBlocker` payoff engines.
+//!
+//! Iterations of both streets run on the flat `f32` engine in `subgame_cfr::flat`; one interactive
+//! solve spreads the river cards over a small [`Team`] of threads. Exploitability and values are
+//! always computed in exact `f64` from the resulting average strategies.
 //!
 //! # Exact Conservation & Exploitability Mathematics
 //! Nature samples `(oop_i, ip_j, r)` from the finite valid deck
@@ -33,12 +36,17 @@ use crate::{
     native::Matrix,
     ranges::HandRange,
     subgame_cfr::{
-        model_strategy, prepare_range_items, saxpy_mat_into, DepthFrame, Node, PayoffEngine,
-        RiverDCFRSolver, RiverSolveResult, TermScratch,
+        add_into, child_reach,
+        flat::{Discount, Forest, Kernels, Kid, State, Topology, Work},
+        model_strategy, prepare_range_items, root_action_evs, saxpy_mat_into, EvalFrame, Node,
+        OwnNode, PayoffEngine, RiverDCFRSolver, RiverSolveResult, TermScratch,
     },
+    team::Team,
 };
 use poketext_core::cards::{evaluate_hand, Card, Combo};
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -617,6 +625,40 @@ impl RiverTemplate {
         n.slab_off = slab_off;
         (max_child_d + 1, max_child_a.max(a))
     }
+
+    /// Append this river tree to `f`, recording `(flat node, strategy offset, actions, hands)` of
+    /// its decision nodes, whose strategies start at `slab`.
+    fn flatten(
+        &self,
+        slab: usize,
+        f: &mut Forest,
+        decisions: &mut Vec<(usize, usize, usize, usize)>,
+    ) {
+        // `nodes` is in preorder, so flat ids are the running count of decision nodes.
+        let mut ids = vec![usize::MAX; self.nodes.len()];
+        for (id, n) in ids.iter_mut().zip(&self.nodes).filter(|(_, n)| n.kind == 0) {
+            let model =
+                (n.model_idx != u16::MAX).then(|| self.models[n.model_idx as usize].as_slice());
+            let (a, h) = (n.num_actions as usize, n.hands as usize);
+            *id = f.add(n.player as usize, a, model);
+            decisions.push((*id, slab + n.slab_off as usize, a, h));
+        }
+        for (&id, n) in ids.iter().zip(&self.nodes).filter(|(_, n)| n.kind == 0) {
+            let first = n.first_child as usize;
+            for (j, &c) in self.children[first..first + n.num_actions as usize]
+                .iter()
+                .enumerate()
+            {
+                let child = &self.nodes[c as usize];
+                let kid = match child.kind {
+                    0 => Kid::Decision(ids[c as usize]),
+                    1 => Kid::Fold([child.k0 as f32, child.k1 as f32]),
+                    _ => Kid::Showdown(child.k0 as f32, child.k1 as f32),
+                };
+                f.set_kid(id, j, kid);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -633,17 +675,50 @@ enum TurnNode {
     AllInShowdown {
         c_turn: f64,
     },
+    /// River subtrees of one runout set; their strategies live in [`RiverStreet::strategy`].
     RiverChance {
         template: RiverTemplate,
-        k_rivers: usize,
-        /// Contiguous `[k * template.slab_len .. (k + 1) * template.slab_len]` per river branch.
-        regret: Vec<f32>,
-        /// Contiguous `[k * template.slab_len .. (k + 1) * template.slab_len]` per river branch.
-        strategy_sum: Vec<f32>,
+        /// Offset of this node's `template.slab_len` values in each river's strategy.
+        slab: usize,
     },
 }
 
 impl TurnNode {
+    /// River chance nodes in this subtree; preorder position identifies them in a [`ChanceBatch`].
+    fn chance_count(&self) -> usize {
+        match self {
+            TurnNode::Decision { children, .. } => children.iter().map(Self::chance_count).sum(),
+            TurnNode::RiverChance { .. } => 1,
+            _ => 0,
+        }
+    }
+    /// Lay the river chance nodes out one after another, in preorder.
+    fn assign_slabs(&mut self, len: &mut usize) {
+        match self {
+            TurnNode::Decision { children, .. } => {
+                for c in children {
+                    c.assign_slabs(len);
+                }
+            }
+            TurnNode::RiverChance { template, slab } => {
+                *slab = *len;
+                *len += template.slab_len;
+            }
+            _ => {}
+        }
+    }
+    /// `(template, slab)` of all river chance nodes in preorder.
+    fn chances<'a>(&'a self, out: &mut Vec<(&'a RiverTemplate, usize)>) {
+        match self {
+            TurnNode::Decision { children, .. } => {
+                for c in children {
+                    c.chances(out);
+                }
+            }
+            TurnNode::RiverChance { template, slab } => out.push((template, *slab)),
+            _ => {}
+        }
+    }
     fn stats(&self) -> (usize, usize, bool) {
         match self {
             TurnNode::Decision { node, children } => {
@@ -672,6 +747,8 @@ impl TurnNode {
 pub struct TurnTwoStreetSolvedTree {
     root: TurnNode,
     rivers: Vec<Card>,
+    /// Strategy sums per river, addressed by `RiverChance::slab`.
+    river_strategy: Vec<Vec<f32>>,
     vp: usize,
     rp: f64,
 }
@@ -717,23 +794,15 @@ impl TurnTwoStreetSolvedTree {
     ) -> Option<RiverRootStrategy> {
         let branch_ix = self.rivers.iter().position(|&c| c == river_card)?;
         match self.turn_node(turn_path)? {
-            TurnNode::RiverChance {
-                template,
-                k_rivers,
-                strategy_sum,
-                ..
-            } => {
-                if branch_ix >= *k_rivers {
-                    return None;
-                }
+            TurnNode::RiverChance { template, slab } => {
                 let rnode = template.nodes.first()?;
                 if rnode.kind != 0 {
                     return None;
                 }
                 let a = rnode.num_actions as usize;
                 let h = rnode.hands as usize;
-                let off = branch_ix * template.slab_len + rnode.slab_off as usize;
-                let ssum = &strategy_sum[off..off + h * a];
+                let off = slab + rnode.slab_off as usize;
+                let ssum = &self.river_strategy[branch_ix][off..off + h * a];
                 let model = (rnode.model_idx != u16::MAX)
                     .then(|| template.models[rnode.model_idx as usize].as_slice());
                 let mut avg = vec![0.0; h * a];
@@ -813,125 +882,6 @@ fn flat_average_into(
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn flat_current_into_f32(
-    reg: &[f32],
-    a: usize,
-    h: usize,
-    player: usize,
-    model: Option<&[f64]>,
-    rnr_p: f32,
-    vp: usize,
-    nonneg_regret: bool,
-    c_out: &mut [f32],
-    eff_out: &mut [f32],
-    sums: &mut [f32],
-) -> bool {
-    if nonneg_regret && a == 2 {
-        let r0 = &reg[..h];
-        let r1 = &reg[h..2 * h];
-        let (c0, rest_c) = c_out.split_at_mut(h);
-        let c1 = &mut rest_c[..h];
-        for i in 0..h {
-            let v0 = r0[i];
-            let v1 = r1[i];
-            let s = v0 + v1;
-            if s > 1e-15 {
-                let inv = 1.0 / s;
-                c0[i] = v0 * inv;
-                c1[i] = v1 * inv;
-            } else {
-                c0[i] = 0.5;
-                c1[i] = 0.5;
-            }
-        }
-    } else if nonneg_regret && a == 3 {
-        let r0 = &reg[..h];
-        let r1 = &reg[h..2 * h];
-        let r2 = &reg[2 * h..3 * h];
-        let (c0, rest_c) = c_out.split_at_mut(h);
-        let (c1, rest_c2) = rest_c.split_at_mut(h);
-        let c2 = &mut rest_c2[..h];
-        const THIRD: f32 = 1.0 / 3.0;
-        for i in 0..h {
-            let v0 = r0[i];
-            let v1 = r1[i];
-            let v2 = r2[i];
-            let s = v0 + v1 + v2;
-            if s > 1e-15 {
-                let inv = 1.0 / s;
-                c0[i] = v0 * inv;
-                c1[i] = v1 * inv;
-                c2[i] = v2 * inv;
-            } else {
-                c0[i] = THIRD;
-                c1[i] = THIRD;
-                c2[i] = THIRD;
-            }
-        }
-    } else if nonneg_regret {
-        let sums = &mut sums[..h];
-        sums.fill(0.0);
-        for j in 0..a {
-            let rj = &reg[j * h..(j + 1) * h];
-            for (s, &r) in sums.iter_mut().zip(rj) {
-                *s += r;
-            }
-        }
-        for s in sums.iter_mut() {
-            *s = if *s > 1e-15 { 1.0 / *s } else { 0.0 };
-        }
-        let inv_a = 1.0 / a as f32;
-        for j in 0..a {
-            let rj = &reg[j * h..(j + 1) * h];
-            let cj = &mut c_out[j * h..(j + 1) * h];
-            for ((dst, &r), &inv_s) in cj.iter_mut().zip(rj).zip(sums.iter()) {
-                *dst = if inv_s > 0.0 { r * inv_s } else { inv_a };
-            }
-        }
-    } else {
-        let sums = &mut sums[..h];
-        sums.fill(0.0);
-        for j in 0..a {
-            let rj = &reg[j * h..(j + 1) * h];
-            for (s, &r) in sums.iter_mut().zip(rj) {
-                *s += r.max(0.0);
-            }
-        }
-        for s in sums.iter_mut() {
-            *s = if *s > 1e-15 { 1.0 / *s } else { 0.0 };
-        }
-        let inv_a = 1.0 / a as f32;
-        for j in 0..a {
-            let rj = &reg[j * h..(j + 1) * h];
-            let cj = &mut c_out[j * h..(j + 1) * h];
-            for ((dst, &r), &inv_s) in cj.iter_mut().zip(rj).zip(sums.iter()) {
-                *dst = if inv_s > 0.0 {
-                    r.max(0.0) * inv_s
-                } else {
-                    inv_a
-                };
-            }
-        }
-    }
-    if rnr_p > 0.0 && player == vp {
-        if let Some(m) = model {
-            let one_m = 1.0 - rnr_p;
-            for j in 0..a {
-                let mj = rnr_p * m[j] as f32;
-                let cj = &c_out[j * h..(j + 1) * h];
-                let ej = &mut eff_out[j * h..(j + 1) * h];
-                for (dst, &cv) in ej.iter_mut().zip(cj) {
-                    *dst = one_m * cv + mj;
-                }
-            }
-            return true;
-        }
-    }
-    false
-}
-
 fn node_avg_strategy(n: &Node, vp: usize, rp: f64) -> Vec<Vec<f64>> {
     let a = n.actions.len().max(1);
     let h = n.hands;
@@ -948,95 +898,22 @@ fn node_avg_strategy(n: &Node, vp: usize, rp: f64) -> Vec<Vec<f64>> {
     rows
 }
 
-/// Compact SIMD-aligned `f32` river showdown/compat tables for `n0, n1 <= 64`.
-/// Replaces random-access 52-card blocker sweeps during hot DCFR+ traversals with
-/// branch-free streaming AVX2+FMA / SSE2 SAXPY over non-zero opponent reaches.
-struct DenseF32RiverPayoffs {
-    n0: usize,
-    n1: usize,
-    stride0: usize,
-    stride1: usize,
-    /// `n1` rows × `stride0` cols (`1.0` iff `oc[i]` and `ic[j]` share no cards).
-    compat_01: Vec<f32>,
-    /// `n0` rows × `stride1` cols (`1.0` iff `oc[i]` and `ic[j]` share no cards).
-    compat_10: Vec<f32>,
-    /// `k_rivers` flat matrices (`n1 * stride0` each): `+1/-1/0` for OOP `i` vs IP `j` on river `k`.
-    win_01: Vec<f32>,
-    /// `k_rivers` flat matrices (`n0 * stride1` each): `+1/-1/0` for IP `j` vs OOP `i` on river `k`.
-    win_10: Vec<f32>,
-    use_avx2: bool,
-}
-
-impl DenseF32RiverPayoffs {
-    fn build(
-        o_masks: &[u64],
-        i_masks: &[u64],
-        s0_all: &[[u32; 52]],
-        s1_all: &[[u32; 52]],
-        card_to_slot: &[u8; 52],
-        rivers: &[Card],
-    ) -> Self {
-        let n0 = o_masks.len();
-        let n1 = i_masks.len();
-        let stride0 = (n0 + 7) & !7;
-        let stride1 = (n1 + 7) & !7;
-        let k_rivers = rivers.len();
-        let mut compat_01 = vec![0.0f32; n1 * stride0];
-        let mut compat_10 = vec![0.0f32; n0 * stride1];
-        for i in 0..n0 {
-            let om = o_masks[i];
-            for j in 0..n1 {
-                if om & i_masks[j] == 0 {
-                    compat_01[j * stride0 + i] = 1.0;
-                    compat_10[i * stride1 + j] = 1.0;
-                }
-            }
-        }
-        let mat01_len = n1 * stride0;
-        let mat10_len = n0 * stride1;
-        let mut win_01 = vec![0.0f32; k_rivers * mat01_len];
-        let mut win_10 = vec![0.0f32; k_rivers * mat10_len];
-        for (k, &r) in rivers.iter().enumerate() {
-            let slot = card_to_slot[r as usize] as usize;
-            let r_bit = 1u64 << r;
-            let w01_k = &mut win_01[k * mat01_len..(k + 1) * mat01_len];
-            let w10_k = &mut win_10[k * mat10_len..(k + 1) * mat10_len];
-            for i in 0..n0 {
-                let om = o_masks[i];
-                if om & r_bit != 0 {
-                    continue;
-                }
-                let si = s0_all[i][slot];
-                let row10 = &mut w10_k[i * stride1..i * stride1 + n1];
-                for j in 0..n1 {
-                    let im = i_masks[j];
-                    if (om | r_bit) & im != 0 {
-                        continue;
-                    }
-                    let sj = s1_all[j][slot];
-                    let w = (i32::from(si > sj) - i32::from(si < sj)) as f32;
-                    w01_k[j * stride0 + i] = w;
-                    row10[j] = -w;
-                }
-            }
-        }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_avx2 =
-            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let use_avx2 = false;
-        Self {
-            n0,
-            n1,
-            stride0,
-            stride1,
-            compat_01,
-            compat_10,
-            win_01,
-            win_10,
-            use_avx2,
-        }
+/// `target`'s net result when `folder` folds with `c0` / `c1` invested on this street.
+fn turn_fold_payoff(
+    folder: usize,
+    c0: f64,
+    c1: f64,
+    target: usize,
+    pot: f64,
+    rake: f64,
+    cap: f64,
+) -> f64 {
+    if folder == target {
+        return -if target == 0 { c0 } else { c1 };
     }
+    let r = rake_amount(pot + 2.0 * c0.min(c1), rake, cap);
+    let lost = if target == 0 { c1 } else { c0 };
+    pot + lost - r
 }
 
 struct TwoStreetPayoffs {
@@ -1044,10 +921,11 @@ struct TwoStreetPayoffs {
     inv_k: f64,
     is_exact_full: bool,
     turn_compat: PayoffEngine,
+    oop_masks: Vec<u64>,
+    ip_masks: Vec<u64>,
     oop_b: Vec<f64>,
     ip_b: Vec<f64>,
     river_payoffs: Vec<PayoffEngine>,
-    dense_f32: Option<DenseF32RiverPayoffs>,
     /// Weighted exact-44-card win matrix `win_eff[i,j] = eff_compat[i,j] * win_44[i,j]` and its
     /// transpose, built only when the turn tree contains an `AllInShowdown` leaf.
     all_in_win: Option<(Matrix, Matrix)>,
@@ -1145,24 +1023,11 @@ impl TwoStreetPayoffs {
             river_payoffs.push(eng);
         }
 
-        // Build compact SIMD-aligned `f32` river matrices for small/medium ranges (`n0, n1 <= 64`).
-        let o_masks: Vec<u64> = oc.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-        let i_masks: Vec<u64> = ic.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-        let dense_f32 = if n0 <= 64 && n1 <= 64 {
-            Some(DenseF32RiverPayoffs::build(
-                &o_masks,
-                &i_masks,
-                &s0_all,
-                &s1_all,
-                &card_to_slot,
-                &rivers,
-            ))
-        } else {
-            None
-        };
-
         // Build exact 44-card expected win matrix (for turn all-ins) and/or compact dominance flags
         // (for root purification when facing a bet), without allocating dense compat/win matrices.
+        let mask = |c: &Combo| (1u64 << c.0) | (1u64 << c.1);
+        let o_masks: Vec<u64> = oc.iter().map(mask).collect();
+        let i_masks: Vec<u64> = ic.iter().map(mask).collect();
         let (all_in_win, purify_flags) = if need_all_in || need_purify {
             let o_cnts: Vec<u32> = oc
                 .iter()
@@ -1317,13 +1182,23 @@ impl TwoStreetPayoffs {
             inv_k,
             is_exact_full,
             turn_compat,
+            oop_masks: o_masks,
+            ip_masks: i_masks,
             oop_b,
             ip_b,
             river_payoffs,
-            dense_f32,
             all_in_win,
             purify_flags,
         })
+    }
+
+    /// Fraction of the rivers on which OOP hand `i` and IP hand `j` can both be held.
+    fn eff_compat(&self, i: usize, j: usize) -> f64 {
+        if self.oop_masks[i] & self.ip_masks[j] != 0 {
+            0.0
+        } else {
+            (self.rivers.len() as f64 - self.oop_b[i] - self.ip_b[j]).max(0.0) * self.inv_k
+        }
     }
 
     /// Computes `out[i] = sum_j eff_compat[i, j] * opp[j]` in exact `O(n0 + n1)` time.
@@ -1383,14 +1258,7 @@ impl TwoStreetPayoffs {
         term: &mut TermScratch,
         out: &mut [f64],
     ) {
-        let mult = if folder == target {
-            -if target == 0 { c0 } else { c1 }
-        } else {
-            let called = pot + 2.0 * c0.min(c1);
-            let r = rake_amount(called, rake, cap);
-            let lost = if target == 0 { c1 } else { c0 };
-            pot + lost - r
-        };
+        let mult = turn_fold_payoff(folder, c0, c1, target, pot, rake, cap);
         if mult == 0.0 {
             out.fill(0.0);
             return;
@@ -1438,72 +1306,427 @@ impl TwoStreetPayoffs {
     }
 }
 
-struct RiverFrameF32 {
-    c: Vec<f32>,
-    eff: Vec<f32>,
-    sums: Vec<f32>,
-    child_reach: Vec<f32>,
-    action_vals: Vec<f32>,
-    child_out: Vec<f32>,
+/// All river chance nodes of one turn-tree pass, evaluated together.
+///
+/// A pass first walks the turn tree top-down and records the reaches entering every chance node,
+/// then plays all river streets (see [`RiverStreets`]), and finally walks the turn tree again
+/// consuming the river averages.
+#[derive(Default)]
+struct ChanceBatch {
+    /// Next chance node (preorder) a walk will meet.
+    cursor: usize,
+    /// `[chance * n_p]` reaches per player.
+    reach: [Vec<f64>; 2],
+    /// `[chance * hands]` averages over the rivers (second one: average-strategy values).
+    value: [Vec<f64>; 2],
 }
 
-impl RiverFrameF32 {
-    fn new(max_stride: usize, max_actions: usize) -> Self {
-        Self {
-            c: vec![0.0; max_stride * max_actions],
-            eff: vec![0.0; max_stride * max_actions],
-            sums: vec![0.0; max_stride],
-            child_reach: vec![0.0; max_stride],
-            action_vals: vec![0.0; max_stride * max_actions],
-            child_out: vec![0.0; max_stride],
+impl ChanceBatch {
+    /// Prepare for `chances` nodes with `[n0, n1]` hands; unvisited nodes keep zero reach.
+    fn reset(&mut self, chances: usize, hands: [usize; 2]) {
+        self.cursor = 0;
+        for (r, h) in self.reach.iter_mut().zip(hands) {
+            r.clear();
+            r.resize(chances * h, 0.0);
+        }
+    }
+    fn record(&mut self, player: usize, reach: &[f64]) {
+        let at = self.cursor * reach.len();
+        self.reach[player][at..at + reach.len()].copy_from_slice(reach);
+    }
+    /// Value range of the next chance node in preorder.
+    fn take(&mut self, h: usize) -> Range<usize> {
+        let at = self.cursor * h;
+        self.cursor += 1;
+        at..at + h
+    }
+}
+
+const PANICKED: &str = "a river worker panicked";
+
+/// Every river subtree of the game behind one river card.
+struct RiverStreet {
+    kernels: Kernels,
+    state: State,
+    /// Exported strategy sums in template layout, addressed by [`TurnNode::RiverChance`]'s `slab`.
+    strategy: Vec<f32>,
+    /// `[chance * padded hands]` counterfactual values of the last update.
+    cfv: Vec<f32>,
+    /// `[chance * hands]` best-response and average-strategy values of the last evaluation.
+    value: [Vec<f64>; 2],
+}
+
+struct RiverWorker {
+    flat: Work,
+    eval: Vec<EvalFrame>,
+    term: TermScratch,
+    /// Opponent reach without the hands blocked by the river card.
+    opp: Vec<f64>,
+}
+
+/// The river streets of all runouts, one independent job per river card.
+///
+/// All subtrees behind one card share its hand ranks, so their terminals fill the SIMD lanes of the
+/// flat kernels together. Values are always averaged in river order: the result is bit-identical
+/// for any number of workers.
+struct RiverStreets<'t> {
+    team: &'t Team,
+    topology: Topology,
+    /// `(flat node, strategy offset, actions, hands)` of every river decision node.
+    decisions: Vec<(usize, usize, usize, usize)>,
+    chances: usize,
+    hands: [usize; 2],
+    /// These locks are never contended: a team claims each card once and each member is one thread.
+    boards: Vec<Mutex<RiverStreet>>,
+    workers: Vec<Mutex<RiverWorker>>,
+}
+
+impl<'t> RiverStreets<'t> {
+    fn new(
+        root: &TurnNode,
+        payoffs: &TwoStreetPayoffs,
+        slab_len: usize,
+        team: &'t Team,
+        vp: usize,
+        rp: f64,
+    ) -> anyhow::Result<Self> {
+        let hands = [payoffs.oop_b.len(), payoffs.ip_b.len()];
+        let mut chances = Vec::new();
+        root.chances(&mut chances);
+        let mut forest = Forest::new(hands);
+        let mut decisions = Vec::new();
+        for (template, slab) in &chances {
+            forest.begin_tree();
+            template.flatten(*slab, &mut forest, &mut decisions);
+        }
+        let topology = Topology::new(forest, true, vp, rp)?;
+        let stride = topology.stride();
+        let live = if chances.is_empty() {
+            &[]
+        } else {
+            payoffs.river_payoffs.as_slice()
+        };
+        let boards = live
+            .iter()
+            .map(|p| {
+                Mutex::new(RiverStreet {
+                    kernels: Kernels::new(p, stride, false),
+                    state: State::new(&topology),
+                    strategy: vec![0.0; slab_len],
+                    cfv: Vec::new(),
+                    value: Default::default(),
+                })
+            })
+            .collect();
+        let max_hands = hands[0].max(hands[1]);
+        let (depth, actions) = chances.iter().fold((0, 0), |(d, a), (t, _)| {
+            (d.max(t.max_depth), a.max(t.max_actions))
+        });
+        let workers = (0..team.members())
+            .map(|_| RiverWorker {
+                flat: Work::new(&topology),
+                eval: EvalFrame::stack(depth, max_hands, actions),
+                term: TermScratch::new(max_hands),
+                opp: vec![0.0; max_hands],
+            })
+            .map(Mutex::new)
+            .collect();
+        Ok(Self {
+            team,
+            topology,
+            decisions,
+            chances: chances.len(),
+            hands,
+            boards,
+            workers,
+        })
+    }
+
+    /// Run `f(worker, river, street)` once per river card, spread over the team.
+    fn for_each(&self, f: impl Fn(&mut RiverWorker, usize, &mut RiverStreet) + Sync) {
+        self.team.run(self.boards.len(), &|m, k| {
+            f(
+                &mut self.workers[m].lock().expect(PANICKED),
+                k,
+                &mut self.boards[k].lock().expect(PANICKED),
+            );
+        });
+    }
+
+    /// One DCFR+ half-iteration of `upd` on every river, between the two phases of the turn's.
+    fn update(&mut self, upd: usize, d: Discount, turn: &mut Turn) {
+        let (t, n) = (&self.topology, self.chances);
+        let (stride, reach) = (t.stride()[upd], &*turn);
+        self.for_each(|w, _, s| {
+            for c in 0..n {
+                for p in 0..2 {
+                    let reach = reach.work.external_reach(&reach.topology, upd, c, p);
+                    w.flat.set_root_reach(t, &s.kernels, upd, c, p, reach);
+                }
+            }
+            w.flat.traverse(t, &s.kernels, &mut s.state, upd, d);
+            s.cfv.resize(n * stride, 0.0);
+            for (c, v) in s.cfv.chunks_exact_mut(stride).enumerate() {
+                w.flat.root_values(t, &s.kernels, upd, c, v);
+            }
+        });
+        let inv_k = 1.0 / self.boards.len() as f32;
+        for c in 0..n {
+            let dst = turn.work.external_value(&turn.topology, upd, c);
+            dst.fill(0.0);
+            for b in &mut self.boards {
+                let cfv = &b.get_mut().expect(PANICKED).cfv[c * stride..(c + 1) * stride];
+                for (x, v) in dst.iter_mut().zip(cfv) {
+                    *x += v * inv_k;
+                }
+            }
+        }
+    }
+
+    /// Average the evaluations of all rivers into `batch`.
+    fn average(&mut self, batch: &mut ChanceBatch) {
+        let inv_k = 1.0 / self.boards.len() as f64;
+        for (i, dst) in batch.value.iter_mut().enumerate() {
+            dst.clear();
+            for b in &mut self.boards {
+                let v = &b.get_mut().expect(PANICKED).value[i];
+                dst.resize(v.len(), 0.0);
+                add_into(dst, v);
+            }
+            for v in dst.iter_mut() {
+                *v *= inv_k;
+            }
+        }
+    }
+
+    /// Refresh [`RiverStreet::strategy`] from the traversal state.
+    fn export(&mut self) {
+        let (t, decisions) = (&self.topology, &self.decisions);
+        self.for_each(|_, _, s| {
+            for &(node, at, a, h) in decisions {
+                let dst = &mut s.strategy[at..at + a * h];
+                s.state.export(t, &s.kernels, node, h, dst);
+            }
+        });
+    }
+
+    /// Best response and average-strategy value of `target` for the exported strategies.
+    fn evaluate(
+        &mut self,
+        chances: &[(&RiverTemplate, usize)],
+        target: usize,
+        payoffs: &TwoStreetPayoffs,
+        vp: usize,
+        rp: f64,
+        batch: &mut ChanceBatch,
+    ) {
+        let o = 1 - target;
+        let (h, ho, reach) = (self.hands[target], self.hands[o], &batch.reach[o]);
+        self.for_each(|w, k, s| {
+            let eng = &payoffs.river_payoffs[k];
+            for v in &mut s.value {
+                v.resize(chances.len() * h, 0.0);
+            }
+            let [br, ev] = &mut s.value;
+            let outputs = br.chunks_exact_mut(h).zip(ev.chunks_exact_mut(h));
+            for ((&(template, slab), src), (br, ev)) in
+                chances.iter().zip(reach.chunks_exact(ho)).zip(outputs)
+            {
+                let opp = &mut w.opp[..ho];
+                opp.copy_from_slice(src);
+                for &i in eng.blocked(o) {
+                    opp[i as usize] = 0.0;
+                }
+                if opp.iter().all(|&x| x == 0.0) {
+                    br.fill(0.0);
+                    ev.fill(0.0);
+                    continue;
+                }
+                let ssum = &s.strategy[slab..slab + template.slab_len];
+                br_and_ev_river(
+                    template,
+                    0,
+                    ssum,
+                    target,
+                    opp,
+                    eng,
+                    vp,
+                    rp,
+                    &mut w.eval,
+                    &mut w.term,
+                    br,
+                    ev,
+                );
+            }
+        });
+        self.average(batch);
+    }
+
+    fn into_strategies(self) -> Vec<Vec<f32>> {
+        self.boards
+            .into_iter()
+            .map(|b| b.into_inner().expect(PANICKED).strategy)
+            .collect()
+    }
+}
+
+/// The turn street's iteration engine; its chance nodes are external leaves of the flat tree.
+struct Turn {
+    topology: Topology,
+    kernels: Kernels,
+    state: State,
+    work: Work,
+}
+
+impl Turn {
+    fn new(
+        root: &TurnNode,
+        g: &TurnGame,
+        w: [&[f64]; 2],
+        vp: usize,
+        rp: f64,
+    ) -> anyhow::Result<Self> {
+        let p = g.payoffs;
+        let hands = w.map(<[f64]>::len);
+        let kernels = Kernels::from_matrices(
+            hands,
+            |i, j| p.eff_compat(i, j),
+            p.all_in_win.as_ref().map(|(win, _)| win),
+        );
+        let mut forest = Forest::new(hands);
+        forest.begin_tree();
+        Self::flatten(root, g, &mut forest, &mut 0);
+        let topology = Topology::new(forest, kernels.is_sweep(), vp, rp)?;
+        let mut work = Work::new(&topology);
+        for (player, w) in w.into_iter().enumerate() {
+            let w: Vec<f32> = w.iter().map(|&x| x as f32).collect();
+            for u in 0..2 {
+                work.set_root_reach(&topology, &kernels, u, 0, player, &w);
+            }
+        }
+        Ok(Self {
+            state: State::new(&topology),
+            topology,
+            kernels,
+            work,
+        })
+    }
+
+    fn flatten(tn: &TurnNode, g: &TurnGame, f: &mut Forest, chances: &mut usize) -> Kid {
+        let TurnGame { pot, rake, cap, .. } = *g;
+        match tn {
+            TurnNode::Fold { folder, c0, c1 } => Kid::Fold(
+                [0, 1].map(|t| turn_fold_payoff(*folder, *c0, *c1, t, pot, rake, cap) as f32),
+            ),
+            TurnNode::AllInShowdown { c_turn } => {
+                let half = 0.5 * (pot - rake_amount(pot + 2.0 * c_turn, rake, cap));
+                Kid::Showdown(half as f32, (half + c_turn) as f32)
+            }
+            TurnNode::RiverChance { .. } => {
+                *chances += 1;
+                Kid::External(*chances - 1)
+            }
+            TurnNode::Decision { node, children } => {
+                let id = f.add(node.player, children.len(), node.model.as_deref());
+                for (j, c) in children.iter().enumerate() {
+                    let kid = Self::flatten(c, g, f, chances);
+                    f.set_kid(id, j, kid);
+                }
+                Kid::Decision(id)
+            }
+        }
+    }
+
+    /// Copy the strategy sums back into the turn tree.
+    fn export(&self, tn: &mut TurnNode, next: &mut usize) {
+        if let TurnNode::Decision { node, children } = tn {
+            let h = node.hands;
+            self.state.export(
+                &self.topology,
+                &self.kernels,
+                *next,
+                h,
+                &mut node.strategy_sum,
+            );
+            *next += 1;
+            for c in children {
+                self.export(c, next);
+            }
         }
     }
 }
 
-struct RiverTraverseScratch {
-    frames_f32: Vec<RiverFrameF32>,
-    masked_r0_f32: Vec<f32>,
-    masked_r1_f32: Vec<f32>,
-    branch_out_f32: Vec<f32>,
-}
-
 struct TwoStreetScratch {
-    frames: Vec<DepthFrame>,
-    river_f32: RiverTraverseScratch,
+    eval: Vec<EvalFrame>,
     term: TermScratch,
-    masked_r0: Vec<f64>,
-    masked_r1: Vec<f64>,
-    branch_out: Vec<f64>,
-    root_out0: Vec<f64>,
-    root_out1: Vec<f64>,
+    batch: ChanceBatch,
+    /// Per-player root buffers (counterfactual values / best response, average value).
+    out: [Vec<f64>; 2],
+    ev: [Vec<f64>; 2],
 }
 
 impl TwoStreetScratch {
     fn new(n0: usize, n1: usize, max_depth: usize, max_actions: usize) -> Self {
         let max_hands = n0.max(n1);
-        let max_stride = ((max_hands + 7) & !7).max(8);
-        let frames = (0..max_depth.max(1))
-            .map(|_| DepthFrame::new(max_hands, max_actions.max(1)))
-            .collect();
-        let frames_f32 = (0..max_depth.max(1))
-            .map(|_| RiverFrameF32::new(max_stride, max_actions.max(1)))
-            .collect();
+        let per_player = || [vec![0.0; n0], vec![0.0; n1]];
         Self {
-            frames,
-            river_f32: RiverTraverseScratch {
-                frames_f32,
-                masked_r0_f32: vec![0.0; max_stride],
-                masked_r1_f32: vec![0.0; max_stride],
-                branch_out_f32: vec![0.0; max_stride],
-            },
+            eval: EvalFrame::stack(max_depth, max_hands, max_actions),
             term: TermScratch::new(max_hands),
-            masked_r0: vec![0.0; n0],
-            masked_r1: vec![0.0; n1],
-            branch_out: vec![0.0; max_hands],
-            root_out0: vec![0.0; n0],
-            root_out1: vec![0.0; n1],
+            batch: ChanceBatch::default(),
+            out: per_player(),
+            ev: per_player(),
         }
     }
+}
+
+/// Fixed quantities of the turn game being solved.
+#[derive(Clone, Copy)]
+struct TurnGame<'a> {
+    pot: f64,
+    rake: f64,
+    cap: f64,
+    payoffs: &'a TwoStreetPayoffs,
+}
+impl TurnGame<'_> {
+    /// Write a fold / turn all-in leaf value; returns `false` for non-leaf nodes.
+    fn leaf_into(
+        &self,
+        tn: &TurnNode,
+        target: usize,
+        opp: &[f64],
+        term: &mut TermScratch,
+        out: &mut [f64],
+    ) -> bool {
+        let Self {
+            pot,
+            rake,
+            cap,
+            payoffs,
+        } = *self;
+        match *tn {
+            TurnNode::Fold { folder, c0, c1 } => {
+                payoffs.turn_fold_into(folder, c0, c1, target, opp, pot, rake, cap, term, out);
+            }
+            TurnNode::AllInShowdown { c_turn } => {
+                payoffs.turn_all_in_into(c_turn, target, opp, pot, rake, cap, term, out);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Threads for one interactive solve. Inside an outer Rayon loop (benchmarks, batch reviews), which
+/// already uses every core, that is just the calling one.
+fn river_team_size(k_rivers: usize) -> usize {
+    if k_rivers < 8 || rayon::current_thread_index().is_some() {
+        return 1;
+    }
+    // Measured: a member needs about three rivers per step to pay for itself, and the second
+    // hardware thread of a core adds nothing to these arithmetic-bound kernels.
+    let threads = rayon::current_num_threads();
+    let cores = (threads / 2).max(threads.min(4));
+    cores.min(k_rivers / 3)
 }
 
 #[derive(Debug, Clone)]
@@ -1575,1181 +1798,9 @@ fn flat_terminal_into(
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
+/// Best response (`br`) and average-strategy value (`ev`) of `target` on one river branch.
 #[allow(clippy::too_many_arguments)]
-unsafe fn dense_showdown_f32_avx2<const WRITE_FOLD: bool>(
-    compat: &[f32],
-    win: &[f32],
-    stride: usize,
-    nz: &[(usize, f32)],
-    fold_mult: f32,
-    half: f32,
-    half_plus_c: f32,
-    fold_out: &mut [f32],
-    sd_out: &mut [f32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let c_ptr = compat.as_ptr();
-    let w_ptr = win.as_ptr();
-    let s_ptr = sd_out.as_mut_ptr();
-    let f_ptr = fold_out.as_mut_ptr();
-
-    macro_rules! sd_block {
-        ($base:expr; $(($ac:ident, $aw:ident, $off:expr)),+ $(,)?) => {{
-            $(let mut $ac = _mm256_setzero_ps(); let mut $aw = _mm256_setzero_ps();)+
-            for &(row_off, v) in nz {
-                let vv = _mm256_set1_ps(v);
-                let cp = c_ptr.add(row_off + $base);
-                let wp = w_ptr.add(row_off + $base);
-                $(
-                    $ac = _mm256_fmadd_ps(_mm256_loadu_ps(cp.add($off)), vv, $ac);
-                    $aw = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add($off)), vv, $aw);
-                )+
-            }
-            let v_half = _mm256_set1_ps(half);
-            let v_hpc = _mm256_set1_ps(half_plus_c);
-            let sp = s_ptr.add($base);
-            $(
-                _mm256_storeu_ps(
-                    sp.add($off),
-                    _mm256_fmadd_ps(v_hpc, $aw, _mm256_mul_ps(v_half, $ac)),
-                );
-            )+
-            if WRITE_FOLD {
-                let v_fm = _mm256_set1_ps(fold_mult);
-                let fp = f_ptr.add($base);
-                $(
-                    _mm256_storeu_ps(fp.add($off), _mm256_mul_ps(v_fm, $ac));
-                )+
-            }
-        }};
-    }
-
-    match stride {
-        8 => sd_block!(0; (c0, w0, 0)),
-        16 => sd_block!(0; (c0, w0, 0), (c1, w1, 8)),
-        24 => sd_block!(0; (c0, w0, 0), (c1, w1, 8), (c2, w2, 16)),
-        32 => sd_block!(0; (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24)),
-        40 => sd_block!(0; (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24), (c4, w4, 32)),
-        48 => sd_block!(
-            0;
-            (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24), (c4, w4, 32), (c5, w5, 40)
-        ),
-        56 => sd_block!(
-            0;
-            (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24),
-            (c4, w4, 32), (c5, w5, 40), (c6, w6, 48)
-        ),
-        64 => {
-            sd_block!(0; (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24));
-            sd_block!(32; (c0, w0, 0), (c1, w1, 8), (c2, w2, 16), (c3, w3, 24));
-        }
-        _ => {
-            let mut j = 0usize;
-            while j < stride {
-                sd_block!(j; (c0, w0, 0));
-                j += 8;
-            }
-        }
-    }
-}
-
-/// Fused single-pass `out = compat * cf + win * cw` for opponent `(Fold, Showdown)` leaves:
-/// combines fold (`fold_mult * cr0`) and showdown (`half * cr1 + half_plus_c * win * cr1`)
-/// into ONE pass using only `stride / 8` accumulators (no separate `compat` pass or add).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dense_dual_f32_avx2(
-    compat: &[f32],
-    win: &[f32],
-    stride: usize,
-    nz: &[(usize, f32, f32)],
-    out: &mut [f32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let c_ptr = compat.as_ptr();
-    let w_ptr = win.as_ptr();
-    let o_ptr = out.as_mut_ptr();
-
-    macro_rules! dual_block {
-        ($(($a:ident, $off:expr)),+ $(,)?) => {{
-            $(let mut $a = _mm256_setzero_ps();)+
-            for &(row_off, vf, vw) in nz {
-                let vvf = _mm256_set1_ps(vf);
-                let vvw = _mm256_set1_ps(vw);
-                let cp = c_ptr.add(row_off);
-                let wp = w_ptr.add(row_off);
-                $(
-                    $a = _mm256_fmadd_ps(_mm256_loadu_ps(cp.add($off)), vvf, $a);
-                    $a = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add($off)), vvw, $a);
-                )+
-            }
-            $(
-                _mm256_storeu_ps(o_ptr.add($off), $a);
-            )+
-        }};
-    }
-
-    match stride {
-        8 => dual_block!((a0, 0)),
-        16 => dual_block!((a0, 0), (a1, 8)),
-        24 => dual_block!((a0, 0), (a1, 8), (a2, 16)),
-        32 => dual_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24)),
-        40 => dual_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32)),
-        48 => dual_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40)),
-        56 => dual_block!(
-            (a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40), (a6, 48)
-        ),
-        64 => dual_block!(
-            (a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40), (a6, 48), (a7, 56)
-        ),
-        _ => {
-            let mut j = 0usize;
-            while j < stride {
-                let mut a0 = _mm256_setzero_ps();
-                for &(row_off, vf, vw) in nz {
-                    let vvf = _mm256_set1_ps(vf);
-                    let vvw = _mm256_set1_ps(vw);
-                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(c_ptr.add(row_off + j)), vvf, a0);
-                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(row_off + j)), vvw, a0);
-                }
-                _mm256_storeu_ps(o_ptr.add(j), a0);
-                j += 8;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn dense_dual_f32_scalar(
-    compat: &[f32],
-    win: &[f32],
-    stride: usize,
-    nz: &[(usize, f32, f32)],
-    out: &mut [f32],
-) {
-    out[..stride].fill(0.0);
-    for &(off, vf, vw) in nz {
-        let cr = &compat[off..off + stride];
-        let wr = &win[off..off + stride];
-        for j in 0..stride {
-            out[j] += cr[j] * vf + wr[j] * vw;
-        }
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dense_compat_f32_avx2(
-    compat: &[f32],
-    stride: usize,
-    nz: &[(usize, f32)],
-    mult: f32,
-    out: &mut [f32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let c_ptr = compat.as_ptr();
-    let o_ptr = out.as_mut_ptr();
-
-    macro_rules! cm_block {
-        ($(($a:ident, $off:expr)),+ $(,)?) => {{
-            $(let mut $a = _mm256_setzero_ps();)+
-            for &(row_off, v) in nz {
-                let vv = _mm256_set1_ps(v);
-                let cp = c_ptr.add(row_off);
-                $(
-                    $a = _mm256_fmadd_ps(_mm256_loadu_ps(cp.add($off)), vv, $a);
-                )+
-            }
-            let vm = _mm256_set1_ps(mult);
-            $(
-                _mm256_storeu_ps(o_ptr.add($off), _mm256_mul_ps(vm, $a));
-            )+
-        }};
-    }
-
-    match stride {
-        8 => cm_block!((a0, 0)),
-        16 => cm_block!((a0, 0), (a1, 8)),
-        24 => cm_block!((a0, 0), (a1, 8), (a2, 16)),
-        32 => cm_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24)),
-        40 => cm_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32)),
-        48 => cm_block!((a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40)),
-        56 => cm_block!(
-            (a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40), (a6, 48)
-        ),
-        64 => cm_block!(
-            (a0, 0), (a1, 8), (a2, 16), (a3, 24), (a4, 32), (a5, 40), (a6, 48), (a7, 56)
-        ),
-        _ => {
-            let mut j = 0usize;
-            while j < stride {
-                let mut a0 = _mm256_setzero_ps();
-                for &(row_off, v) in nz {
-                    let vv = _mm256_set1_ps(v);
-                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(c_ptr.add(row_off + j)), vv, a0);
-                }
-                let vm = _mm256_set1_ps(mult);
-                _mm256_storeu_ps(o_ptr.add(j), _mm256_mul_ps(vm, a0));
-                j += 8;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dense_showdown_f32_scalar<const WRITE_FOLD: bool>(
-    compat: &[f32],
-    win: &[f32],
-    stride: usize,
-    nz: &[(usize, f32)],
-    fold_mult: f32,
-    half: f32,
-    half_plus_c: f32,
-    fold_out: &mut [f32],
-    sd_out: &mut [f32],
-) {
-    let mut cm = [0.0f32; 64];
-    let mut wv = [0.0f32; 64];
-    for &(off, v) in nz {
-        let cr = &compat[off..off + stride];
-        let wr = &win[off..off + stride];
-        for j in 0..stride {
-            cm[j] += cr[j] * v;
-            wv[j] += wr[j] * v;
-        }
-    }
-    for j in 0..stride {
-        sd_out[j] = half * cm[j] + half_plus_c * wv[j];
-        if WRITE_FOLD {
-            fold_out[j] = fold_mult * cm[j];
-        }
-    }
-}
-
-#[inline(always)]
-fn dense_compat_f32_scalar(
-    compat: &[f32],
-    stride: usize,
-    nz: &[(usize, f32)],
-    mult: f32,
-    out: &mut [f32],
-) {
-    out[..stride].fill(0.0);
-    for &(off, v) in nz {
-        let vm = v * mult;
-        let cr = &compat[off..off + stride];
-        for j in 0..stride {
-            out[j] += cr[j] * vm;
-        }
-    }
-}
-
-#[inline(always)]
-fn collect_nz_branchless(
-    opp: &[f32],
-    opp_n: usize,
-    stride: usize,
-    buf: &mut [(usize, f32); 64],
-) -> usize {
-    debug_assert!(opp_n <= 64 && opp.len() >= opp_n);
-    let mut len = 0usize;
-    let mut row_off = 0usize;
-    for &w in &opp[..opp_n] {
-        // SAFETY: `len < opp_n <= 64`.
-        unsafe { *buf.get_unchecked_mut(len) = (row_off, w) };
-        len += usize::from(w != 0.0);
-        row_off += stride;
-    }
-    len
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dense_fold_f32<const AVX2: bool>(
-    compat: &[f32],
-    blocked: &[u16],
-    my_n: usize,
-    opp_n: usize,
-    stride: usize,
-    opp: &[f32],
-    mult: f32,
-    out: &mut [f32],
-) {
-    if mult == 0.0 {
-        out[..my_n].fill(0.0);
-        return;
-    }
-    let mut nz_buf = [(0usize, 0.0f32); 64];
-    let nz_len = collect_nz_branchless(opp, opp_n, stride, &mut nz_buf);
-    if nz_len == 0 {
-        out[..my_n].fill(0.0);
-        return;
-    }
-    let nz = &nz_buf[..nz_len];
-    debug_assert!(compat.len() >= opp_n * stride && out.len() >= stride);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if AVX2 {
-        // SAFETY: `AVX2` is only true when `avx2` + `fma` are detected; bounds verified above.
-        unsafe { dense_compat_f32_avx2(compat, stride, nz, mult, out) };
-    } else {
-        dense_compat_f32_scalar(compat, stride, nz, mult, out);
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        let _ = AVX2;
-        dense_compat_f32_scalar(compat, stride, nz, mult, out);
-    }
-    for &idx in blocked {
-        out[idx as usize] = 0.0;
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dense_sd_f32<const AVX2: bool, const WRITE_FOLD: bool>(
-    compat: &[f32],
-    win: &[f32],
-    blocked: &[u16],
-    my_n: usize,
-    opp_n: usize,
-    stride: usize,
-    opp: &[f32],
-    fold_mult: f32,
-    half: f32,
-    half_plus_c: f32,
-    fold_out: &mut [f32],
-    sd_out: &mut [f32],
-) {
-    let mut nz_buf = [(0usize, 0.0f32); 64];
-    let nz_len = collect_nz_branchless(opp, opp_n, stride, &mut nz_buf);
-    if nz_len == 0 {
-        sd_out[..my_n].fill(0.0);
-        if WRITE_FOLD {
-            fold_out[..my_n].fill(0.0);
-        }
-        return;
-    }
-    let nz = &nz_buf[..nz_len];
-    debug_assert!(
-        compat.len() >= opp_n * stride
-            && win.len() >= opp_n * stride
-            && sd_out.len() >= stride
-            && (!WRITE_FOLD || fold_out.len() >= stride)
-    );
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if AVX2 {
-        // SAFETY: `AVX2` is only true when `avx2` + `fma` are detected; bounds verified above.
-        unsafe {
-            dense_showdown_f32_avx2::<WRITE_FOLD>(
-                compat,
-                win,
-                stride,
-                nz,
-                fold_mult,
-                half,
-                half_plus_c,
-                fold_out,
-                sd_out,
-            );
-        }
-    } else {
-        dense_showdown_f32_scalar::<WRITE_FOLD>(
-            compat,
-            win,
-            stride,
-            nz,
-            fold_mult,
-            half,
-            half_plus_c,
-            fold_out,
-            sd_out,
-        );
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        let _ = AVX2;
-        dense_showdown_f32_scalar::<WRITE_FOLD>(
-            compat,
-            win,
-            stride,
-            nz,
-            fold_mult,
-            half,
-            half_plus_c,
-            fold_out,
-            sd_out,
-        );
-    }
-    for &idx in blocked {
-        sd_out[idx as usize] = 0.0;
-        if WRITE_FOLD {
-            fold_out[idx as usize] = 0.0;
-        }
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dense_terminal_f32<const AVX2: bool>(
-    node: &FlatRiverNode,
-    upd: usize,
-    opp: &[f32],
-    compat: &[f32],
-    win: &[f32],
-    blocked: &[u16],
-    my_n: usize,
-    opp_n: usize,
-    stride: usize,
-    out: &mut [f32],
-) {
-    if node.kind == 1 {
-        let mult = (if upd == 0 { node.k0 } else { node.k1 }) as f32;
-        dense_fold_f32::<AVX2>(compat, blocked, my_n, opp_n, stride, opp, mult, out);
-    } else {
-        let mut dummy: [f32; 0] = [];
-        dense_sd_f32::<AVX2, false>(
-            compat,
-            win,
-            blocked,
-            my_n,
-            opp_n,
-            stride,
-            opp,
-            0.0,
-            node.k0 as f32,
-            node.k1 as f32,
-            &mut dummy,
-            out,
-        );
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn traverse_river_dense_f32<const AVX2: bool>(
-    tmpl: &RiverTemplate,
-    node_idx: usize,
-    reg_slab: &mut [f32],
-    ssum_slab: &mut [f32],
-    upd: usize,
-    r0: &[f32],
-    r1: &[f32],
-    compat: &[f32],
-    win: &[f32],
-    blocked: &[u16],
-    my_n: usize,
-    opp_n: usize,
-    stride: usize,
-    pos: f32,
-    neg: f32,
-    sd: f32,
-    vp: usize,
-    rp: f32,
-    allow_prune: bool,
-    frames: &mut [RiverFrameF32],
-    out: &mut [f32],
-) {
-    let node = &tmpl.nodes[node_idx];
-    if node.kind != 0 {
-        let opp = if upd == 0 { r1 } else { r0 };
-        dense_terminal_f32::<AVX2>(node, upd, opp, compat, win, blocked, my_n, opp_n, stride, out);
-        return;
-    }
-    let a = node.num_actions as usize;
-    let h = node.hands as usize;
-    let off = node.slab_off as usize;
-    let fc = node.first_child as usize;
-    let player = node.player as usize;
-    let has_rnr = rp > 0.0 && player == vp && node.model_idx != u16::MAX;
-
-    // Ultra-fast fused kernel for 2-action (Fold, Showdown) leaf decision nodes.
-    if node.is_fold_call_leaf && !has_rnr && neg == 0.0 {
-        let c_fold = &tmpl.nodes[tmpl.children[fc] as usize];
-        let c_sd = &tmpl.nodes[tmpl.children[fc + 1] as usize];
-        let fold_mult = (if upd == 0 { c_fold.k0 } else { c_fold.k1 }) as f32;
-        let frame = &mut frames[0];
-        if player == upd {
-            let reach = if upd == 0 { r0 } else { r1 };
-            let opp = if upd == 0 { r1 } else { r0 };
-            let (v0, rest_v) = frame.action_vals.split_at_mut(stride);
-            let v1 = &mut rest_v[..stride];
-            if fold_mult == 0.0 {
-                v0[..h].fill(0.0);
-                let mut dummy: [f32; 0] = [];
-                dense_sd_f32::<AVX2, false>(
-                    compat,
-                    win,
-                    blocked,
-                    my_n,
-                    opp_n,
-                    stride,
-                    opp,
-                    0.0,
-                    c_sd.k0 as f32,
-                    c_sd.k1 as f32,
-                    &mut dummy,
-                    v1,
-                );
-            } else {
-                dense_sd_f32::<AVX2, true>(
-                    compat,
-                    win,
-                    blocked,
-                    my_n,
-                    opp_n,
-                    stride,
-                    opp,
-                    fold_mult,
-                    c_sd.k0 as f32,
-                    c_sd.k1 as f32,
-                    v0,
-                    v1,
-                );
-            }
-            let (reg0, reg1) = reg_slab[off..off + 2 * h].split_at_mut(h);
-            let (ss0, ss1) = ssum_slab[off..off + 2 * h].split_at_mut(h);
-            let reach_h = &reach[..h];
-            let v0_h = &v0[..h];
-            let v1_h = &v1[..h];
-            let out_h = &mut out[..h];
-            for i in 0..h {
-                let r0v = reg0[i];
-                let r1v = reg1[i];
-                let s = r0v + r1v;
-                let (c0v, c1v) = if s > 1e-15 {
-                    let inv = 1.0 / s;
-                    (r0v * inv, r1v * inv)
-                } else {
-                    (0.5, 0.5)
-                };
-                let vf = v0_h[i];
-                let vc = v1_h[i];
-                let cv = c0v * vf + c1v * vc;
-                out_h[i] = cv;
-                reg0[i] = (r0v * pos + (vf - cv)).max(0.0);
-                reg1[i] = (r1v * pos + (vc - cv)).max(0.0);
-                let ri = reach_h[i];
-                ss0[i] = ss0[i] * sd + ri * c0v;
-                ss1[i] = ss1[i] * sd + ri * c1v;
-            }
-            return;
-        } else {
-            // Fused single-pass fold+showdown for opponent (Fold, Showdown) leaf:
-            // out = compat * (fold_mult * cr0 + half * cr1) + win * (half_plus_c * cr1).
-            let opp_reach = &if player == 0 { r0 } else { r1 }[..h];
-            let reg0 = &reg_slab[off..off + h];
-            let reg1 = &reg_slab[off + h..off + 2 * h];
-            let half = c_sd.k0 as f32;
-            let hpc = c_sd.k1 as f32;
-            let mut nz_buf = [(0usize, 0.0f32, 0.0f32); 64];
-            let mut nz_len = 0usize;
-            let mut row_off = 0usize;
-            for i in 0..h {
-                let ri = opp_reach[i];
-                let r0v = reg0[i];
-                let r1v = reg1[i];
-                let s = r0v + r1v;
-                let (c0v, c1v) = if s > 1e-15 {
-                    let inv = 1.0 / s;
-                    (r0v * inv, r1v * inv)
-                } else {
-                    (0.5, 0.5)
-                };
-                let vf = ri * (fold_mult * c0v + half * c1v);
-                let vw = ri * (hpc * c1v);
-                // SAFETY: `nz_len < h <= 64`.
-                unsafe { *nz_buf.get_unchecked_mut(nz_len) = (row_off, vf, vw) };
-                nz_len += usize::from(ri != 0.0);
-                row_off += stride;
-            }
-            if nz_len == 0 {
-                out[..my_n].fill(0.0);
-                return;
-            }
-            let nz = &nz_buf[..nz_len];
-            debug_assert!(
-                compat.len() >= opp_n * stride
-                    && win.len() >= opp_n * stride
-                    && out.len() >= stride
-            );
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if AVX2 {
-                // SAFETY: `AVX2` is only true when `avx2` + `fma` are detected; bounds verified above.
-                unsafe { dense_dual_f32_avx2(compat, win, stride, nz, out) };
-            } else {
-                dense_dual_f32_scalar(compat, win, stride, nz, out);
-            }
-            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-            {
-                dense_dual_f32_scalar(compat, win, stride, nz, out);
-            }
-            for &idx in blocked {
-                out[idx as usize] = 0.0;
-            }
-            return;
-        }
-    }
-
-    let (frame, rest) = frames.split_first_mut().unwrap();
-    let model =
-        (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
-    let nonneg_reg = neg == 0.0;
-    let used_rnr = flat_current_into_f32(
-        &reg_slab[off..off + h * a],
-        a,
-        h,
-        player,
-        model,
-        rp,
-        vp,
-        nonneg_reg,
-        &mut frame.c,
-        &mut frame.eff,
-        &mut frame.sums,
-    );
-    let eff = if used_rnr {
-        &frame.eff[..h * a]
-    } else {
-        &frame.c[..h * a]
-    };
-
-    if player == upd {
-        let reach = if upd == 0 { r0 } else { r1 };
-        let opp = if upd == 0 { r1 } else { r0 };
-        let mut start_j = 0usize;
-        if a >= 2
-            && tmpl.nodes[tmpl.children[fc] as usize].kind == 1
-            && tmpl.nodes[tmpl.children[fc + 1] as usize].kind == 2
-        {
-            let c_fold = &tmpl.nodes[tmpl.children[fc] as usize];
-            let c_sd = &tmpl.nodes[tmpl.children[fc + 1] as usize];
-            let fold_mult = (if upd == 0 { c_fold.k0 } else { c_fold.k1 }) as f32;
-            let (v0, rest_v) = frame.action_vals.split_at_mut(stride);
-            let v1 = &mut rest_v[..stride];
-            if fold_mult == 0.0 {
-                v0[..h].fill(0.0);
-                let mut dummy: [f32; 0] = [];
-                dense_sd_f32::<AVX2, false>(
-                    compat,
-                    win,
-                    blocked,
-                    my_n,
-                    opp_n,
-                    stride,
-                    opp,
-                    0.0,
-                    c_sd.k0 as f32,
-                    c_sd.k1 as f32,
-                    &mut dummy,
-                    v1,
-                );
-            } else {
-                dense_sd_f32::<AVX2, true>(
-                    compat,
-                    win,
-                    blocked,
-                    my_n,
-                    opp_n,
-                    stride,
-                    opp,
-                    fold_mult,
-                    c_sd.k0 as f32,
-                    c_sd.k1 as f32,
-                    v0,
-                    v1,
-                );
-            }
-            start_j = 2;
-        }
-        for j in start_j..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let cnode = &tmpl.nodes[cid];
-            let val_j = &mut frame.action_vals[j * stride..(j + 1) * stride];
-            if cnode.kind != 0 {
-                dense_terminal_f32::<AVX2>(
-                    cnode, upd, opp, compat, win, blocked, my_n, opp_n, stride, val_j,
-                );
-            } else {
-                let ej = &eff[j * h..(j + 1) * h];
-                let cr = &mut frame.child_reach[..h];
-                for ((dst, &ri), &eji) in cr.iter_mut().zip(&reach[..h]).zip(ej) {
-                    *dst = ri * eji;
-                }
-                if upd == 0 {
-                    traverse_river_dense_f32::<AVX2>(
-                        tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, compat, win, blocked, my_n,
-                        opp_n, stride, pos, neg, sd, vp, rp, allow_prune, rest, val_j,
-                    );
-                } else {
-                    traverse_river_dense_f32::<AVX2>(
-                        tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, compat, win, blocked, my_n,
-                        opp_n, stride, pos, neg, sd, vp, rp, allow_prune, rest, val_j,
-                    );
-                }
-            }
-        }
-        let cv = &mut frame.sums[..h];
-        cv.fill(0.0);
-        for j in 0..a {
-            let cj = &frame.c[j * h..(j + 1) * h];
-            let vj = &frame.action_vals[j * stride..j * stride + h];
-            for ((dst, &cji), &vji) in cv.iter_mut().zip(cj).zip(vj) {
-                *dst += cji * vji;
-            }
-        }
-        if used_rnr {
-            out[..h].fill(0.0);
-            for j in 0..a {
-                let ej = &frame.eff[j * h..(j + 1) * h];
-                let vj = &frame.action_vals[j * stride..j * stride + h];
-                for ((dst, &eji), &vji) in out[..h].iter_mut().zip(ej).zip(vj) {
-                    *dst += eji * vji;
-                }
-            }
-        } else {
-            out[..h].copy_from_slice(cv);
-        }
-        let reach = &reach[..h];
-        if neg == 0.0 {
-            for j in 0..a {
-                let reg = &mut reg_slab[off + j * h..off + (j + 1) * h];
-                let ssum = &mut ssum_slab[off + j * h..off + (j + 1) * h];
-                let vj = &frame.action_vals[j * stride..j * stride + h];
-                let cj = &frame.c[j * h..(j + 1) * h];
-                for i in 0..h {
-                    reg[i] = (reg[i] * pos + (vj[i] - cv[i])).max(0.0);
-                    ssum[i] = ssum[i] * sd + reach[i] * cj[i];
-                }
-            }
-        } else {
-            for j in 0..a {
-                let reg = &mut reg_slab[off + j * h..off + (j + 1) * h];
-                let ssum = &mut ssum_slab[off + j * h..off + (j + 1) * h];
-                let vj = &frame.action_vals[j * stride..j * stride + h];
-                let cj = &frame.c[j * h..(j + 1) * h];
-                for i in 0..h {
-                    let r = reg[i];
-                    reg[i] = r * (if r > 0.0 { pos } else { neg }) + (vj[i] - cv[i]);
-                    ssum[i] = ssum[i] * sd + reach[i] * cj[i];
-                }
-            }
-        }
-    } else {
-        let opp_reach = if player == 0 { r0 } else { r1 };
-        let mut out_initialized = false;
-        for j in 0..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let cnode = &tmpl.nodes[cid];
-            let ej = &eff[j * h..(j + 1) * h];
-            let cr = &mut frame.child_reach[..h];
-            let mut any_nz = false;
-            for ((dst, &ri), &eji) in cr.iter_mut().zip(&opp_reach[..h]).zip(ej) {
-                let v = ri * eji;
-                *dst = v;
-                if v != 0.0 {
-                    any_nz = true;
-                }
-            }
-            if !any_nz && (cnode.kind != 0 || allow_prune) {
-                continue;
-            }
-            let first = !out_initialized;
-            let dst = if first {
-                out_initialized = true;
-                &mut *out
-            } else {
-                &mut frame.child_out[..stride]
-            };
-            if cnode.kind != 0 {
-                dense_terminal_f32::<AVX2>(
-                    cnode, upd, cr, compat, win, blocked, my_n, opp_n, stride, dst,
-                );
-            } else if player == 0 {
-                traverse_river_dense_f32::<AVX2>(
-                    tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, compat, win, blocked, my_n, opp_n,
-                    stride, pos, neg, sd, vp, rp, allow_prune, rest, dst,
-                );
-            } else {
-                traverse_river_dense_f32::<AVX2>(
-                    tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, compat, win, blocked, my_n, opp_n,
-                    stride, pos, neg, sd, vp, rp, allow_prune, rest, dst,
-                );
-            }
-            if !first {
-                for i in 0..my_n {
-                    out[i] += frame.child_out[i];
-                }
-            }
-        }
-        if !out_initialized {
-            out[..my_n].fill(0.0);
-        }
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn traverse_river_chance_dense_impl<const AVX2: bool>(
-    template: &RiverTemplate,
-    k_rivers: usize,
-    regret: &mut [f32],
-    strategy_sum: &mut [f32],
-    upd: usize,
-    r0: &[f64],
-    r1: &[f64],
-    payoffs: &TwoStreetPayoffs,
-    dense: &DenseF32RiverPayoffs,
-    pos: f32,
-    neg: f32,
-    sd: f32,
-    vp: usize,
-    rp: f32,
-    allow_prune: bool,
-    rs: &mut RiverTraverseScratch,
-    out: &mut [f64],
-) {
-    let n0 = dense.n0;
-    let n1 = dense.n1;
-    let (compat, win_all, my_n, opp_n, stride, mat_len) = if upd == 0 {
-        (
-            dense.compat_01.as_slice(),
-            dense.win_01.as_slice(),
-            n0,
-            n1,
-            dense.stride0,
-            n1 * dense.stride0,
-        )
-    } else {
-        (
-            dense.compat_10.as_slice(),
-            dense.win_10.as_slice(),
-            n1,
-            n0,
-            dense.stride1,
-            n0 * dense.stride1,
-        )
-    };
-    let slab_len = template.slab_len;
-    let mut r0_base = [0.0f32; 64];
-    let mut r1_base = [0.0f32; 64];
-    for (dst, &src) in r0_base[..n0].iter_mut().zip(r0) {
-        *dst = src as f32;
-    }
-    for (dst, &src) in r1_base[..n1].iter_mut().zip(r1) {
-        *dst = src as f32;
-    }
-    let bo = &mut rs.branch_out_f32[..stride];
-    for k in 0..k_rivers {
-        let eng = &payoffs.river_payoffs[k];
-        rs.masked_r0_f32[..n0].copy_from_slice(&r0_base[..n0]);
-        for &idx in eng.blocked(0) {
-            rs.masked_r0_f32[idx as usize] = 0.0;
-        }
-        rs.masked_r1_f32[..n1].copy_from_slice(&r1_base[..n1]);
-        for &idx in eng.blocked(1) {
-            rs.masked_r1_f32[idx as usize] = 0.0;
-        }
-        if allow_prune {
-            let m_opp = if upd == 0 {
-                &rs.masked_r1_f32[..n1]
-            } else {
-                &rs.masked_r0_f32[..n0]
-            };
-            if !m_opp.iter().any(|&v| v != 0.0) {
-                continue;
-            }
-        }
-        let start = k * slab_len;
-        let win_k = &win_all[k * mat_len..(k + 1) * mat_len];
-        traverse_river_dense_f32::<AVX2>(
-            template,
-            0,
-            &mut regret[start..start + slab_len],
-            &mut strategy_sum[start..start + slab_len],
-            upd,
-            &rs.masked_r0_f32[..n0],
-            &rs.masked_r1_f32[..n1],
-            compat,
-            win_k,
-            eng.blocked(upd),
-            my_n,
-            opp_n,
-            stride,
-            pos,
-            neg,
-            sd,
-            vp,
-            rp,
-            allow_prune,
-            &mut rs.frames_f32,
-            bo,
-        );
-        for (dst, &v) in out.iter_mut().zip(&bo[..my_n]) {
-            *dst += f64::from(v);
-        }
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn traverse_river_chance_dense_avx2(
-    template: &RiverTemplate,
-    k_rivers: usize,
-    regret: &mut [f32],
-    strategy_sum: &mut [f32],
-    upd: usize,
-    r0: &[f64],
-    r1: &[f64],
-    payoffs: &TwoStreetPayoffs,
-    dense: &DenseF32RiverPayoffs,
-    pos: f32,
-    neg: f32,
-    sd: f32,
-    vp: usize,
-    rp: f32,
-    allow_prune: bool,
-    rs: &mut RiverTraverseScratch,
-    out: &mut [f64],
-) {
-    traverse_river_chance_dense_impl::<true>(
-        template,
-        k_rivers,
-        regret,
-        strategy_sum,
-        upd,
-        r0,
-        r1,
-        payoffs,
-        dense,
-        pos,
-        neg,
-        sd,
-        vp,
-        rp,
-        allow_prune,
-        rs,
-        out,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn traverse_river_sweep(
-    tmpl: &RiverTemplate,
-    node_idx: usize,
-    reg_slab: &mut [f32],
-    ssum_slab: &mut [f32],
-    upd: usize,
-    r0: &[f64],
-    r1: &[f64],
-    eng: &PayoffEngine,
-    pos: f64,
-    neg: f64,
-    sd: f64,
-    vp: usize,
-    rp: f64,
-    allow_prune: bool,
-    frames: &mut [DepthFrame],
-    term: &mut TermScratch,
-    out: &mut [f64],
-) {
-    let node = &tmpl.nodes[node_idx];
-    if node.kind != 0 {
-        flat_terminal_into(node, upd, if upd == 0 { r1 } else { r0 }, eng, term, out);
-        return;
-    }
-    let (frame, rest) = frames.split_first_mut().unwrap();
-    let a = node.num_actions as usize;
-    let h = node.hands as usize;
-    let off = node.slab_off as usize;
-    let fc = node.first_child as usize;
-    let player = node.player as usize;
-    let model =
-        (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
-    let sums = &mut frame.sums[..h];
-    sums.fill(0.0);
-    for j in 0..a {
-        let rj = &reg_slab[off + j * h..off + (j + 1) * h];
-        for (s, &r) in sums.iter_mut().zip(rj) {
-            *s += f64::from(r).max(0.0);
-        }
-    }
-    for s in sums.iter_mut() {
-        *s = if *s > 1e-15 { 1.0 / *s } else { 0.0 };
-    }
-    let inv_a = 1.0 / a as f64;
-    for j in 0..a {
-        let rj = &reg_slab[off + j * h..off + (j + 1) * h];
-        let cj = &mut frame.c[j * h..(j + 1) * h];
-        for ((dst, &r), &inv_s) in cj.iter_mut().zip(rj).zip(sums.iter()) {
-            *dst = if inv_s > 0.0 {
-                f64::from(r).max(0.0) * inv_s
-            } else {
-                inv_a
-            };
-        }
-    }
-    let used_rnr = if rp > 0.0 && player == vp {
-        if let Some(m) = model {
-            let one_m = 1.0 - rp;
-            for j in 0..a {
-                let mj = rp * m[j];
-                let cj = &frame.c[j * h..(j + 1) * h];
-                let ej = &mut frame.eff[j * h..(j + 1) * h];
-                for (dst, &cv) in ej.iter_mut().zip(cj) {
-                    *dst = one_m * cv + mj;
-                }
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let eff = if used_rnr {
-        &frame.eff[..h * a]
-    } else {
-        &frame.c[..h * a]
-    };
-
-    if player == upd {
-        let reach = if upd == 0 { r0 } else { r1 };
-        let opp = if upd == 0 { r1 } else { r0 };
-        for j in 0..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let cnode = &tmpl.nodes[cid];
-            let val_j = &mut frame.action_vals[j * h..(j + 1) * h];
-            if cnode.kind != 0 {
-                flat_terminal_into(cnode, upd, opp, eng, term, val_j);
-            } else {
-                let ej = &eff[j * h..(j + 1) * h];
-                let cr = &mut frame.child_reach[..h];
-                for ((dst, &ri), &eji) in cr.iter_mut().zip(reach).zip(ej) {
-                    *dst = ri * eji;
-                }
-                if upd == 0 {
-                    traverse_river_sweep(
-                        tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, eng, pos, neg, sd, vp, rp,
-                        allow_prune, rest, term, val_j,
-                    );
-                } else {
-                    traverse_river_sweep(
-                        tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, eng, pos, neg, sd, vp, rp,
-                        allow_prune, rest, term, val_j,
-                    );
-                }
-            }
-        }
-        let cv = &mut frame.sums[..h];
-        cv.fill(0.0);
-        for j in 0..a {
-            let cj = &frame.c[j * h..(j + 1) * h];
-            let vj = &frame.action_vals[j * h..(j + 1) * h];
-            for ((dst, &cji), &vji) in cv.iter_mut().zip(cj).zip(vj) {
-                *dst += cji * vji;
-            }
-        }
-        if used_rnr {
-            out.fill(0.0);
-            for j in 0..a {
-                let ej = &frame.eff[j * h..(j + 1) * h];
-                let vj = &frame.action_vals[j * h..(j + 1) * h];
-                for ((dst, &eji), &vji) in out.iter_mut().zip(ej).zip(vj) {
-                    *dst += eji * vji;
-                }
-            }
-        } else {
-            out.copy_from_slice(cv);
-        }
-        let reach = &reach[..h];
-        for j in 0..a {
-            let reg = &mut reg_slab[off + j * h..off + (j + 1) * h];
-            let ssum = &mut ssum_slab[off + j * h..off + (j + 1) * h];
-            let vj = &frame.action_vals[j * h..(j + 1) * h];
-            let cj = &frame.c[j * h..(j + 1) * h];
-            if neg == 0.0 {
-                for i in 0..h {
-                    reg[i] = (f64::from(reg[i]) * pos + (vj[i] - cv[i])).max(0.0) as f32;
-                    ssum[i] = (f64::from(ssum[i]) * sd + reach[i] * cj[i]) as f32;
-                }
-            } else {
-                for i in 0..h {
-                    let r = f64::from(reg[i]);
-                    reg[i] = (r * (if r > 0.0 { pos } else { neg }) + (vj[i] - cv[i])) as f32;
-                    ssum[i] = (f64::from(ssum[i]) * sd + reach[i] * cj[i]) as f32;
-                }
-            }
-        }
-    } else {
-        let opp_reach = if player == 0 { r0 } else { r1 };
-        let out_len = out.len();
-        let mut out_initialized = false;
-        for j in 0..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let cnode = &tmpl.nodes[cid];
-            let ej = &eff[j * h..(j + 1) * h];
-            let cr = &mut frame.child_reach[..h];
-            let mut any_nz = false;
-            for ((dst, &ri), &eji) in cr.iter_mut().zip(opp_reach).zip(ej) {
-                let v = ri * eji;
-                *dst = v;
-                if v != 0.0 {
-                    any_nz = true;
-                }
-            }
-            if !any_nz && (cnode.kind != 0 || allow_prune) {
-                continue;
-            }
-            let first = !out_initialized;
-            let dst = if first {
-                out_initialized = true;
-                &mut *out
-            } else {
-                &mut frame.child_out[..out_len]
-            };
-            if cnode.kind != 0 {
-                flat_terminal_into(cnode, upd, cr, eng, term, dst);
-            } else if player == 0 {
-                traverse_river_sweep(
-                    tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, eng, pos, neg, sd, vp, rp,
-                    allow_prune, rest, term, dst,
-                );
-            } else {
-                traverse_river_sweep(
-                    tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, eng, pos, neg, sd, vp, rp,
-                    allow_prune, rest, term, dst,
-                );
-            }
-            if !first {
-                for (o, &v) in out.iter_mut().zip(&frame.child_out[..out_len]) {
-                    *o += v;
-                }
-            }
-        }
-        if !out_initialized {
-            out.fill(0.0);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_river(
+fn br_and_ev_river(
     tmpl: &RiverTemplate,
     node_idx: usize,
     ssum_slab: &[f32],
@@ -2758,221 +1809,78 @@ fn eval_river(
     eng: &PayoffEngine,
     vp: usize,
     rp: f64,
-    frames: &mut [DepthFrame],
+    frames: &mut [EvalFrame],
     term: &mut TermScratch,
-    out: &mut [f64],
+    br: &mut [f64],
+    ev: &mut [f64],
 ) {
     let node = &tmpl.nodes[node_idx];
     if node.kind != 0 {
-        flat_terminal_into(node, target, opp, eng, term, out);
+        flat_terminal_into(node, target, opp, eng, term, br);
+        ev.copy_from_slice(br);
         return;
     }
     let (frame, rest) = frames.split_first_mut().unwrap();
+    let EvalFrame {
+        avg,
+        sums,
+        reach,
+        br: cbr,
+        ev: cev,
+        best,
+    } = frame;
     let a = node.num_actions as usize;
     let h = node.hands as usize;
     let off = node.slab_off as usize;
-    let fc = node.first_child as usize;
     let player = node.player as usize;
-    let model = (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
-    flat_average_into(
-        &ssum_slab[off..off + h * a],
-        a,
-        h,
-        player,
-        model,
+    let fc = node.first_child as usize;
+    let children = &tmpl.children[fc..fc + a];
+    let model =
+        (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
+    let ssum = &ssum_slab[off..off + h * a];
+    flat_average_into(ssum, a, h, player, model, rp, vp, avg, sums);
+    let len = br.len();
+    let (cbr, cev) = (&mut cbr[..len], &mut cev[..len]);
+    if player != target {
+        br.fill(0.0);
+        ev.fill(0.0);
+        for (&c, avg_j) in children.iter().zip(avg.chunks_exact(h)) {
+            let cr = &mut reach[..h];
+            if child_reach(opp, avg_j, cr) {
+                br_and_ev_river(
+                    tmpl, c as usize, ssum_slab, target, cr, eng, vp, rp, rest, term, cbr, cev,
+                );
+                add_into(br, cbr);
+                add_into(ev, cev);
+            }
+        }
+        return;
+    }
+    let mut own = OwnNode {
+        best: &mut best[..len],
+        model: model.filter(|_| rp > 0.0 && target == vp),
         rp,
-        vp,
-        &mut frame.c,
-        &mut frame.sums,
-    );
-    let out_len = out.len();
-    out.fill(0.0);
-    if player == target {
-        let mut start_j = 0usize;
-        if a >= 2
-            && tmpl.nodes[tmpl.children[fc] as usize].kind == 1
-            && tmpl.nodes[tmpl.children[fc + 1] as usize].kind == 2
-        {
-            let c_fold = &tmpl.nodes[tmpl.children[fc] as usize];
-            let c_sd = &tmpl.nodes[tmpl.children[fc + 1] as usize];
-            let fold_mult = if target == 0 { c_fold.k0 } else { c_fold.k1 };
-            let (v0, rest_v) = frame.action_vals.split_at_mut(h);
-            let v1 = &mut rest_v[..h];
-            eng.fold_and_showdown_into(target, opp, fold_mult, c_sd.k0, c_sd.k1, v0, v1, term);
-            let avg0 = &frame.c[..h];
-            let avg1 = &frame.c[h..2 * h];
-            for i in 0..h {
-                out[i] = avg0[i] * v0[i] + avg1[i] * v1[i];
-            }
-            start_j = 2;
-        }
-        for j in start_j..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let child_out = &mut frame.child_out[..out_len];
-            eval_river(tmpl, cid, ssum_slab, target, opp, eng, vp, rp, rest, term, child_out);
-            let avg_j = &frame.c[j * h..(j + 1) * h];
-            for ((dst, &aj), &v) in out.iter_mut().zip(avg_j).zip(child_out.iter()) {
-                *dst += aj * v;
-            }
-        }
-    } else {
-        for j in 0..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let avg_j = &frame.c[j * h..(j + 1) * h];
-            let cr = &mut frame.child_reach[..h];
-            let mut any_nz = false;
-            for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                let v = ri * aji;
-                *dst = v;
-                if v != 0.0 {
-                    any_nz = true;
-                }
-            }
-            if !any_nz {
-                continue;
-            }
-            let child_out = &mut frame.child_out[..out_len];
-            eval_river(tmpl, cid, ssum_slab, target, cr, eng, vp, rp, rest, term, child_out);
-            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                *dst += v;
-            }
+    };
+    own.start(br, ev);
+    let mut start = 0;
+    if let [c0, c1, ..] = *children {
+        let (fold, show) = (&tmpl.nodes[c0 as usize], &tmpl.nodes[c1 as usize]);
+        if fold.kind == 1 && show.kind == 2 {
+            // Fold and call face the same opponent reach: one sweep yields both.
+            let mult = if target == 0 { fold.k0 } else { fold.k1 };
+            eng.fold_and_showdown_into(target, opp, mult, show.k0, show.k1, cbr, cev, term);
+            own.add(0, &avg[..h], cbr, cbr, br, ev);
+            own.add(1, &avg[h..2 * h], cev, cev, br, ev);
+            start = 2;
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn best_response_river(
-    tmpl: &RiverTemplate,
-    node_idx: usize,
-    ssum_slab: &[f32],
-    br: usize,
-    opp: &[f64],
-    eng: &PayoffEngine,
-    vp: usize,
-    rp: f64,
-    frames: &mut [DepthFrame],
-    term: &mut TermScratch,
-    out: &mut [f64],
-) {
-    let node = &tmpl.nodes[node_idx];
-    if node.kind != 0 {
-        flat_terminal_into(node, br, opp, eng, term, out);
-        return;
-    }
-    let (frame, rest) = frames.split_first_mut().unwrap();
-    let a = node.num_actions as usize;
-    let h = node.hands as usize;
-    let off = node.slab_off as usize;
-    let fc = node.first_child as usize;
-    let player = node.player as usize;
-    let out_len = out.len();
-    let model = (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
-
-    if player == br {
-        let model_opt = if rp > 0.0 && br == vp { model } else { None };
-        if let Some(m) = model_opt {
-            for j in 0..a {
-                let cid = tmpl.children[fc + j] as usize;
-                let val_j = &mut frame.action_vals[j * out_len..(j + 1) * out_len];
-                best_response_river(tmpl, cid, ssum_slab, br, opp, eng, vp, rp, rest, term, val_j);
-            }
-            let one_m = 1.0 - rp;
-            for i in 0..out_len {
-                let mut best = f64::NEG_INFINITY;
-                let mut model_ev = 0.0;
-                for j in 0..a {
-                    let v = frame.action_vals[j * out_len + i];
-                    if v > best {
-                        best = v;
-                    }
-                    model_ev += m[j] * v;
-                }
-                out[i] = one_m * best + rp * model_ev;
-            }
-        } else if a >= 2
-            && tmpl.nodes[tmpl.children[fc] as usize].kind == 1
-            && tmpl.nodes[tmpl.children[fc + 1] as usize].kind == 2
-        {
-            let c_fold = &tmpl.nodes[tmpl.children[fc] as usize];
-            let c_sd = &tmpl.nodes[tmpl.children[fc + 1] as usize];
-            let fold_mult = if br == 0 { c_fold.k0 } else { c_fold.k1 };
-            let child_out = &mut frame.child_out[..out_len];
-            eng.fold_and_showdown_into(br, opp, fold_mult, c_sd.k0, c_sd.k1, out, child_out, term);
-            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                if v > *dst {
-                    *dst = v;
-                }
-            }
-            for j in 2..a {
-                let cid = tmpl.children[fc + j] as usize;
-                let child_out = &mut frame.child_out[..out_len];
-                best_response_river(tmpl, cid, ssum_slab, br, opp, eng, vp, rp, rest, term, child_out);
-                for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                    if v > *dst {
-                        *dst = v;
-                    }
-                }
-            }
-        } else {
-            best_response_river(
-                tmpl,
-                tmpl.children[fc] as usize,
-                ssum_slab,
-                br,
-                opp,
-                eng,
-                vp,
-                rp,
-                rest,
-                term,
-                out,
-            );
-            for j in 1..a {
-                let cid = tmpl.children[fc + j] as usize;
-                let child_out = &mut frame.child_out[..out_len];
-                best_response_river(tmpl, cid, ssum_slab, br, opp, eng, vp, rp, rest, term, child_out);
-                for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                    if v > *dst {
-                        *dst = v;
-                    }
-                }
-            }
-        }
-    } else {
-        flat_average_into(
-            &ssum_slab[off..off + h * a],
-            a,
-            h,
-            player,
-            model,
-            rp,
-            vp,
-            &mut frame.c,
-            &mut frame.sums,
+    for (j, &c) in children.iter().enumerate().skip(start) {
+        br_and_ev_river(
+            tmpl, c as usize, ssum_slab, target, opp, eng, vp, rp, rest, term, cbr, cev,
         );
-        out.fill(0.0);
-        for j in 0..a {
-            let cid = tmpl.children[fc + j] as usize;
-            let avg_j = &frame.c[j * h..(j + 1) * h];
-            let cr = &mut frame.child_reach[..h];
-            let mut any_nz = false;
-            for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                let v = ri * aji;
-                *dst = v;
-                if v != 0.0 {
-                    any_nz = true;
-                }
-            }
-            if !any_nz {
-                continue;
-            }
-            let child_out = &mut frame.child_out[..out_len];
-            best_response_river(tmpl, cid, ssum_slab, br, cr, eng, vp, rp, rest, term, child_out);
-            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                *dst += v;
-            }
-        }
+        own.add(j, &avg[j * h..(j + 1) * h], cbr, cev, br, ev);
     }
+    own.finish(br);
 }
 
 impl TurnTwoStreetSolver {
@@ -3010,6 +1918,83 @@ impl TurnTwoStreetSolver {
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_tree(
         &self,
+        board4: &[Card],
+        oop: &HandRange,
+        ip: &HandRange,
+        pot: f64,
+        stack: f64,
+        acting: usize,
+        c0: f64,
+        c1: f64,
+        checks: usize,
+        raises: usize,
+        must: Option<Combo>,
+        rake: f64,
+        cap: f64,
+        rnr: f64,
+        bias: Option<&BTreeMap<String, f64>>,
+        unopened: Option<&BTreeMap<String, f64>>,
+    ) -> anyhow::Result<(RiverSolveResult, TurnTwoStreetSolvedTree)> {
+        let k = match self.config.river_runouts {
+            0 => 48,
+            k => k,
+        };
+        self.solve_with_team(
+            river_team_size(k),
+            board4,
+            oop,
+            ip,
+            pot,
+            stack,
+            acting,
+            c0,
+            c1,
+            checks,
+            raises,
+            must,
+            rake,
+            cap,
+            rnr,
+            bias,
+            unopened,
+        )
+    }
+
+    /// The result is bit-identical for every `members >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_with_team(
+        &self,
+        members: usize,
+        board4: &[Card],
+        oop: &HandRange,
+        ip: &HandRange,
+        pot: f64,
+        stack: f64,
+        acting: usize,
+        c0: f64,
+        c1: f64,
+        checks: usize,
+        raises: usize,
+        must: Option<Combo>,
+        rake: f64,
+        cap: f64,
+        rnr: f64,
+        bias: Option<&BTreeMap<String, f64>>,
+        unopened: Option<&BTreeMap<String, f64>>,
+    ) -> anyhow::Result<(RiverSolveResult, TurnTwoStreetSolvedTree)> {
+        // 48 = the most river cards a turn board can have.
+        Team::with(members, 48, |team| {
+            self.solve_on(
+                team, board4, oop, ip, pot, stack, acting, c0, c1, checks, raises, must, rake, cap,
+                rnr, bias, unopened,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_on(
+        &self,
+        team: &Team,
         board4: &[Card],
         oop: &HandRange,
         ip: &HandRange,
@@ -3091,6 +2076,8 @@ impl TurnTwoStreetSolver {
             &mut modeled,
         );
 
+        let mut slab_len = 0;
+        root.assign_slabs(&mut slab_len);
         let (max_depth, max_actions, has_all_in) = root.stats();
         let facing_bet = {
             let (my, other) = if acting == 0 { (c0, c1) } else { (c1, c0) };
@@ -3108,12 +2095,8 @@ impl TurnTwoStreetSolver {
         let mut scratch = TwoStreetScratch::new(oc.len(), ic.len(), max_depth, max_actions);
 
         // Exact game probability norm: sum_{i,j} w0[i] * w1[j] * eff_compat[i, j].
-        payoffs.eff_compat_mul_into(0, &w1, &mut scratch.root_out0, &mut scratch.term);
-        let norm: f64 = w0
-            .iter()
-            .zip(&scratch.root_out0)
-            .map(|(a, b)| a * b)
-            .sum();
+        payoffs.eff_compat_mul_into(0, &w1, &mut scratch.out[0], &mut scratch.term);
+        let norm: f64 = w0.iter().zip(&scratch.out[0]).map(|(a, b)| a * b).sum();
         if norm <= 0.0 {
             anyhow::bail!("No non-overlapping combo pairs exist between OOP and IP ranges");
         }
@@ -3127,6 +2110,19 @@ impl TurnTwoStreetSolver {
             rp = 0.0;
         }
 
+        let mut streets = RiverStreets::new(&root, &payoffs, slab_len, team, vp, rp)?;
+        let game = TurnGame {
+            pot,
+            rake,
+            cap,
+            payoffs: &payoffs,
+        };
+        let weights = [w0.as_slice(), w1.as_slice()];
+        let mut turn = Turn::new(&root, &game, weights, vp, rp)?;
+        let TurnNode::Decision { node, children } = &root else {
+            unreachable!("turn root is always a Decision node")
+        };
+        let mut root_ev = vec![0.0; node.hands * children.len()];
         let mut ev0 = pot * 0.5;
         let mut ev1 = pot * 0.5;
         let mut exploit = f64::INFINITY;
@@ -3134,65 +2130,25 @@ impl TurnTwoStreetSolver {
         let mut iters = 0usize;
         for t in 1..=self.config.iterations {
             iters = t;
-            let ta = (t as f64).powf(self.config.dcfr_alpha);
-            let pos = ta / (ta + 1.0);
-            let neg = if self.config.dcfr_beta <= -50.0 {
-                0.0
-            } else {
-                let tb = (t as f64).powf(self.config.dcfr_beta);
-                tb / (tb + 1.0)
-            };
-            let sd = (t as f64 / (t as f64 + 1.0)).powf(self.config.dcfr_gamma);
-            // Only terminal children are pruned on zero opponent reach (decision nodes stay
-            // unpruned so DCFR+ regret/strategy_sum discounting stays 100% exact across every
-            // subgame branch even if opponent reach returns to a line on later iterations).
-            let allow_prune = false;
-            Self::traverse(
-                &mut root,
-                0,
-                &w0,
-                &w1,
-                pot,
-                &payoffs,
-                pos,
-                neg,
-                sd,
-                rake,
-                cap,
-                vp,
-                rp,
-                allow_prune,
-                &mut scratch.frames,
-                &mut scratch.river_f32,
-                &mut scratch.term,
-                &mut scratch.masked_r0,
-                &mut scratch.masked_r1,
-                &mut scratch.branch_out,
-                &mut scratch.root_out0,
-            );
-            Self::traverse(
-                &mut root,
-                1,
-                &w0,
-                &w1,
-                pot,
-                &payoffs,
-                pos,
-                neg,
-                sd,
-                rake,
-                cap,
-                vp,
-                rp,
-                allow_prune,
-                &mut scratch.frames,
-                &mut scratch.river_f32,
-                &mut scratch.term,
-                &mut scratch.masked_r0,
-                &mut scratch.masked_r1,
-                &mut scratch.branch_out,
-                &mut scratch.root_out1,
-            );
+            let c = &self.config;
+            let d = Discount::at(t, c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma);
+            for upd in 0..2 {
+                let Turn {
+                    topology,
+                    kernels,
+                    state,
+                    work,
+                } = &mut turn;
+                work.down(topology, kernels, state, upd);
+                streets.update(upd, d, &mut turn);
+                let Turn {
+                    topology,
+                    kernels,
+                    state,
+                    work,
+                } = &mut turn;
+                work.up(topology, kernels, state, upd, d);
+            }
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             let hit_budget = elapsed >= self.config.time_budget_ms as f64;
             let should_check = t == self.config.iterations
@@ -3200,18 +2156,18 @@ impl TurnTwoStreetSolver {
                 || (self.config.target_exploitability_pct > 0.0
                     && t % self.config.check_every.max(1) == 0);
             if should_check {
+                turn.export(&mut root, &mut 0);
+                streets.export();
                 let (b0, b1, e0, e1) = Self::exploitability(
                     &root,
-                    &w0,
-                    &w1,
-                    pot,
-                    &payoffs,
+                    weights,
+                    &game,
                     norm,
-                    rake,
-                    cap,
                     vp,
                     rp,
                     &mut scratch,
+                    &mut streets,
+                    &mut root_ev,
                 );
                 ev0 = e0;
                 ev1 = e1;
@@ -3223,41 +2179,35 @@ impl TurnTwoStreetSolver {
             }
         }
 
+        if iters == 0 {
+            // Zero iterations: still report the uniform strategy's action values.
+            Self::exploitability(
+                &root,
+                weights,
+                &game,
+                norm,
+                vp,
+                rp,
+                &mut scratch,
+                &mut streets,
+                &mut root_ev,
+            );
+        }
         let safety = if rp > 0.0 {
-            let (opp, ow, masked_opp, out_buf) = if vp == 1 {
-                (
-                    w0.as_slice(),
-                    w1.as_slice(),
-                    &mut scratch.masked_r0,
-                    &mut scratch.root_out1,
-                )
-            } else {
-                (
-                    w1.as_slice(),
-                    w0.as_slice(),
-                    &mut scratch.masked_r1,
-                    &mut scratch.root_out0,
-                )
-            };
-            Self::best_response(
+            Self::evaluate(
                 &root,
                 vp,
-                opp,
-                pot,
-                &payoffs,
-                rake,
-                cap,
+                weights,
+                &game,
                 vp,
                 0.0,
-                &mut scratch.frames,
-                &mut scratch.term,
-                masked_opp,
-                &mut scratch.branch_out,
-                out_buf,
+                &mut scratch,
+                &mut streets,
+                None,
             );
-            let val = ow
+            let val = weights[vp]
                 .iter()
-                .zip(out_buf.iter())
+                .zip(&scratch.out[vp])
                 .map(|(w, v)| w * v)
                 .sum::<f64>()
                 / norm;
@@ -3286,18 +2236,9 @@ impl TurnTwoStreetSolver {
                 cap,
             );
         }
-        let evs = Self::root_evs(
-            &root,
-            &w0,
-            &w1,
-            pot,
-            &payoffs,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch,
-        );
+        let mut opp_cm = vec![0.0; avg.len()];
+        payoffs.eff_compat_mul_into(acting, weights[vp], &mut opp_cm, &mut scratch.term);
+        let evs = root_action_evs(&root_ev, &opp_cm);
         let acting_weights = if acting == 0 { w0 } else { w1 };
         let result = RiverSolveResult {
             acting_player: acting,
@@ -3322,6 +2263,7 @@ impl TurnTwoStreetSolver {
         let tree = TurnTwoStreetSolvedTree {
             root,
             rivers,
+            river_strategy: streets.into_strategies(),
             vp,
             rp,
         };
@@ -3347,8 +2289,7 @@ impl TurnTwoStreetSolver {
         if stack - c_turn <= 1e-6 {
             return TurnNode::AllInShowdown { c_turn };
         }
-        // Build one flat river template shared by all K rivers and allocate contiguous
-        // regret / strategy_sum slabs across all K river branches.
+        // One flat river template is shared by all K rivers.
         let mut river_modeled = 0usize;
         let template = RiverTemplate::build(
             &self.config,
@@ -3365,13 +2306,7 @@ impl TurnTwoStreetSolver {
             &mut river_modeled,
         );
         *modeled += river_modeled * k_rivers;
-        let total_slots = template.slab_len * k_rivers;
-        TurnNode::RiverChance {
-            template,
-            k_rivers,
-            regret: vec![0.0f32; total_slots],
-            strategy_sum: vec![0.0f32; total_slots],
-        }
+        TurnNode::RiverChance { template, slab: 0 }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3408,18 +2343,7 @@ impl TurnTwoStreetSolver {
             let target = stack.min(other);
             node.actions.push(("call".into(), target));
             children.push(self.build_continuation(
-                target,
-                pot,
-                stack,
-                n0,
-                n1,
-                k_rivers,
-                rake,
-                cap,
-                vp,
-                bias,
-                unopened,
-                modeled,
+                target, pot, stack, n0, n1, k_rivers, rake, cap, vp, bias, unopened, modeled,
             ));
             if rem > to_call + 1e-6 && raises < self.config.turn_max_raises {
                 let mut seen = Vec::<i64>::new();
@@ -3593,776 +2517,189 @@ impl TurnTwoStreetSolver {
         TurnNode::Decision { node, children }
     }
 
+    /// Record the opponent's average-strategy reaches at every river chance node.
     #[allow(clippy::too_many_arguments)]
-    fn traverse(
-        tn: &mut TurnNode,
-        upd: usize,
-        r0: &[f64],
-        r1: &[f64],
-        pot: f64,
-        payoffs: &TwoStreetPayoffs,
-        pos: f64,
-        neg: f64,
-        sd: f64,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
-        allow_prune: bool,
-        frames: &mut [DepthFrame],
-        river_f32: &mut RiverTraverseScratch,
-        term: &mut TermScratch,
-        masked_r0: &mut [f64],
-        masked_r1: &mut [f64],
-        branch_out: &mut [f64],
-        out: &mut [f64],
-    ) {
-        match tn {
-            TurnNode::Fold { folder, c0, c1 } => {
-                payoffs.turn_fold_into(
-                    *folder,
-                    *c0,
-                    *c1,
-                    upd,
-                    if upd == 0 { r1 } else { r0 },
-                    pot,
-                    rake,
-                    cap,
-                    term,
-                    out,
-                );
-            }
-            TurnNode::AllInShowdown { c_turn } => {
-                payoffs.turn_all_in_into(
-                    *c_turn,
-                    upd,
-                    if upd == 0 { r1 } else { r0 },
-                    pot,
-                    rake,
-                    cap,
-                    term,
-                    out,
-                );
-            }
-            TurnNode::RiverChance {
-                template,
-                k_rivers,
-                regret,
-                strategy_sum,
-            } => {
-                let out_len = out.len();
-                out.fill(0.0);
-                if allow_prune {
-                    let opp_in = if upd == 0 { r1 } else { r0 };
-                    if !opp_in.iter().any(|&v| v != 0.0) {
-                        return;
-                    }
-                }
-                if let Some(dense) = &payoffs.dense_f32 {
-                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    if dense.use_avx2 {
-                        // SAFETY: `dense.use_avx2` verified AVX2+FMA support at runtime.
-                        unsafe {
-                            traverse_river_chance_dense_avx2(
-                                template,
-                                *k_rivers,
-                                regret,
-                                strategy_sum,
-                                upd,
-                                r0,
-                                r1,
-                                payoffs,
-                                dense,
-                                pos as f32,
-                                neg as f32,
-                                sd as f32,
-                                vp,
-                                rp as f32,
-                                allow_prune,
-                                river_f32,
-                                out,
-                            );
-                        }
-                    } else {
-                        traverse_river_chance_dense_impl::<false>(
-                            template,
-                            *k_rivers,
-                            regret,
-                            strategy_sum,
-                            upd,
-                            r0,
-                            r1,
-                            payoffs,
-                            dense,
-                            pos as f32,
-                            neg as f32,
-                            sd as f32,
-                            vp,
-                            rp as f32,
-                            allow_prune,
-                            river_f32,
-                            out,
-                        );
-                    }
-                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-                    {
-                        traverse_river_chance_dense_impl::<false>(
-                            template,
-                            *k_rivers,
-                            regret,
-                            strategy_sum,
-                            upd,
-                            r0,
-                            r1,
-                            payoffs,
-                            dense,
-                            pos as f32,
-                            neg as f32,
-                            sd as f32,
-                            vp,
-                            rp as f32,
-                            allow_prune,
-                            river_f32,
-                            out,
-                        );
-                    }
-                } else {
-                    let bo = &mut branch_out[..out_len];
-                    let slab_len = template.slab_len;
-                    for (k, eng) in payoffs.river_payoffs.iter().enumerate().take(*k_rivers) {
-                        masked_r0.copy_from_slice(r0);
-                        for &idx in eng.blocked(0) {
-                            masked_r0[idx as usize] = 0.0;
-                        }
-                        masked_r1.copy_from_slice(r1);
-                        for &idx in eng.blocked(1) {
-                            masked_r1[idx as usize] = 0.0;
-                        }
-                        if allow_prune {
-                            let m_opp: &[f64] = if upd == 0 { masked_r1 } else { masked_r0 };
-                            if !m_opp.iter().any(|&v| v != 0.0) {
-                                continue;
-                            }
-                        }
-                        let start = k * slab_len;
-                        let end = start + slab_len;
-                        traverse_river_sweep(
-                            template,
-                            0,
-                            &mut regret[start..end],
-                            &mut strategy_sum[start..end],
-                            upd,
-                            masked_r0,
-                            masked_r1,
-                            eng,
-                            pos,
-                            neg,
-                            sd,
-                            vp,
-                            rp,
-                            allow_prune,
-                            frames,
-                            term,
-                            bo,
-                        );
-                        for (dst, &v) in out.iter_mut().zip(bo.iter()) {
-                            *dst += v;
-                        }
-                    }
-                }
-                let inv_k = payoffs.inv_k;
-                for dst in out.iter_mut() {
-                    *dst *= inv_k;
-                }
-            }
-            TurnNode::Decision { node, children } => {
-                let (frame, rest) = frames.split_first_mut().unwrap();
-                let a = children.len();
-                let h = node.hands;
-                let has_rnr = RiverDCFRSolver::current_into(
-                    node,
-                    rp,
-                    vp,
-                    &mut frame.c,
-                    &mut frame.eff,
-                    &mut frame.sums,
-                );
-                let eff = if has_rnr {
-                    &frame.eff[..h * a]
-                } else {
-                    &frame.c[..h * a]
-                };
-                if node.player == upd {
-                    let reach = if upd == 0 { r0 } else { r1 };
-                    for (j, child) in children.iter_mut().enumerate() {
-                        let val_j = &mut frame.action_vals[j * h..(j + 1) * h];
-                        let ej = &eff[j * h..(j + 1) * h];
-                        let cr = &mut frame.child_reach[..h];
-                        for ((dst, &ri), &eji) in cr.iter_mut().zip(reach).zip(ej) {
-                            *dst = ri * eji;
-                        }
-                        if upd == 0 {
-                            Self::traverse(
-                                child, upd, cr, r1, pot, payoffs, pos, neg, sd, rake, cap, vp, rp,
-                                allow_prune, rest, river_f32, term, masked_r0, masked_r1,
-                                branch_out, val_j,
-                            );
-                        } else {
-                            Self::traverse(
-                                child, upd, r0, cr, pot, payoffs, pos, neg, sd, rake, cap, vp, rp,
-                                allow_prune, rest, river_f32, term, masked_r0, masked_r1,
-                                branch_out, val_j,
-                            );
-                        }
-                    }
-                    let cv = &mut frame.sums[..h];
-                    cv.fill(0.0);
-                    for j in 0..a {
-                        let cj = &frame.c[j * h..(j + 1) * h];
-                        let vj = &frame.action_vals[j * h..(j + 1) * h];
-                        for ((dst, &cji), &vji) in cv.iter_mut().zip(cj).zip(vj) {
-                            *dst += cji * vji;
-                        }
-                    }
-                    if has_rnr {
-                        out.fill(0.0);
-                        for j in 0..a {
-                            let ej = &frame.eff[j * h..(j + 1) * h];
-                            let vj = &frame.action_vals[j * h..(j + 1) * h];
-                            for ((dst, &eji), &vji) in out.iter_mut().zip(ej).zip(vj) {
-                                *dst += eji * vji;
-                            }
-                        }
-                    } else {
-                        out.copy_from_slice(cv);
-                    }
-                    let reach = &reach[..h];
-                    if neg == 0.0 {
-                        for j in 0..a {
-                            let reg = &mut node.regret[j * h..(j + 1) * h];
-                            let ssum = &mut node.strategy_sum[j * h..(j + 1) * h];
-                            let vj = &frame.action_vals[j * h..(j + 1) * h];
-                            let cj = &frame.c[j * h..(j + 1) * h];
-                            for i in 0..h {
-                                reg[i] = (reg[i] * pos + (vj[i] - cv[i])).max(0.0);
-                                ssum[i] = ssum[i] * sd + reach[i] * cj[i];
-                            }
-                        }
-                    } else {
-                        for j in 0..a {
-                            let reg = &mut node.regret[j * h..(j + 1) * h];
-                            let ssum = &mut node.strategy_sum[j * h..(j + 1) * h];
-                            let vj = &frame.action_vals[j * h..(j + 1) * h];
-                            let cj = &frame.c[j * h..(j + 1) * h];
-                            for i in 0..h {
-                                let r = reg[i];
-                                reg[i] =
-                                    r * (if r > 0.0 { pos } else { neg }) + (vj[i] - cv[i]);
-                                ssum[i] = ssum[i] * sd + reach[i] * cj[i];
-                            }
-                        }
-                    }
-                } else {
-                    let opp_reach = if node.player == 0 { r0 } else { r1 };
-                    let out_len = out.len();
-                    let mut out_initialized = false;
-                    for (j, child) in children.iter_mut().enumerate() {
-                        let ej = &eff[j * h..(j + 1) * h];
-                        let cr = &mut frame.child_reach[..h];
-                        let mut any_nz = false;
-                        for ((dst, &ri), &eji) in cr.iter_mut().zip(opp_reach).zip(ej) {
-                            let v = ri * eji;
-                            *dst = v;
-                            if v != 0.0 {
-                                any_nz = true;
-                            }
-                        }
-                        if !any_nz
-                            && (allow_prune
-                                || matches!(
-                                    child,
-                                    TurnNode::Fold { .. } | TurnNode::AllInShowdown { .. }
-                                ))
-                        {
-                            continue;
-                        }
-                        let first = !out_initialized;
-                        let dst = if first {
-                            out_initialized = true;
-                            &mut *out
-                        } else {
-                            &mut frame.child_out[..out_len]
-                        };
-                        if node.player == 0 {
-                            Self::traverse(
-                                child, upd, cr, r1, pot, payoffs, pos, neg, sd, rake, cap, vp, rp,
-                                allow_prune, rest, river_f32, term, masked_r0, masked_r1,
-                                branch_out, dst,
-                            );
-                        } else {
-                            Self::traverse(
-                                child, upd, r0, cr, pot, payoffs, pos, neg, sd, rake, cap, vp, rp,
-                                allow_prune, rest, river_f32, term, masked_r0, masked_r1,
-                                branch_out, dst,
-                            );
-                        }
-                        if !first {
-                            for (o, &v) in out.iter_mut().zip(&frame.child_out[..out_len]) {
-                                *o += v;
-                            }
-                        }
-                    }
-                    if !out_initialized {
-                        out.fill(0.0);
-                    }
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval(
+    fn collect_average(
         tn: &TurnNode,
         target: usize,
         opp: &[f64],
-        pot: f64,
-        payoffs: &TwoStreetPayoffs,
-        rake: f64,
-        cap: f64,
         vp: usize,
         rp: f64,
-        frames: &mut [DepthFrame],
-        term: &mut TermScratch,
-        masked_opp: &mut [f64],
-        branch_out: &mut [f64],
-        out: &mut [f64],
+        frames: &mut [EvalFrame],
+        batch: &mut ChanceBatch,
     ) {
         match tn {
-            TurnNode::Fold { folder, c0, c1 } => {
-                payoffs.turn_fold_into(*folder, *c0, *c1, target, opp, pot, rake, cap, term, out);
+            TurnNode::RiverChance { .. } => {
+                batch.record(1 - target, opp);
+                batch.cursor += 1;
             }
-            TurnNode::AllInShowdown { c_turn } => {
-                payoffs.turn_all_in_into(*c_turn, target, opp, pot, rake, cap, term, out);
-            }
-            TurnNode::RiverChance {
-                template,
-                k_rivers,
-                strategy_sum,
-                ..
-            } => {
-                let out_len = out.len();
-                out.fill(0.0);
-                if !opp.iter().any(|&v| v != 0.0) {
-                    return;
-                }
-                let opp_player = 1 - target;
-                let mo = &mut masked_opp[..opp.len()];
-                let bo = &mut branch_out[..out_len];
-                let slab_len = template.slab_len;
-                for (k, eng) in payoffs.river_payoffs.iter().enumerate().take(*k_rivers) {
-                    mo.copy_from_slice(opp);
-                    for &idx in eng.blocked(opp_player) {
-                        mo[idx as usize] = 0.0;
-                    }
-                    if !mo.iter().any(|&v| v != 0.0) {
-                        continue;
-                    }
-                    let start = k * slab_len;
-                    eval_river(
-                        template,
-                        0,
-                        &strategy_sum[start..start + slab_len],
-                        target,
-                        mo,
-                        eng,
-                        vp,
-                        rp,
-                        frames,
-                        term,
-                        bo,
-                    );
-                    for (dst, &v) in out.iter_mut().zip(bo.iter()) {
-                        *dst += v;
-                    }
-                }
-                let inv_k = payoffs.inv_k;
-                for dst in out.iter_mut() {
-                    *dst *= inv_k;
+            TurnNode::Decision { node, children } if node.player == target => {
+                for child in children {
+                    Self::collect_average(child, target, opp, vp, rp, frames, batch);
                 }
             }
             TurnNode::Decision { node, children } => {
                 let (frame, rest) = frames.split_first_mut().unwrap();
                 let h = node.hands;
-                RiverDCFRSolver::average_into(node, rp, vp, &mut frame.c, &mut frame.sums);
-                let out_len = out.len();
-                out.fill(0.0);
-                if node.player == target {
-                    for (j, child) in children.iter().enumerate() {
-                        let child_out = &mut frame.child_out[..out_len];
-                        Self::eval(
-                            child, target, opp, pot, payoffs, rake, cap, vp, rp, rest, term,
-                            masked_opp, branch_out, child_out,
-                        );
-                        let avg_j = &frame.c[j * h..(j + 1) * h];
-                        for ((dst, &aj), &v) in out.iter_mut().zip(avg_j).zip(child_out.iter()) {
-                            *dst += aj * v;
-                        }
-                    }
-                } else {
-                    for (j, child) in children.iter().enumerate() {
-                        let avg_j = &frame.c[j * h..(j + 1) * h];
-                        let cr = &mut frame.child_reach[..h];
-                        let mut any_nz = false;
-                        for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                            let v = ri * aji;
-                            *dst = v;
-                            if v != 0.0 {
-                                any_nz = true;
-                            }
-                        }
-                        if !any_nz {
-                            continue;
-                        }
-                        let child_out = &mut frame.child_out[..out_len];
-                        Self::eval(
-                            child, target, cr, pot, payoffs, rake, cap, vp, rp, rest, term,
-                            masked_opp, branch_out, child_out,
-                        );
-                        for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                            *dst += v;
-                        }
+                let EvalFrame {
+                    avg, sums, reach, ..
+                } = frame;
+                RiverDCFRSolver::average_into(node, rp, vp, avg, sums);
+                for (child, avg_j) in children.iter().zip(avg.chunks_exact(h)) {
+                    let cr = &mut reach[..h];
+                    if child_reach(opp, avg_j, cr) {
+                        Self::collect_average(child, target, cr, vp, rp, rest, batch);
+                    } else {
+                        batch.cursor += child.chance_count();
                     }
                 }
             }
+            _ => {}
         }
     }
 
+    /// Best response and average-strategy value of `target` over the whole game, left in
+    /// `scratch.out[target]` / `scratch.ev[target]`. `root_ev` receives the root's per-action
+    /// average values (action-major) when `target` acts there.
     #[allow(clippy::too_many_arguments)]
-    fn best_response(
-        tn: &TurnNode,
-        br: usize,
-        opp: &[f64],
-        pot: f64,
-        payoffs: &TwoStreetPayoffs,
-        rake: f64,
-        cap: f64,
+    fn evaluate(
+        root: &TurnNode,
+        target: usize,
+        w: [&[f64]; 2],
+        g: &TurnGame,
         vp: usize,
         rp: f64,
-        frames: &mut [DepthFrame],
-        term: &mut TermScratch,
-        masked_opp: &mut [f64],
-        branch_out: &mut [f64],
-        out: &mut [f64],
+        scratch: &mut TwoStreetScratch,
+        streets: &mut RiverStreets<'_>,
+        root_ev: Option<&mut [f64]>,
     ) {
-        match tn {
-            TurnNode::Fold { folder, c0, c1 } => {
-                payoffs.turn_fold_into(*folder, *c0, *c1, br, opp, pot, rake, cap, term, out);
-            }
-            TurnNode::AllInShowdown { c_turn } => {
-                payoffs.turn_all_in_into(*c_turn, br, opp, pot, rake, cap, term, out);
-            }
-            TurnNode::RiverChance {
-                template,
-                k_rivers,
-                strategy_sum,
-                ..
-            } => {
-                let out_len = out.len();
-                out.fill(0.0);
-                if !opp.iter().any(|&v| v != 0.0) {
-                    return;
-                }
-                let opp_player = 1 - br;
-                let mo = &mut masked_opp[..opp.len()];
-                let bo = &mut branch_out[..out_len];
-                let slab_len = template.slab_len;
-                for (k, eng) in payoffs.river_payoffs.iter().enumerate().take(*k_rivers) {
-                    mo.copy_from_slice(opp);
-                    for &idx in eng.blocked(opp_player) {
-                        mo[idx as usize] = 0.0;
-                    }
-                    if !mo.iter().any(|&v| v != 0.0) {
-                        continue;
-                    }
-                    let start = k * slab_len;
-                    best_response_river(
-                        template,
-                        0,
-                        &strategy_sum[start..start + slab_len],
-                        br,
-                        mo,
-                        eng,
-                        vp,
-                        rp,
-                        frames,
-                        term,
-                        bo,
-                    );
-                    for (dst, &v) in out.iter_mut().zip(bo.iter()) {
-                        *dst += v;
-                    }
-                }
-                let inv_k = payoffs.inv_k;
-                for dst in out.iter_mut() {
-                    *dst *= inv_k;
-                }
-            }
-            TurnNode::Decision { node, children } => {
-                let (frame, rest) = frames.split_first_mut().unwrap();
-                let a = children.len();
-                let h = node.hands;
-                let out_len = out.len();
-                if node.player == br {
-                    let model_opt = if rp > 0.0 && br == vp {
-                        node.model.as_deref()
-                    } else {
-                        None
-                    };
-                    if let Some(m) = model_opt {
-                        for (j, child) in children.iter().enumerate() {
-                            let val_j = &mut frame.action_vals[j * out_len..(j + 1) * out_len];
-                            Self::best_response(
-                                child, br, opp, pot, payoffs, rake, cap, vp, rp, rest, term,
-                                masked_opp, branch_out, val_j,
-                            );
-                        }
-                        let one_m = 1.0 - rp;
-                        for i in 0..out_len {
-                            let mut best = f64::NEG_INFINITY;
-                            let mut model_ev = 0.0;
-                            for j in 0..a {
-                                let v = frame.action_vals[j * out_len + i];
-                                if v > best {
-                                    best = v;
-                                }
-                                model_ev += m[j] * v;
-                            }
-                            out[i] = one_m * best + rp * model_ev;
-                        }
-                    } else {
-                        Self::best_response(
-                            &children[0],
-                            br,
-                            opp,
-                            pot,
-                            payoffs,
-                            rake,
-                            cap,
-                            vp,
-                            rp,
-                            rest,
-                            term,
-                            masked_opp,
-                            branch_out,
-                            out,
-                        );
-                        for child in &children[1..a] {
-                            let child_out = &mut frame.child_out[..out_len];
-                            Self::best_response(
-                                child, br, opp, pot, payoffs, rake, cap, vp, rp, rest, term,
-                                masked_opp, branch_out, child_out,
-                            );
-                            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                                if v > *dst {
-                                    *dst = v;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    RiverDCFRSolver::average_into(node, rp, vp, &mut frame.c, &mut frame.sums);
-                    out.fill(0.0);
-                    for (j, child) in children.iter().enumerate() {
-                        let avg_j = &frame.c[j * h..(j + 1) * h];
-                        let cr = &mut frame.child_reach[..h];
-                        let mut any_nz = false;
-                        for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                            let v = ri * aji;
-                            *dst = v;
-                            if v != 0.0 {
-                                any_nz = true;
-                            }
-                        }
-                        if !any_nz {
-                            continue;
-                        }
-                        let child_out = &mut frame.child_out[..out_len];
-                        Self::best_response(
-                            child, br, cr, pot, payoffs, rake, cap, vp, rp, rest, term,
-                            masked_opp, branch_out, child_out,
-                        );
-                        for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                            *dst += v;
-                        }
-                    }
-                }
-            }
+        let opp_w = w[1 - target];
+        let TwoStreetScratch {
+            eval,
+            term,
+            batch,
+            out,
+            ev,
+            ..
+        } = scratch;
+        let mut chances = Vec::new();
+        root.chances(&mut chances);
+        if !chances.is_empty() {
+            batch.reset(chances.len(), [w[0].len(), w[1].len()]);
+            Self::collect_average(root, target, opp_w, vp, rp, eval, batch);
+            streets.evaluate(&chances, target, g.payoffs, vp, rp, batch);
+            batch.cursor = 0;
         }
+        let (br, ev) = (&mut out[target], &mut ev[target]);
+        Self::br_and_ev(
+            root, target, opp_w, g, vp, rp, eval, term, batch, br, ev, root_ev,
+        );
     }
 
+    /// Turn-street part of [`Self::evaluate`]; river chance values come from `batch`.
+    #[allow(clippy::too_many_arguments)]
+    fn br_and_ev(
+        tn: &TurnNode,
+        target: usize,
+        opp: &[f64],
+        g: &TurnGame,
+        vp: usize,
+        rp: f64,
+        frames: &mut [EvalFrame],
+        term: &mut TermScratch,
+        batch: &mut ChanceBatch,
+        br: &mut [f64],
+        ev: &mut [f64],
+        mut root_ev: Option<&mut [f64]>,
+    ) {
+        if g.leaf_into(tn, target, opp, term, br) {
+            ev.copy_from_slice(br);
+            return;
+        }
+        let TurnNode::Decision { node, children } = tn else {
+            let at = batch.take(br.len());
+            br.copy_from_slice(&batch.value[0][at.clone()]);
+            ev.copy_from_slice(&batch.value[1][at]);
+            return;
+        };
+        let (frame, rest) = frames.split_first_mut().unwrap();
+        let EvalFrame {
+            avg,
+            sums,
+            reach,
+            br: cbr,
+            ev: cev,
+            best,
+        } = frame;
+        let h = node.hands;
+        let len = br.len();
+        let (cbr, cev) = (&mut cbr[..len], &mut cev[..len]);
+        RiverDCFRSolver::average_into(node, rp, vp, avg, sums);
+        if node.player != target {
+            br.fill(0.0);
+            ev.fill(0.0);
+            for (child, avg_j) in children.iter().zip(avg.chunks_exact(h)) {
+                let cr = &mut reach[..h];
+                if child_reach(opp, avg_j, cr) {
+                    Self::br_and_ev(
+                        child, target, cr, g, vp, rp, rest, term, batch, cbr, cev, None,
+                    );
+                    add_into(br, cbr);
+                    add_into(ev, cev);
+                } else {
+                    batch.cursor += child.chance_count();
+                }
+            }
+            return;
+        }
+        let mut own = OwnNode {
+            best: &mut best[..len],
+            model: node.model.as_deref().filter(|_| rp > 0.0 && target == vp),
+            rp,
+        };
+        own.start(br, ev);
+        for (j, (child, avg_j)) in children.iter().zip(avg.chunks_exact(h)).enumerate() {
+            Self::br_and_ev(
+                child, target, opp, g, vp, rp, rest, term, batch, cbr, cev, None,
+            );
+            own.add(j, avg_j, cbr, cev, br, ev);
+            if let Some(out) = root_ev.as_deref_mut() {
+                out[j * h..(j + 1) * h].copy_from_slice(cev);
+            }
+        }
+        own.finish(br);
+    }
+
+    /// `(br0, br1, ev0, ev1)` of the average strategies, normalised by `norm`; also fills the
+    /// acting player's per-action root values.
     #[allow(clippy::too_many_arguments)]
     fn exploitability(
         root: &TurnNode,
-        w0: &[f64],
-        w1: &[f64],
-        pot: f64,
-        payoffs: &TwoStreetPayoffs,
+        w: [&[f64]; 2],
+        g: &TurnGame,
         norm: f64,
-        rake: f64,
-        cap: f64,
         vp: usize,
         rp: f64,
         scratch: &mut TwoStreetScratch,
+        streets: &mut RiverStreets<'_>,
+        root_ev: &mut [f64],
     ) -> (f64, f64, f64, f64) {
-        Self::best_response(
-            root,
-            0,
-            w1,
-            pot,
-            payoffs,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.masked_r1,
-            &mut scratch.branch_out,
-            &mut scratch.root_out0,
-        );
-        let br0 = w0
-            .iter()
-            .zip(&scratch.root_out0)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::best_response(
-            root,
-            1,
-            w0,
-            pot,
-            payoffs,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.masked_r0,
-            &mut scratch.branch_out,
-            &mut scratch.root_out1,
-        );
-        let br1 = w1
-            .iter()
-            .zip(&scratch.root_out1)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::eval(
-            root,
-            0,
-            w1,
-            pot,
-            payoffs,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.masked_r1,
-            &mut scratch.branch_out,
-            &mut scratch.root_out0,
-        );
-        let e0 = w0
-            .iter()
-            .zip(&scratch.root_out0)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::eval(
-            root,
-            1,
-            w0,
-            pot,
-            payoffs,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.masked_r0,
-            &mut scratch.branch_out,
-            &mut scratch.root_out1,
-        );
-        let e1 = w1
-            .iter()
-            .zip(&scratch.root_out1)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        (br0, br1, e0, e1)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn root_evs(
-        root: &TurnNode,
-        w0: &[f64],
-        w1: &[f64],
-        pot: f64,
-        payoffs: &TwoStreetPayoffs,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
-        scratch: &mut TwoStreetScratch,
-    ) -> Vec<Vec<f64>> {
-        let TurnNode::Decision { node, children } = root else {
-            return Vec::new();
-        };
-        let acting = node.player;
-        let opp_w = if acting == 0 { w1 } else { w0 };
-        let mut opp_cm = vec![0.0; node.hands];
-        payoffs.eff_compat_mul_into(acting, opp_w, &mut opp_cm, &mut scratch.term);
-        let mut out = vec![vec![0.0; children.len()]; node.hands];
-        let (masked_opp, buf) = if acting == 0 {
-            (&mut scratch.masked_r1, &mut scratch.root_out0)
-        } else {
-            (&mut scratch.masked_r0, &mut scratch.root_out1)
-        };
-        for (j, child) in children.iter().enumerate() {
-            Self::eval(
-                child,
-                acting,
-                opp_w,
-                pot,
-                payoffs,
-                rake,
-                cap,
-                vp,
-                rp,
-                &mut scratch.frames,
-                &mut scratch.term,
-                masked_opp,
-                &mut scratch.branch_out,
-                buf,
-            );
-            for i in 0..node.hands {
-                out[i][j] = if opp_cm[i] > 1e-15 {
-                    buf[i] / opp_cm[i]
-                } else {
-                    0.0
-                };
-            }
+        let acting = 1 - vp;
+        let mut r = [[0.0; 2]; 2];
+        for t in 0..2 {
+            let capture = (t == acting).then_some(&mut *root_ev);
+            Self::evaluate(root, t, w, g, vp, rp, scratch, streets, capture);
+            let dot = |v: &[f64]| w[t].iter().zip(v).map(|(a, b)| a * b).sum::<f64>() / norm;
+            r[t] = [dot(&scratch.out[t]), dot(&scratch.ev[t])];
         }
-        out
+        (r[0][0], r[1][0], r[0][1], r[1][1])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subgame_cfr::DepthFrame;
     use poketext_core::cards::{canonical_combo, card_from_str};
 
     fn card(s: &str) -> Card {
@@ -4388,9 +2725,18 @@ mod tests {
         let has_brick = r12_a
             .iter()
             .any(|c| (c & 3) != spade_suit && !board_ranks.contains(&(c >> 2)));
-        assert!(has_flush, "stratified 12 rivers must include flush-completing spades");
-        assert!(has_pair, "stratified 12 rivers must include board-pairing cards");
-        assert!(has_brick, "stratified 12 rivers must include offsuit bricks");
+        assert!(
+            has_flush,
+            "stratified 12 rivers must include flush-completing spades"
+        );
+        assert!(
+            has_pair,
+            "stratified 12 rivers must include board-pairing cards"
+        );
+        assert!(
+            has_brick,
+            "stratified 12 rivers must include offsuit bricks"
+        );
 
         let exact0 = select_stratified_rivers(&board, 0);
         let exact44 = select_stratified_rivers(&board, 44);
@@ -4401,8 +2747,7 @@ mod tests {
     #[test]
     fn two_street_exact_44_and_sampled_12_core_invariants() {
         let board = [card("As"), card("9s"), card("4d"), card("2c")];
-        let oop =
-            HandRange::from_notation("AA,99,AQs,AJs,KQs,QJs,76s,KK,QQ,JTs", board).unwrap();
+        let oop = HandRange::from_notation("AA,99,AQs,AJs,KQs,QJs,76s,KK,QQ,JTs", board).unwrap();
         let ip = HandRange::from_notation("AKs,ATs,44,22,JJ,TT,88,KTs,QJs", board).unwrap();
         let pot = 20.0;
         let stack = 60.0;
@@ -4569,14 +2914,20 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == "fold")
                 .map_or(0.0, |x| x.1);
-            assert_eq!(nuts_fold, 0.0, "runouts={runouts}: quads folded {nuts_fold}");
+            assert_eq!(
+                nuts_fold, 0.0,
+                "runouts={runouts}: quads folded {nuts_fold}"
+            );
 
             let (dead_s, _) = res.combo_decision(combo("3s", "4d")).unwrap();
             let dead_call = dead_s
                 .iter()
                 .find(|(k, _)| k == "call")
                 .map_or(0.0, |x| x.1);
-            assert_eq!(dead_call, 0.0, "runouts={runouts}: dead hand called {dead_call}");
+            assert_eq!(
+                dead_call, 0.0,
+                "runouts={runouts}: dead hand called {dead_call}"
+            );
         }
     }
 
@@ -4728,8 +3079,16 @@ mod tests {
             draw_call_avg > 0.20 && draw_call_avg > one_street_draw_call + 0.05,
             "2-street draws should realize implied odds/river equity ({draw_call_avg:.3}) beyond 1-street ({one_street_draw_call:.3})"
         );
-        let agg0 = no_rake.aggregate_strategy().get("call").copied().unwrap_or(0.0);
-        let agg8 = high_rake.aggregate_strategy().get("call").copied().unwrap_or(0.0);
+        let agg0 = no_rake
+            .aggregate_strategy()
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
+        let agg8 = high_rake
+            .aggregate_strategy()
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
         assert!(
             agg8 <= agg0 + 0.005,
             "Higher rake must not increase turn calls: 0%={agg0:.4}, 8%={agg8:.4}"
@@ -4739,8 +3098,7 @@ mod tests {
     #[test]
     fn two_street_sampled_12_approximates_exact_44_closely() {
         let board = [card("As"), card("9s"), card("4d"), card("2c")];
-        let oop =
-            HandRange::from_notation("AA,99,AQs,AJs,KQs,QJs,87s,KK,QQ,JTs", board).unwrap();
+        let oop = HandRange::from_notation("AA,99,AQs,AJs,KQs,QJs,87s,KK,QQ,JTs", board).unwrap();
         let ip = HandRange::from_notation("AKs,ATs,44,JJ,TT,88,KTs,QJs", board).unwrap();
         let pot = 20.0;
         let stack = 60.0;
@@ -4806,11 +3164,11 @@ mod tests {
             .unwrap();
         assert!((res.oop_ev + res.ip_ev - 20.0).abs() < 1e-8);
         let (set_s, _) = res.combo_decision(combo("Jh", "Jd")).unwrap();
-        let set_call = set_s
-            .iter()
-            .find(|(k, _)| k == "call")
-            .map_or(0.0, |x| x.1);
-        assert!(set_call > 0.99, "Top set must call turn all-in, got {set_call}");
+        let set_call = set_s.iter().find(|(k, _)| k == "call").map_or(0.0, |x| x.1);
+        assert!(
+            set_call > 0.99,
+            "Top set must call turn all-in, got {set_call}"
+        );
     }
 
     #[test]
@@ -4863,55 +3221,150 @@ mod tests {
         let rivers = select_stratified_rivers(&board, 12);
         let mut modeled = 0usize;
         let mut root_ref = solver.build_turn(
-            0, 0.0, 0.0, pot, stack, 0, 0, oc.len(), ic.len(), rivers.len(), 0.0, 0.0, 1, None,
-            None, &mut modeled,
+            0,
+            0.0,
+            0.0,
+            pot,
+            stack,
+            0,
+            0,
+            oc.len(),
+            ic.len(),
+            rivers.len(),
+            0.0,
+            0.0,
+            1,
+            None,
+            None,
+            &mut modeled,
         );
         let (max_depth, max_actions, has_all_in) = root_ref.stats();
-        let mut payoffs_ref =
+        let payoffs_ref =
             TwoStreetPayoffs::build(&board, &oc, &ic, rivers, 0, has_all_in, false).unwrap();
-        payoffs_ref.dense_f32 = None; // force RiverSweep path
-        let mut scratch = TwoStreetScratch::new(oc.len(), ic.len(), max_depth, max_actions);
-        payoffs_ref.eff_compat_mul_into(0, &w1, &mut scratch.root_out0, &mut scratch.term);
-        let norm: f64 = w0.iter().zip(&scratch.root_out0).map(|(a, b)| a * b).sum();
-        for t in 1..=160 {
-            let ta = (t as f64).powf(cfg.dcfr_alpha);
-            let pos = ta / (ta + 1.0);
-            let sd = (t as f64 / (t as f64 + 1.0)).powf(cfg.dcfr_gamma);
-            TurnTwoStreetSolver::traverse(
-                &mut root_ref, 0, &w0, &w1, pot, &payoffs_ref, pos, 0.0, sd, 0.0, 0.0, 1, 0.0,
-                false, &mut scratch.frames, &mut scratch.river_f32, &mut scratch.term,
-                &mut scratch.masked_r0, &mut scratch.masked_r1, &mut scratch.branch_out,
-                &mut scratch.root_out0,
+        let mut slab_len = 0;
+        root_ref.assign_slabs(&mut slab_len);
+        let templates: Vec<(RiverTemplate, usize)> = {
+            let mut chances = Vec::new();
+            root_ref.chances(&mut chances);
+            chances.into_iter().map(|(t, s)| (t.clone(), s)).collect()
+        };
+        Team::with(1, 48, |team| {
+            let mut streets =
+                RiverStreets::new(&root_ref, &payoffs_ref, slab_len, team, 1, 0.0).unwrap();
+            let mut regrets = vec![vec![0.0f32; slab_len]; 12];
+            let mut scratch = TwoStreetScratch::new(oc.len(), ic.len(), max_depth, max_actions);
+            let mut river_frames: Vec<DepthFrame> = (0..max_depth)
+                .map(|_| DepthFrame::new(oc.len().max(ic.len()), max_actions))
+                .collect();
+            let mut turn_frames: Vec<DepthFrame> = (0..max_depth)
+                .map(|_| DepthFrame::new(oc.len().max(ic.len()), max_actions))
+                .collect();
+            let mut river_term = TermScratch::new(oc.len().max(ic.len()));
+            payoffs_ref.eff_compat_mul_into(0, &w1, &mut scratch.out[0], &mut scratch.term);
+            let norm: f64 = w0.iter().zip(&scratch.out[0]).map(|(a, b)| a * b).sum();
+            let game = TurnGame {
+                pot,
+                rake: 0.0,
+                cap: 0.0,
+                payoffs: &payoffs_ref,
+            };
+            let weights = [w0.as_slice(), w1.as_slice()];
+            for t in 1..=160 {
+                let ta = (t as f64).powf(cfg.dcfr_alpha);
+                let params = TraverseParams {
+                    pos: ta / (ta + 1.0),
+                    neg: 0.0,
+                    sd: (t as f64 / (t as f64 + 1.0)).powf(cfg.dcfr_gamma),
+                    vp: 1,
+                    rp: 0.0,
+                };
+                for upd in 0..2 {
+                    let hands = [oc.len(), ic.len()];
+                    let h = hands[upd];
+                    let rivers = |batch: &mut ChanceBatch| {
+                        batch.value[0].clear();
+                        batch.value[0].resize(templates.len() * h, 0.0);
+                        for (k, eng) in payoffs_ref.river_payoffs.iter().enumerate() {
+                            let street = streets.boards[k].get_mut().unwrap();
+                            for (c, (template, slab)) in templates.iter().enumerate() {
+                                let masked = [0, 1].map(|p| {
+                                    let mut r =
+                                        batch.reach[p][c * hands[p]..(c + 1) * hands[p]].to_vec();
+                                    for &i in eng.blocked(p) {
+                                        r[i as usize] = 0.0;
+                                    }
+                                    r
+                                });
+                                let range = *slab..slab + template.slab_len;
+                                let mut out = vec![0.0; h];
+                                traverse_river_sweep(
+                                    template,
+                                    0,
+                                    &mut regrets[k][range.clone()],
+                                    &mut street.strategy[range],
+                                    upd,
+                                    &masked[0],
+                                    &masked[1],
+                                    eng,
+                                    params.pos,
+                                    params.neg,
+                                    params.sd,
+                                    1,
+                                    0.0,
+                                    &mut river_frames,
+                                    &mut river_term,
+                                    &mut out,
+                                );
+                                for (v, x) in batch.value[0][c * h..].iter_mut().zip(&out) {
+                                    *v += x / 12.0;
+                                }
+                            }
+                        }
+                    };
+                    update(
+                        &mut root_ref,
+                        upd,
+                        weights,
+                        &game,
+                        &params,
+                        &mut turn_frames,
+                        &mut scratch,
+                        rivers,
+                    );
+                }
+            }
+            let mut root_ev = vec![0.0; oc.len() * 8];
+            let (b0, b1, e0, e1) = TurnTwoStreetSolver::exploitability(
+                &root_ref,
+                weights,
+                &game,
+                norm,
+                1,
+                0.0,
+                &mut scratch,
+                &mut streets,
+                &mut root_ev,
             );
-            TurnTwoStreetSolver::traverse(
-                &mut root_ref, 1, &w0, &w1, pot, &payoffs_ref, pos, 0.0, sd, 0.0, 0.0, 1, 0.0,
-                false, &mut scratch.frames, &mut scratch.river_f32, &mut scratch.term,
-                &mut scratch.masked_r0, &mut scratch.masked_r1, &mut scratch.branch_out,
-                &mut scratch.root_out1,
+            let expl_ref = 100.0 * (0.5 * ((b0 - e0) + (b1 - e1))).max(0.0) / pot;
+            assert!(
+                (fast.oop_ev - e0).abs() < 5e-3,
+                "DenseF32+prune oop_ev {:.6} vs unpruned RiverSweep {:.6}",
+                fast.oop_ev,
+                e0
             );
-        }
-        let (b0, b1, e0, e1) = TurnTwoStreetSolver::exploitability(
-            &root_ref, &w0, &w1, pot, &payoffs_ref, norm, 0.0, 0.0, 1, 0.0, &mut scratch,
-        );
-        let expl_ref = 100.0 * (0.5 * ((b0 - e0) + (b1 - e1))).max(0.0) / pot;
-        assert!(
-            (fast.oop_ev - e0).abs() < 5e-3,
-            "DenseF32+prune oop_ev {:.6} vs unpruned RiverSweep {:.6}",
-            fast.oop_ev,
-            e0
-        );
-        assert!(
-            (fast.ip_ev - e1).abs() < 5e-3,
-            "DenseF32+prune ip_ev {:.6} vs unpruned RiverSweep {:.6}",
-            fast.ip_ev,
-            e1
-        );
-        assert!(
-            (fast.exploitability_pct_pot - expl_ref).abs() < 0.05,
-            "Exploitability drift too large: fast={:.4}% vs ref={:.4}%",
-            fast.exploitability_pct_pot,
-            expl_ref
-        );
+            assert!(
+                (fast.ip_ev - e1).abs() < 5e-3,
+                "DenseF32+prune ip_ev {:.6} vs unpruned RiverSweep {:.6}",
+                fast.ip_ev,
+                e1
+            );
+            assert!(
+                (fast.exploitability_pct_pot - expl_ref).abs() < 0.05,
+                "Exploitability drift too large: fast={:.4}% vs ref={:.4}%",
+                fast.exploitability_pct_pot,
+                expl_ref
+            );
+        });
 
         // 2. Acting player = 1 (IP after OOP check, and IP facing OOP bet): exact conservation & low exploitability.
         let ip_after_chk = solver
@@ -4931,5 +3384,476 @@ mod tests {
             .unwrap();
         assert!((ip_facing.oop_ev + ip_facing.ip_ev - pot).abs() < 1e-8);
         assert!(ip_facing.exploitability_pct_pot < 0.50);
+    }
+
+    struct TraverseParams {
+        pos: f64,
+        neg: f64,
+        sd: f64,
+        vp: usize,
+        rp: f64,
+    }
+
+    // The original recursive `f64` traversals, kept as the reference for the flat kernels.
+
+    /// One DCFR+ half-iteration: update `upd`'s regrets everywhere and leave `upd`'s root
+    /// counterfactual values in `scratch.out[upd]`. `rivers` updates the river streets for the
+    /// recorded reaches and stores their average values in the batch.
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        root: &mut TurnNode,
+        upd: usize,
+        w: [&[f64]; 2],
+        g: &TurnGame,
+        p: &TraverseParams,
+        frames: &mut [DepthFrame],
+        scratch: &mut TwoStreetScratch,
+        rivers: impl FnOnce(&mut ChanceBatch),
+    ) {
+        let TwoStreetScratch {
+            term, batch, out, ..
+        } = scratch;
+        let n = root.chance_count();
+        if n > 0 {
+            batch.reset(n, [w[0].len(), w[1].len()]);
+            collect_current(root, w[0], w[1], p, frames, batch);
+            rivers(batch);
+            batch.cursor = 0;
+        }
+        traverse(
+            root,
+            upd,
+            w[0],
+            w[1],
+            g,
+            p,
+            frames,
+            term,
+            batch,
+            &mut out[upd],
+        );
+    }
+
+    /// Record the reaches with which the current strategies enter every river chance node.
+    fn collect_current(
+        tn: &TurnNode,
+        r0: &[f64],
+        r1: &[f64],
+        p: &TraverseParams,
+        frames: &mut [DepthFrame],
+        batch: &mut ChanceBatch,
+    ) {
+        match tn {
+            TurnNode::RiverChance { .. } => {
+                batch.record(0, r0);
+                batch.record(1, r1);
+                batch.cursor += 1;
+            }
+            TurnNode::Decision { node, children } => {
+                let (frame, rest) = frames.split_first_mut().unwrap();
+                let h = node.hands;
+                let DepthFrame {
+                    c,
+                    eff,
+                    sums,
+                    child_reach: cr,
+                    ..
+                } = frame;
+                let has_rnr = RiverDCFRSolver::current_into(node, p.rp, p.vp, c, eff, sums);
+                let eff = if has_rnr { eff } else { c };
+                for (child, ej) in children.iter().zip(eff.chunks_exact(h)) {
+                    let cr = &mut cr[..h];
+                    if node.player == 0 {
+                        child_reach(r0, ej, cr);
+                        collect_current(child, cr, r1, p, rest, batch);
+                    } else {
+                        child_reach(r1, ej, cr);
+                        collect_current(child, r0, cr, p, rest, batch);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Turn-street part of an update; river chance values come from `batch`.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse(
+        tn: &mut TurnNode,
+        upd: usize,
+        r0: &[f64],
+        r1: &[f64],
+        g: &TurnGame,
+        p: &TraverseParams,
+        frames: &mut [DepthFrame],
+        term: &mut TermScratch,
+        batch: &mut ChanceBatch,
+        out: &mut [f64],
+    ) {
+        if g.leaf_into(tn, upd, if upd == 0 { r1 } else { r0 }, term, out) {
+            return;
+        }
+        match tn {
+            TurnNode::Fold { .. } | TurnNode::AllInShowdown { .. } => unreachable!("leaf"),
+            TurnNode::RiverChance { .. } => {
+                let at = batch.take(out.len());
+                out.copy_from_slice(&batch.value[0][at]);
+            }
+            TurnNode::Decision { node, children } => {
+                let (frame, rest) = frames.split_first_mut().unwrap();
+                let a = children.len();
+                let h = node.hands;
+                let has_rnr = RiverDCFRSolver::current_into(
+                    node,
+                    p.rp,
+                    p.vp,
+                    &mut frame.c,
+                    &mut frame.eff,
+                    &mut frame.sums,
+                );
+                let eff = if has_rnr { &frame.eff } else { &frame.c };
+                if node.player == upd {
+                    let reach = if upd == 0 { r0 } else { r1 };
+                    for (j, child) in children.iter_mut().enumerate() {
+                        let val_j = &mut frame.action_vals[j * h..(j + 1) * h];
+                        let cr = &mut frame.child_reach[..h];
+                        child_reach(reach, &eff[j * h..(j + 1) * h], cr);
+                        let (r0, r1): (&[f64], &[f64]) = if upd == 0 { (cr, r1) } else { (r0, cr) };
+                        traverse(child, upd, r0, r1, g, p, rest, term, batch, val_j);
+                    }
+                    let cv = &mut frame.sums[..h];
+                    cv.fill(0.0);
+                    for j in 0..a {
+                        let cj = &frame.c[j * h..(j + 1) * h];
+                        let vj = &frame.action_vals[j * h..(j + 1) * h];
+                        for ((dst, &cji), &vji) in cv.iter_mut().zip(cj).zip(vj) {
+                            *dst += cji * vji;
+                        }
+                    }
+                    if has_rnr {
+                        out.fill(0.0);
+                        for j in 0..a {
+                            let ej = &frame.eff[j * h..(j + 1) * h];
+                            let vj = &frame.action_vals[j * h..(j + 1) * h];
+                            for ((dst, &eji), &vji) in out.iter_mut().zip(ej).zip(vj) {
+                                *dst += eji * vji;
+                            }
+                        }
+                    } else {
+                        out.copy_from_slice(cv);
+                    }
+                    let reach = &reach[..h];
+                    if p.neg == 0.0 {
+                        for j in 0..a {
+                            let reg = &mut node.regret[j * h..(j + 1) * h];
+                            let ssum = &mut node.strategy_sum[j * h..(j + 1) * h];
+                            let vj = &frame.action_vals[j * h..(j + 1) * h];
+                            let cj = &frame.c[j * h..(j + 1) * h];
+                            for i in 0..h {
+                                reg[i] = (reg[i] * p.pos + (vj[i] - cv[i])).max(0.0);
+                                ssum[i] = ssum[i] * p.sd + reach[i] * cj[i];
+                            }
+                        }
+                    } else {
+                        for j in 0..a {
+                            let reg = &mut node.regret[j * h..(j + 1) * h];
+                            let ssum = &mut node.strategy_sum[j * h..(j + 1) * h];
+                            let vj = &frame.action_vals[j * h..(j + 1) * h];
+                            let cj = &frame.c[j * h..(j + 1) * h];
+                            for i in 0..h {
+                                let r = reg[i];
+                                reg[i] =
+                                    r * (if r > 0.0 { p.pos } else { p.neg }) + (vj[i] - cv[i]);
+                                ssum[i] = ssum[i] * p.sd + reach[i] * cj[i];
+                            }
+                        }
+                    }
+                } else {
+                    let opp_reach = if node.player == 0 { r0 } else { r1 };
+                    let child_out = &mut frame.child_out[..out.len()];
+                    out.fill(0.0);
+                    for (j, child) in children.iter_mut().enumerate() {
+                        let cr = &mut frame.child_reach[..h];
+                        let any = child_reach(opp_reach, &eff[j * h..(j + 1) * h], cr);
+                        // Only leaves are pruned on zero reach: decision nodes must still be
+                        // visited so their regrets and strategy sums keep discounting exactly.
+                        let leaf = matches!(
+                            child,
+                            TurnNode::Fold { .. } | TurnNode::AllInShowdown { .. }
+                        );
+                        if !any && leaf {
+                            continue;
+                        }
+                        let (r0, r1): (&[f64], &[f64]) =
+                            if node.player == 0 { (cr, r1) } else { (r0, cr) };
+                        traverse(child, upd, r0, r1, g, p, rest, term, batch, child_out);
+                        add_into(out, child_out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The original recursive `f64` river traversal, kept as the reference for the flat kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_river_sweep(
+        tmpl: &RiverTemplate,
+        node_idx: usize,
+        reg_slab: &mut [f32],
+        ssum_slab: &mut [f32],
+        upd: usize,
+        r0: &[f64],
+        r1: &[f64],
+        eng: &PayoffEngine,
+        pos: f64,
+        neg: f64,
+        sd: f64,
+        vp: usize,
+        rp: f64,
+        frames: &mut [DepthFrame],
+        term: &mut TermScratch,
+        out: &mut [f64],
+    ) {
+        let node = &tmpl.nodes[node_idx];
+        if node.kind != 0 {
+            flat_terminal_into(node, upd, if upd == 0 { r1 } else { r0 }, eng, term, out);
+            return;
+        }
+        let (frame, rest) = frames.split_first_mut().unwrap();
+        let a = node.num_actions as usize;
+        let h = node.hands as usize;
+        let off = node.slab_off as usize;
+        let fc = node.first_child as usize;
+        let player = node.player as usize;
+        let model =
+            (node.model_idx != u16::MAX).then(|| tmpl.models[node.model_idx as usize].as_slice());
+        let sums = &mut frame.sums[..h];
+        sums.fill(0.0);
+        for j in 0..a {
+            let rj = &reg_slab[off + j * h..off + (j + 1) * h];
+            for (s, &r) in sums.iter_mut().zip(rj) {
+                *s += f64::from(r).max(0.0);
+            }
+        }
+        for s in sums.iter_mut() {
+            *s = if *s > 1e-15 { 1.0 / *s } else { 0.0 };
+        }
+        let inv_a = 1.0 / a as f64;
+        for j in 0..a {
+            let rj = &reg_slab[off + j * h..off + (j + 1) * h];
+            let cj = &mut frame.c[j * h..(j + 1) * h];
+            for ((dst, &r), &inv_s) in cj.iter_mut().zip(rj).zip(sums.iter()) {
+                *dst = if inv_s > 0.0 {
+                    f64::from(r).max(0.0) * inv_s
+                } else {
+                    inv_a
+                };
+            }
+        }
+        let used_rnr = if rp > 0.0 && player == vp {
+            if let Some(m) = model {
+                let one_m = 1.0 - rp;
+                for j in 0..a {
+                    let mj = rp * m[j];
+                    let cj = &frame.c[j * h..(j + 1) * h];
+                    let ej = &mut frame.eff[j * h..(j + 1) * h];
+                    for (dst, &cv) in ej.iter_mut().zip(cj) {
+                        *dst = one_m * cv + mj;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let eff = if used_rnr {
+            &frame.eff[..h * a]
+        } else {
+            &frame.c[..h * a]
+        };
+
+        if player == upd {
+            let reach = if upd == 0 { r0 } else { r1 };
+            let opp = if upd == 0 { r1 } else { r0 };
+            for j in 0..a {
+                let cid = tmpl.children[fc + j] as usize;
+                let cnode = &tmpl.nodes[cid];
+                let val_j = &mut frame.action_vals[j * h..(j + 1) * h];
+                if cnode.kind != 0 {
+                    flat_terminal_into(cnode, upd, opp, eng, term, val_j);
+                } else {
+                    let ej = &eff[j * h..(j + 1) * h];
+                    let cr = &mut frame.child_reach[..h];
+                    for ((dst, &ri), &eji) in cr.iter_mut().zip(reach).zip(ej) {
+                        *dst = ri * eji;
+                    }
+                    if upd == 0 {
+                        traverse_river_sweep(
+                            tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, eng, pos, neg, sd, vp, rp,
+                            rest, term, val_j,
+                        );
+                    } else {
+                        traverse_river_sweep(
+                            tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, eng, pos, neg, sd, vp, rp,
+                            rest, term, val_j,
+                        );
+                    }
+                }
+            }
+            let cv = &mut frame.sums[..h];
+            cv.fill(0.0);
+            for j in 0..a {
+                let cj = &frame.c[j * h..(j + 1) * h];
+                let vj = &frame.action_vals[j * h..(j + 1) * h];
+                for ((dst, &cji), &vji) in cv.iter_mut().zip(cj).zip(vj) {
+                    *dst += cji * vji;
+                }
+            }
+            if used_rnr {
+                out.fill(0.0);
+                for j in 0..a {
+                    let ej = &frame.eff[j * h..(j + 1) * h];
+                    let vj = &frame.action_vals[j * h..(j + 1) * h];
+                    for ((dst, &eji), &vji) in out.iter_mut().zip(ej).zip(vj) {
+                        *dst += eji * vji;
+                    }
+                }
+            } else {
+                out.copy_from_slice(cv);
+            }
+            let reach = &reach[..h];
+            for j in 0..a {
+                let reg = &mut reg_slab[off + j * h..off + (j + 1) * h];
+                let ssum = &mut ssum_slab[off + j * h..off + (j + 1) * h];
+                let vj = &frame.action_vals[j * h..(j + 1) * h];
+                let cj = &frame.c[j * h..(j + 1) * h];
+                if neg == 0.0 {
+                    for i in 0..h {
+                        reg[i] = (f64::from(reg[i]) * pos + (vj[i] - cv[i])).max(0.0) as f32;
+                        ssum[i] = (f64::from(ssum[i]) * sd + reach[i] * cj[i]) as f32;
+                    }
+                } else {
+                    for i in 0..h {
+                        let r = f64::from(reg[i]);
+                        reg[i] = (r * (if r > 0.0 { pos } else { neg }) + (vj[i] - cv[i])) as f32;
+                        ssum[i] = (f64::from(ssum[i]) * sd + reach[i] * cj[i]) as f32;
+                    }
+                }
+            }
+        } else {
+            let opp_reach = if player == 0 { r0 } else { r1 };
+            let out_len = out.len();
+            let mut out_initialized = false;
+            for j in 0..a {
+                let cid = tmpl.children[fc + j] as usize;
+                let cnode = &tmpl.nodes[cid];
+                let ej = &eff[j * h..(j + 1) * h];
+                let cr = &mut frame.child_reach[..h];
+                let mut any_nz = false;
+                for ((dst, &ri), &eji) in cr.iter_mut().zip(opp_reach).zip(ej) {
+                    let v = ri * eji;
+                    *dst = v;
+                    if v != 0.0 {
+                        any_nz = true;
+                    }
+                }
+                if !any_nz && cnode.kind != 0 {
+                    continue;
+                }
+                let first = !out_initialized;
+                let dst = if first {
+                    out_initialized = true;
+                    &mut *out
+                } else {
+                    &mut frame.child_out[..out_len]
+                };
+                if cnode.kind != 0 {
+                    flat_terminal_into(cnode, upd, cr, eng, term, dst);
+                } else if player == 0 {
+                    traverse_river_sweep(
+                        tmpl, cid, reg_slab, ssum_slab, upd, cr, r1, eng, pos, neg, sd, vp, rp,
+                        rest, term, dst,
+                    );
+                } else {
+                    traverse_river_sweep(
+                        tmpl, cid, reg_slab, ssum_slab, upd, r0, cr, eng, pos, neg, sd, vp, rp,
+                        rest, term, dst,
+                    );
+                }
+                if !first {
+                    for (o, &v) in out.iter_mut().zip(&frame.child_out[..out_len]) {
+                        *o += v;
+                    }
+                }
+            }
+            if !out_initialized {
+                out.fill(0.0);
+            }
+        }
+    }
+
+    /// Parallel river branches must not change a single bit of the result, for the dense kernels,
+    /// the `f64` sweep (> 64 combos), rake, all-ins and RNR.
+    #[test]
+    fn worker_count_never_changes_the_result() {
+        let board = [card("Js"), card("9s"), card("5d"), card("2c")];
+        let oop = HandRange::from_notation("22+,A2s+,K9s+,QTs+,JTs,T9s,ATo+,KJo+", board).unwrap();
+        let ip = HandRange::from_notation("55+,A8s+,KTs+,QJs,AJo+,KQo", board).unwrap();
+        let bias: BTreeMap<String, f64> = [("fold", 0.7), ("call", 0.2), ("raise", 0.1)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        for (combos, rivers, stack, c0, acting, rnr) in [
+            (50, 12, 80.0, 0.0, 0, 0.0),
+            (30, 0, 25.0, 10.0, 1, 0.0),
+            (80, 9, 60.0, 0.0, 0, 0.5),
+        ] {
+            let solver = TurnTwoStreetSolver::new(TurnTwoStreetConfig {
+                river_runouts: rivers,
+                max_combos_per_side: combos,
+                iterations: 25,
+                check_every: 10,
+                target_exploitability_pct: 1e-9,
+                time_budget_ms: 600_000,
+                ..Default::default()
+            });
+            let run = |workers: usize| {
+                let (r, t) = solver
+                    .solve_with_team(
+                        workers,
+                        &board,
+                        &oop,
+                        &ip,
+                        20.0,
+                        stack,
+                        acting,
+                        c0,
+                        0.0,
+                        0,
+                        usize::from(c0 > 0.0),
+                        None,
+                        0.05,
+                        2.0,
+                        rnr,
+                        Some(&bias),
+                        None,
+                    )
+                    .unwrap();
+                let turn = t.turn_average_strategy(&[0]);
+                (
+                    r.root_strategy,
+                    r.root_action_evs,
+                    [r.oop_ev, r.ip_ev, r.exploitability_chips],
+                    r.gto_safety_exploitability_pct,
+                    turn,
+                )
+            };
+            let serial = run(1);
+            for workers in [2, 7] {
+                assert_eq!(serial, run(workers), "{combos} combos, {workers} workers");
+            }
+        }
     }
 }

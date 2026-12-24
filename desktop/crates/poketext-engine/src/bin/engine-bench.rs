@@ -46,20 +46,28 @@ fn cpu_seconds() -> f64 {
 fn cpu_seconds() -> f64 {
     f64::NAN
 }
+/// Print average wall / CPU time and the best single run, which is the robust number on a busy
+/// host. `engine-bench <substring>` runs only the matching rows.
 fn measure(name: &str, mut work: impl FnMut()) {
+    if std::env::args().nth(1).is_some_and(|f| !name.contains(&f)) {
+        return;
+    }
     work();
     let start = Instant::now();
     let cpu0 = cpu_seconds();
     // At least 5 runs and 0.5 s of CPU, so the 15.6 ms CPU-clock tick stays below ~3%.
     let mut runs = 0u32;
+    let mut best = f64::INFINITY;
     while runs < 5 || (cpu_seconds() - cpu0 < 0.5 && runs < 100_000) {
+        let t = Instant::now();
         work();
+        best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         runs += 1;
     }
     let n = f64::from(runs);
     let cpu = (cpu_seconds() - cpu0) * 1000.0 / n;
     println!(
-        "{name}: {:.3} ms avg ({runs} warmed runs), cpu {cpu:.3} ms",
+        "{name}: {:.3} ms avg ({runs} warmed runs), cpu {cpu:.3} ms, best {best:.3} ms",
         start.elapsed().as_secs_f64() * 1000.0 / n
     );
 }
@@ -311,22 +319,30 @@ fn main() {
             black_box(engine.evaluate(black_box(s), 0.0, None).unwrap());
         }
     });
-    // Full router decision on a river spot (default router configuration).
-    let line = "MATCHSTATE:0:12:r300c/cc/cc/:QhQd|/AsKd7c/2s/9h";
-    let mut river_state = poketext_engine::acpc::parse_acpc_matchstate_default(line).unwrap();
-    // Iteration-bound, not time-bound: the solve stops on its target or iteration count.
-    river_state.time_budget_ms = 600_000;
-    let router = HybridDecisionRouter::with_config(
-        RiverSolverConfig {
-            time_budget_ms: 60_000,
-            ..Default::default()
-        },
-        PostflopDepthLimitedConfig::default(),
-        "argmax",
-        7,
-        60,
-    );
-    measure("router decide river (default config)", || {
-        black_box(router.decide(black_box(&river_state)).unwrap());
-    });
+    // Full router decisions (default configuration, solve caches off so every run solves).
+    for (name, line) in [
+        ("flop", "MATCHSTATE:0:12:r300c/:QhQd|/AsKd7c"),
+        ("turn", "MATCHSTATE:0:12:r300c/cc/:QhQd|/AsKd7c/2s"),
+        ("river", "MATCHSTATE:0:12:r300c/cc/cc/:QhQd|/AsKd7c/2s/9h"),
+    ] {
+        let mut state = poketext_engine::acpc::parse_acpc_matchstate_default(line).unwrap();
+        // Iteration-bound, not time-bound: the solve stops on its target or iteration count.
+        state.time_budget_ms = 600_000;
+        let router = HybridDecisionRouter::with_config(
+            RiverSolverConfig {
+                time_budget_ms: 60_000,
+                ..Default::default()
+            },
+            PostflopDepthLimitedConfig {
+                cache_capacity: 0,
+                ..Default::default()
+            },
+            "argmax",
+            7,
+            60,
+        );
+        measure(&format!("router decide {name} (default config)"), || {
+            black_box(router.decide(black_box(&state)).unwrap());
+        });
+    }
 }

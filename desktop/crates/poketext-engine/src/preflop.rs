@@ -44,11 +44,12 @@ fn range_from_notation_cached(
     dead: &std::collections::HashSet<u8>,
 ) -> anyhow::Result<HandRange> {
     if let Some(cached) = DEFAULT_PARSED_RANGES.get(expr) {
+        let dead = dead.iter().fold(0u64, |m, &c| m | (1 << c));
         return Ok(HandRange {
             weights: cached
                 .weights
                 .iter()
-                .filter(|(c, w)| **w > 0.0 && !dead.contains(&c.0) && !dead.contains(&c.1))
+                .filter(|(c, w)| **w > 0.0 && dead & ((1 << c.0) | (1 << c.1)) == 0)
                 .map(|(c, w)| (*c, *w))
                 .collect(),
         });
@@ -776,37 +777,40 @@ impl PreflopEngine {
             .iter()
             .map(|c| card_from_str(c))
             .collect::<std::result::Result<_, _>>()?;
-        let mut scored = Vec::with_capacity(range.weights.len());
         let b_len = board.len().min(5);
         let mut cards = [0u8; 7];
         cards[2..2 + b_len].copy_from_slice(&board[..b_len]);
-        for &combo in range.weights.keys() {
-            cards[0] = combo.0;
-            cards[1] = combo.1;
-            scored.push((poketext_core::cards::evaluate_hand(&cards[..2 + b_len]), combo));
-        }
+        // `(strength, position)`: positions follow combo order, so ties rank by combo.
+        let mut scored: Vec<(u32, u32)> = range
+            .weights
+            .keys()
+            .enumerate()
+            .map(|(pos, &combo)| {
+                (cards[0], cards[1]) = combo;
+                let strength = poketext_core::cards::evaluate_hand(&cards[..2 + b_len]);
+                (strength, pos as u32)
+            })
+            .collect();
         scored.sort_unstable();
         let denom = scored.len().saturating_sub(1).max(1) as f64;
-        let percentiles: BTreeMap<_, _> = scored
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (_, combo))| (combo, idx as f64 / denom))
-            .collect();
-        let mut updated = BTreeMap::new();
-        for (combo, weight) in &range.weights {
-            let pct = percentiles[combo];
-            let mut likelihood = 1.0;
+        let mut likelihoods = vec![1.0; scored.len()];
+        for (idx, (_, pos)) in scored.into_iter().enumerate() {
+            let pct = idx as f64 / denom;
+            let likelihood: &mut f64 = &mut likelihoods[pos as usize];
             if calls > 0 {
-                likelihood *= (0.14 + 0.86 * pct.powf(1.35)).powi(calls as i32);
+                *likelihood *= (0.14 + 0.86 * pct.powf(1.35)).powi(calls as i32);
             }
             if aggressive > 0 {
-                likelihood *= (0.16 + 0.84 * pct.powf(2.1)).powi(aggressive as i32);
-            }
-            let next = weight * likelihood;
-            if next > 1e-9 {
-                updated.insert(*combo, next);
+                *likelihood *= (0.16 + 0.84 * pct.powf(2.1)).powi(aggressive as i32);
             }
         }
+        let updated: BTreeMap<Combo, f64> = range
+            .weights
+            .iter()
+            .zip(likelihoods)
+            .map(|((combo, weight), likelihood)| (*combo, weight * likelihood))
+            .filter(|(_, next)| *next > 1e-9)
+            .collect();
         if updated.is_empty() {
             Ok(range)
         } else {

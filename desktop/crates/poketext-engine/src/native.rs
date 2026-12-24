@@ -54,26 +54,272 @@ fn sign(a: u32, b: u32) -> f64 {
         0.0
     }
 }
-/// Branchless SIMD-friendly comparison of two score slices where `0` marks a blocked runout
-/// (every valid 5..=7 card `evaluate_hand` score is strictly positive and < 10_000_000 < i32::MAX).
-#[inline]
-fn compare_scores(a_scores: &[i32], b_scores: &[i32]) -> f64 {
-    let n = a_scores.len().min(b_scores.len());
-    let a = &a_scores[..n];
-    let b = &b_scores[..n];
-    let mut diff: i32 = 0;
-    let mut cnt: u32 = 0;
-    for (&x, &y) in a.iter().zip(b) {
-        let valid = x.min(y) > 0;
-        let v = i32::from(valid);
-        diff += v * (i32::from(x > y) - i32::from(x < y));
-        cnt += v as u32;
+/// Showdown strength of every hand on every runout, as small per-runout ranks.
+///
+/// `0` marks a runout that contains one of the hand's cards; otherwise a larger value is a
+/// stronger hand *on that runout* (values of different runouts are not comparable). Without a
+/// possible flush the score depends only on the two hole-card ranks, so each runout costs one
+/// evaluation per distinct rank pair plus one per flush-capable hand.
+struct RunoutRanks {
+    runouts: usize,
+    /// `runouts` rounded up to a multiple of 16 (padding is zero for every hand).
+    stride: usize,
+    /// Hand-major `[hand * stride + runout]`.
+    ranks: Vec<i16>,
+    words: usize,
+    /// Hand-major bitmask of unblocked runouts.
+    valid: Vec<u64>,
+    valid_count: Vec<i32>,
+}
+impl RunoutRanks {
+    /// `boards[r]` is the full five-card board of runout `r`, `drawn[r]` the mask of its cards that
+    /// are not part of the current board.
+    fn new(hands: &[Combo], boards: &[[Card; 5]], drawn: &[u64]) -> Self {
+        let (n, runouts) = (hands.len(), boards.len());
+        let mut pair_slot = [u8::MAX; 169];
+        let mut pairs = Vec::with_capacity(91);
+        let hand_pair: Vec<u8> = hands
+            .iter()
+            .map(|c| {
+                let (a, b) = (c.0 >> 2, c.1 >> 2);
+                let slot = &mut pair_slot[usize::from(a.min(b)) * 13 + usize::from(a.max(b))];
+                if *slot == u8::MAX {
+                    *slot = pairs.len() as u8;
+                    pairs.push((a, b));
+                }
+                *slot
+            })
+            .collect();
+        let masks = card_masks(hands);
+        // Runout-major first: all hands of one runout share its rank table.
+        let mut by_runout = vec![0i16; n * runouts];
+        by_runout
+            .par_chunks_mut(n.max(1))
+            .zip(boards.par_iter().zip(drawn))
+            .with_min_len(16)
+            .for_each_init(
+                || (Vec::new(), Vec::new()),
+                |(keys, table), (row, (board, &drawn))| {
+                    rank_runout(
+                        hands, &masks, &hand_pair, &pairs, board, drawn, keys, table, row,
+                    );
+                },
+            );
+        let stride = runouts.div_ceil(16) * 16;
+        let words = runouts.div_ceil(64);
+        let mut ranks = vec![0i16; n * stride];
+        let mut valid = vec![0u64; n * words];
+        const BLOCK: usize = 16;
+        for r0 in (0..runouts).step_by(BLOCK) {
+            for h in 0..n {
+                for r in r0..(r0 + BLOCK).min(runouts) {
+                    let x = by_runout[r * n + h];
+                    ranks[h * stride + r] = x;
+                    valid[h * words + r / 64] |= u64::from(x != 0) << (r % 64);
+                }
+            }
+        }
+        let valid_count = (0..n)
+            .map(|h| {
+                let w = &valid[h * words..(h + 1) * words];
+                w.iter().map(|x| x.count_ones() as i32).sum()
+            })
+            .collect();
+        Self {
+            runouts,
+            stride,
+            ranks,
+            words,
+            valid,
+            valid_count,
+        }
     }
-    if cnt > 0 {
-        diff as f64 / cnt as f64
-    } else {
-        0.0
+    fn row(&self, h: usize) -> (&[i16], &[u64], i32) {
+        (
+            &self.ranks[h * self.stride..(h + 1) * self.stride],
+            &self.valid[h * self.words..(h + 1) * self.words],
+            self.valid_count[h],
+        )
     }
+}
+
+fn card_masks(hands: &[Combo]) -> Vec<u64> {
+    hands
+        .iter()
+        .map(|c| (1u64 << c.0) | (1u64 << c.1))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_runout(
+    hands: &[Combo],
+    masks: &[u64],
+    hand_pair: &[u8],
+    pairs: &[(u8, u8)],
+    board: &[Card; 5],
+    drawn: u64,
+    keys: &mut Vec<u64>,
+    table: &mut Vec<i16>,
+    row: &mut [i16],
+) {
+    keys.clear();
+    // Ranks of the real board with suits spread out so that no flush can appear.
+    let mut cards = [0u8; 7];
+    for (i, &b) in board.iter().enumerate() {
+        cards[i + 2] = (b & !3) | ((i as u8 + 2) & 3);
+    }
+    for (slot, &(a, b)) in pairs.iter().enumerate() {
+        cards[0] = a << 2;
+        cards[1] = (b << 2) | 1;
+        keys.push((u64::from(evaluate_hand(&cards)) << 16) | slot as u64);
+    }
+    // Flush-capable hands get their own exact evaluation and a slot after the rank pairs.
+    let mut suits = [0u8; 4];
+    for &b in board {
+        suits[usize::from(b & 3)] += 1;
+    }
+    let flush = suits
+        .iter()
+        .position(|&c| c >= 3)
+        .map(|s| (s as u8, suits[s]));
+    let makes_flush = |c: Combo, m: u64| {
+        flush.is_some_and(|(s, on_board)| {
+            m & drawn == 0 && on_board + u8::from(c.0 & 3 == s) + u8::from(c.1 & 3 == s) >= 5
+        })
+    };
+    if flush.is_some() {
+        for (h, (&c, &m)) in hands.iter().zip(masks).enumerate() {
+            if makes_flush(c, m) {
+                let score =
+                    evaluate_hand(&[c.0, c.1, board[0], board[1], board[2], board[3], board[4]]);
+                keys.push((u64::from(score) << 16) | (pairs.len() + h) as u64);
+            }
+        }
+    }
+    keys.sort_unstable();
+    table.clear();
+    table.resize(pairs.len() + hands.len(), 0);
+    let (mut rank, mut last) = (0i16, u64::MAX);
+    for &k in keys.iter() {
+        if k >> 16 != last {
+            last = k >> 16;
+            rank += 1;
+        }
+        table[(k & 0xffff) as usize] = rank;
+    }
+    for (h, dst) in row.iter_mut().enumerate() {
+        *dst = if masks[h] & drawn != 0 {
+            0
+        } else if makes_flush(hands[h], masks[h]) {
+            table[pairs.len() + h]
+        } else {
+            table[usize::from(hand_pair[h])]
+        };
+    }
+}
+
+/// `sum(sign(a - b))` over all runouts, blocked ones (`0`) included.
+#[inline(always)]
+fn sign_sum(a: &[i16], b: &[i16]) -> i32 {
+    // At most `runouts / 16 <= 74` per lane, so `i16` cannot overflow.
+    let mut acc = [0i16; 16];
+    for (x, y) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
+        for l in 0..16 {
+            acc[l] += i16::from(x[l] > y[l]) - i16::from(x[l] < y[l]);
+        }
+    }
+    acc.iter().map(|&x| i32::from(x)).sum()
+}
+
+#[inline(always)]
+fn equity_row(
+    (ranks, valid, count): (&[i16], &[u64], i32),
+    mask: u64,
+    ip: &RunoutRanks,
+    ip_masks: &[u64],
+    compat: &mut [f64],
+    win: &mut [f64],
+) {
+    for (j, &im) in ip_masks.iter().enumerate() {
+        if mask & im != 0 {
+            continue;
+        }
+        compat[j] = 1.0;
+        let (b_ranks, b_valid, b_count) = ip.row(j);
+        let both: u32 = valid
+            .iter()
+            .zip(b_valid)
+            .map(|(x, y)| (x & y).count_ones())
+            .sum();
+        if both > 0 {
+            // A runout blocked for one side only was counted as a win for the other; the runouts
+            // valid for both cancel out of `b_count - count`.
+            let diff = sign_sum(ranks, b_ranks) + b_count - count;
+            win[j] = f64::from(diff) / f64::from(both);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn equity_row_avx2(
+    row: (&[i16], &[u64], i32),
+    mask: u64,
+    ip: &RunoutRanks,
+    ip_masks: &[u64],
+    compat: &mut [f64],
+    win: &mut [f64],
+) {
+    equity_row(row, mask, ip, ip_masks, compat, win);
+}
+
+/// Expected showdown result of every hand pair over the runouts unblocked for that pair.
+fn expected_matrices(
+    boards: &[[Card; 5]],
+    drawn: &[u64],
+    oop: &[Combo],
+    ip: &[Combo],
+) -> ExpectedMatrices {
+    let (n0, n1) = (oop.len(), ip.len());
+    let all: Vec<Combo> = oop.iter().chain(ip).copied().collect();
+    let mut o = RunoutRanks::new(&all, boards, drawn);
+    let i = RunoutRanks {
+        runouts: o.runouts,
+        stride: o.stride,
+        ranks: o.ranks.split_off(n0 * o.stride),
+        words: o.words,
+        valid: o.valid.split_off(n0 * o.words),
+        valid_count: o.valid_count.split_off(n0),
+    };
+    debug_assert_eq!(i.valid_count.len(), n1);
+    let (o_masks, i_masks) = (card_masks(oop), card_masks(ip));
+    let mut compat = vec![0.0; n0 * n1];
+    let mut wins = vec![0.0; n0 * n1];
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("popcnt");
+    if n1 > 0 {
+        compat
+            .par_chunks_mut(n1)
+            .zip(wins.par_chunks_mut(n1))
+            .enumerate()
+            .with_min_len(8)
+            .for_each(|(h, (crow, wrow))| {
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 and POPCNT were detected above.
+                    unsafe { equity_row_avx2(o.row(h), o_masks[h], &i, &i_masks, crow, wrow) };
+                    return;
+                }
+                equity_row(o.row(h), o_masks[h], &i, &i_masks, crow, wrow);
+            });
+    }
+    let matrix = |data| Matrix {
+        rows: n0,
+        cols: n1,
+        data,
+    };
+    (matrix(compat), matrix(wins))
 }
 pub fn evaluate_7card(cards: &[Card]) -> anyhow::Result<u32> {
     if !(5..=7).contains(&cards.len()) {
@@ -149,85 +395,13 @@ pub fn turn_expected_matrices(
     if board4.len() != 4 {
         anyhow::bail!("turn_expected_matrices expects 4 board cards");
     }
-    let n0 = oop.len();
-    let n1 = ip.len();
-    let board_mask = board4.iter().fold(0u64, |m, c| m | (1u64 << *c));
-    let rivers: Vec<u8> = (0..52u8)
-        .filter(|&r| board_mask & (1u64 << r) == 0)
-        .collect();
-    let nr = rivers.len();
-    let mut card_to_slot = [u8::MAX; 52];
-    for (k, &r) in rivers.iter().enumerate() {
-        card_to_slot[r as usize] = k as u8;
-    }
-    let o_masks: Vec<u64> = oop.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-    let i_masks: Vec<u64> = ip.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-    let o_slots: Vec<(u8, u8)> = oop
+    let rivers: Vec<Card> = (0..52).filter(|r| !board4.contains(r)).collect();
+    let boards: Vec<[Card; 5]> = rivers
         .iter()
-        .map(|c| (card_to_slot[c.0 as usize], card_to_slot[c.1 as usize]))
+        .map(|&r| [board4[0], board4[1], board4[2], board4[3], r])
         .collect();
-    let i_slots: Vec<(u8, u8)> = ip
-        .iter()
-        .map(|c| (card_to_slot[c.0 as usize], card_to_slot[c.1 as usize]))
-        .collect();
-    let score_for = |c: Combo| {
-        let mut scores = [0i32; 52];
-        for (k, &river) in rivers.iter().enumerate() {
-            if c.0 != river && c.1 != river {
-                scores[k] =
-                    evaluate_hand(&[c.0, c.1, board4[0], board4[1], board4[2], board4[3], river])
-                        as i32;
-            }
-        }
-        scores
-    };
-    let s0: Vec<_> = oop.par_iter().map(|c| score_for(*c)).collect();
-    let s1: Vec<_> = ip.par_iter().map(|c| score_for(*c)).collect();
-    let mut compat = vec![0.0; n0 * n1];
-    let mut wins = vec![0.0; n0 * n1];
-    if n0 > 0 && n1 > 0 {
-        compat
-            .par_chunks_mut(n1)
-            .zip(wins.par_chunks_mut(n1))
-            .enumerate()
-            .for_each(|(i, (crow, wrow))| {
-                let om = o_masks[i];
-                let a_scores = &s0[i][..nr];
-                let (o0, o1) = o_slots[i];
-                let o_cnt = u32::from(o0 != u8::MAX) + u32::from(o1 != u8::MAX && o1 != o0);
-                for j in 0..n1 {
-                    if om & i_masks[j] != 0 {
-                        continue;
-                    }
-                    crow[j] = 1.0;
-                    let b_scores = &s1[j][..nr];
-                    let mut diff: i32 = 0;
-                    for (&x, &y) in a_scores.iter().zip(b_scores) {
-                        diff += i32::from(x > y) - i32::from(x < y);
-                    }
-                    // Undo the <=4 blocked slots where one side is 0 and the other > 0.
-                    let (i0, i1) = i_slots[j];
-                    let i_cnt = u32::from(i0 != u8::MAX) + u32::from(i1 != u8::MAX && i1 != i0);
-                    diff += o_cnt as i32 - i_cnt as i32;
-                    let cnt = (nr as u32).saturating_sub(o_cnt + i_cnt);
-                    if cnt > 0 {
-                        wrow[j] = diff as f64 / cnt as f64;
-                    }
-                }
-            });
-    }
-    Ok((
-        Matrix {
-            rows: n0,
-            cols: n1,
-            data: compat,
-        },
-        Matrix {
-            rows: n0,
-            cols: n1,
-            data: wins,
-        },
-    ))
+    let drawn: Vec<u64> = rivers.iter().map(|r| 1 << r).collect();
+    Ok(expected_matrices(&boards, &drawn, oop, ip))
 }
 
 pub fn flop_expected_matrices(
@@ -240,10 +414,6 @@ pub fn flop_expected_matrices(
     if board3.len() != 3 {
         anyhow::bail!("flop_expected_matrices expects 3 board cards");
     }
-    let n0 = oop.len();
-    let n1 = ip.len();
-    let mut compat = vec![0.0; n0 * n1];
-    let mut wins = vec![0.0; n0 * n1];
     // The same runout set is used for every hand pair; exact mode enumerates all C(49,2) board-only pairs,
     // then skips pair-specific blocked cards as the Python kernel does.
     let rem: Vec<Card> = (0..52).filter(|c| !board3.contains(c)).collect();
@@ -259,51 +429,12 @@ pub fn flop_expected_matrices(
         let mut rng = StdRng::seed_from_u64(seed);
         all.choose_multiple(&mut rng, runouts).copied().collect()
     };
-    let o_masks: Vec<u64> = oop.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-    let i_masks: Vec<u64> = ip.iter().map(|c| (1u64 << c.0) | (1u64 << c.1)).collect();
-    let score_for = |c: Combo| {
-        draws
-            .iter()
-            .map(|&(t, r)| {
-                if c.0 == t || c.0 == r || c.1 == t || c.1 == r {
-                    0i32
-                } else {
-                    evaluate_hand(&[c.0, c.1, board3[0], board3[1], board3[2], t, r]) as i32
-                }
-            })
-            .collect::<Vec<i32>>()
-    };
-    let s0: Vec<_> = oop.par_iter().map(|c| score_for(*c)).collect();
-    let s1: Vec<_> = ip.par_iter().map(|c| score_for(*c)).collect();
-    if n0 > 0 && n1 > 0 {
-        compat
-            .par_chunks_mut(n1)
-            .zip(wins.par_chunks_mut(n1))
-            .enumerate()
-            .for_each(|(i, (crow, wrow))| {
-                let om = o_masks[i];
-                let a_scores = s0[i].as_slice();
-                for j in 0..n1 {
-                    if om & i_masks[j] != 0 {
-                        continue;
-                    }
-                    crow[j] = 1.0;
-                    wrow[j] = compare_scores(a_scores, s1[j].as_slice());
-                }
-            });
-    }
-    Ok((
-        Matrix {
-            rows: n0,
-            cols: n1,
-            data: compat,
-        },
-        Matrix {
-            rows: n0,
-            cols: n1,
-            data: wins,
-        },
-    ))
+    let boards: Vec<[Card; 5]> = draws
+        .iter()
+        .map(|&(t, r)| [board3[0], board3[1], board3[2], t, r])
+        .collect();
+    let drawn: Vec<u64> = draws.iter().map(|&(t, r)| (1 << t) | (1 << r)).collect();
+    Ok(expected_matrices(&boards, &drawn, oop, ip))
 }
 
 #[cfg(test)]
@@ -430,6 +561,81 @@ mod tests {
         assert_eq!(count, 990);
         assert_eq!(compat.get(0, 0), 1.0);
         assert!((win.get(0, 0) - sum / 990.0).abs() < 1e-12);
+    }
+    /// Rank-class scoring and the `i16` kernel must reproduce brute-force evaluation bit for bit on
+    /// every flush texture, for sampled and exact runouts, on both the AVX2 and portable path.
+    #[test]
+    fn expected_matrices_are_bit_identical_to_brute_force() {
+        let mut rng = StdRng::seed_from_u64(77);
+        for flop in [
+            ["As", "Ks", "2s"],
+            ["As", "Ks", "2d"],
+            ["7c", "8d", "9h"],
+            ["Qh", "Qd", "Qs"],
+            ["5h", "4h", "4d"],
+        ] {
+            let b = flop.map(|s| card_from_str(s).unwrap());
+            let mut cs: Vec<Combo> = ALL_COMBOS
+                .iter()
+                .copied()
+                .filter(|c| !b.contains(&c.0) && !b.contains(&c.1))
+                .collect();
+            cs.shuffle(&mut rng);
+            let (oop, ip) = (&cs[..37], &cs[20..61]);
+            for runouts in [5, 240, 0] {
+                let (compat, win) = flop_expected_matrices(&b, oop, ip, runouts, 9).unwrap();
+                let rem: Vec<Card> = (0..52).filter(|c| !b.contains(c)).collect();
+                let mut draws = Vec::new();
+                for x in 0..rem.len() {
+                    for y in x + 1..rem.len() {
+                        draws.push((rem[x], rem[y]));
+                    }
+                }
+                if runouts > 0 {
+                    let mut r = StdRng::seed_from_u64(9);
+                    draws = draws.choose_multiple(&mut r, runouts).copied().collect();
+                }
+                for (i, &a) in oop.iter().enumerate() {
+                    for (j, &c) in ip.iter().enumerate() {
+                        if !compatible(a, c) {
+                            assert_eq!((compat.get(i, j), win.get(i, j)), (0.0, 0.0));
+                            continue;
+                        }
+                        let (mut diff, mut n) = (0.0, 0);
+                        for &(t, r) in &draws {
+                            if [a.0, a.1, c.0, c.1].iter().any(|&x| x == t || x == r) {
+                                continue;
+                            }
+                            let score =
+                                |h: Combo| evaluate_hand(&[h.0, h.1, b[0], b[1], b[2], t, r]);
+                            diff += sign(score(a), score(c));
+                            n += 1;
+                        }
+                        let expected = if n > 0 { diff / f64::from(n) } else { 0.0 };
+                        assert_eq!(compat.get(i, j), 1.0);
+                        assert_eq!(win.get(i, j), expected, "{flop:?} {runouts} {a:?} {c:?}");
+                    }
+                }
+            }
+            // Portable kernel parity.
+            let boards = [[b[0], b[1], b[2], 0, 5], [b[0], b[1], b[2], 17, 33]];
+            let drawn = [(1 << 0) | (1 << 5), (1 << 17) | (1 << 33)];
+            let (compat, win) = expected_matrices(&boards, &drawn, oop, ip);
+            // Ranks are only comparable within one table, so score the union.
+            let all: Vec<Combo> = oop.iter().chain(ip).copied().collect();
+            let o = RunoutRanks::new(&all, &boards, &drawn);
+            let i = RunoutRanks {
+                ranks: o.ranks[oop.len() * o.stride..].to_vec(),
+                valid: o.valid[oop.len() * o.words..].to_vec(),
+                valid_count: o.valid_count[oop.len()..].to_vec(),
+                ..RunoutRanks::new(&[], &boards, &drawn)
+            };
+            for (h, &m) in card_masks(oop).iter().enumerate() {
+                let (mut c, mut w) = (vec![0.0; ip.len()], vec![0.0; ip.len()]);
+                equity_row(o.row(h), m, &i, &card_masks(ip), &mut c, &mut w);
+                assert_eq!((c.as_slice(), w.as_slice()), (compat.row(h), win.row(h)));
+            }
+        }
     }
     #[test]
     fn batch_evaluator_matches_shared_core() {

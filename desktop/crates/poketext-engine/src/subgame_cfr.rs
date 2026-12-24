@@ -6,6 +6,8 @@ use crate::{
 use poketext_core::cards::{canonical_combo, combo_index, evaluate_hand, Card, Combo};
 use std::time::Instant;
 
+pub(crate) mod flat;
+
 #[derive(Debug, Clone)]
 pub struct RiverSolverConfig {
     pub bet_sizes_pot: Vec<f64>,
@@ -182,6 +184,21 @@ impl Node {
             hands: 0,
         }
     }
+    /// Payoff per unit of compatible opponent reach at a fold terminal (`self.player` folded).
+    fn fold_payoff(&self, target: usize, pot: f64, rake: f64, cap: f64) -> f64 {
+        if self.player == target {
+            return -if target == 0 { self.c0 } else { self.c1 };
+        }
+        let called = pot + 2.0 * self.c0.min(self.c1);
+        let lost = if target == 0 { self.c1 } else { self.c0 };
+        pot + lost - rake_taken(called, rake, cap)
+    }
+    /// `(half, half + c)` at a showdown terminal: payoff `half * compat + (half + c) * win`.
+    fn showdown_payoff(&self, pot: f64, rake: f64, cap: f64) -> (f64, f64) {
+        let c = self.c0.min(self.c1);
+        let half = 0.5 * (pot - rake_taken(pot + 2.0 * c, rake, cap));
+        (half, half + c)
+    }
     pub(crate) fn max_depth_and_actions(&self) -> (usize, usize) {
         if self.kind != 0 {
             return (0, 0);
@@ -197,11 +214,24 @@ impl Node {
     }
 }
 
+fn rake_taken(called: f64, rake: f64, cap: f64) -> f64 {
+    if rake > 0.0 {
+        (called * rake).min(if cap > 0.0 { cap } else { called })
+    } else {
+        0.0
+    }
+}
+
 /// Computes `out[j] = sum_i m[i, j] * v[i]` (= `m^T * v`) in cache-friendly row-major order,
 /// skipping exact-zero entries in `v` and accumulating 4 non-zero rows per pass over `out`
 /// to cut L1 load/store traffic by 4x while enabling full SIMD auto-vectorization.
 #[inline]
-pub(crate) fn saxpy_mat_into(m: &Matrix, v: &[f64], out: &mut [f64], nz_buf: &mut Vec<(usize, f64)>) {
+pub(crate) fn saxpy_mat_into(
+    m: &Matrix,
+    v: &[f64],
+    out: &mut [f64],
+    nz_buf: &mut Vec<(usize, f64)>,
+) {
     let cols = m.cols;
     debug_assert_eq!(v.len(), m.rows);
     debug_assert_eq!(out.len(), cols);
@@ -397,8 +427,7 @@ fn river_sweep_inner<const WRITE_FOLD: bool>(
                 let c0 = e.c0 as usize;
                 let c1 = e.c1 as usize;
                 let cm = unsafe {
-                    (total - *total_card.get_unchecked(c0) - *total_card.get_unchecked(c1))
-                        .max(0.0)
+                    (total - *total_card.get_unchecked(c0) - *total_card.get_unchecked(c1)).max(0.0)
                 };
                 let tw = unsafe {
                     (acc - *acc_card.get_unchecked(c0) - *acc_card.get_unchecked(c1)).max(0.0)
@@ -494,6 +523,7 @@ pub(crate) struct PayoffEngine {
 }
 
 /// Per-depth reusable scratch buffers so DCFR+ iterations perform zero heap allocations.
+#[cfg(test)]
 pub(crate) struct DepthFrame {
     pub(crate) c: Vec<f64>,
     pub(crate) eff: Vec<f64>,
@@ -502,6 +532,7 @@ pub(crate) struct DepthFrame {
     pub(crate) action_vals: Vec<f64>,
     pub(crate) child_out: Vec<f64>,
 }
+#[cfg(test)]
 impl DepthFrame {
     pub(crate) fn new(max_hands: usize, max_actions: usize) -> Self {
         Self {
@@ -534,23 +565,117 @@ impl TermScratch {
     }
 }
 
+/// Constants of one exact evaluation pass.
+#[derive(Clone, Copy)]
+struct EvalGame<'a> {
+    pot: f64,
+    payoff: &'a PayoffEngine,
+    rake: f64,
+    cap: f64,
+    vp: usize,
+    rp: f64,
+}
+
+/// Per-depth buffers of the fused best-response / average-value passes.
+pub(crate) struct EvalFrame {
+    pub(crate) avg: Vec<f64>,
+    pub(crate) sums: Vec<f64>,
+    pub(crate) reach: Vec<f64>,
+    pub(crate) br: Vec<f64>,
+    pub(crate) ev: Vec<f64>,
+    pub(crate) best: Vec<f64>,
+}
+impl EvalFrame {
+    pub(crate) fn stack(depth: usize, hands: usize, actions: usize) -> Vec<Self> {
+        (0..depth.max(1))
+            .map(|_| Self {
+                avg: vec![0.0; hands * actions.max(1)],
+                sums: vec![0.0; hands],
+                reach: vec![0.0; hands],
+                br: vec![0.0; hands],
+                ev: vec![0.0; hands],
+                best: vec![0.0; hands],
+            })
+            .collect()
+    }
+}
+
+/// `target`'s side of a decision node in a fused evaluation: folds each child's `(br, ev)` into
+/// the node's. RNR's restricted player best-responds only on the unmodeled `1 - rp` share.
+pub(crate) struct OwnNode<'a> {
+    pub(crate) best: &'a mut [f64],
+    pub(crate) model: Option<&'a [f64]>,
+    pub(crate) rp: f64,
+}
+impl OwnNode<'_> {
+    pub(crate) fn start(&mut self, br: &mut [f64], ev: &mut [f64]) {
+        self.best.fill(f64::NEG_INFINITY);
+        br.fill(0.0);
+        ev.fill(0.0);
+    }
+    /// `child_br` / `child_ev` are the values of action `j`, `avg_j` its average frequency.
+    pub(crate) fn add(
+        &mut self,
+        j: usize,
+        avg_j: &[f64],
+        child_br: &[f64],
+        child_ev: &[f64],
+        br: &mut [f64],
+        ev: &mut [f64],
+    ) {
+        for (dst, &v) in self.best.iter_mut().zip(child_br) {
+            *dst = if v > *dst { v } else { *dst };
+        }
+        if let Some(m) = self.model {
+            for (dst, &v) in br.iter_mut().zip(child_br) {
+                *dst += m[j] * v;
+            }
+        }
+        for ((dst, &p), &v) in ev.iter_mut().zip(avg_j).zip(child_ev) {
+            *dst += p * v;
+        }
+    }
+    pub(crate) fn finish(&self, br: &mut [f64]) {
+        if self.model.is_some() {
+            for (dst, &b) in br.iter_mut().zip(self.best.iter()) {
+                *dst = (1.0 - self.rp) * b + self.rp * *dst;
+            }
+        } else {
+            br.copy_from_slice(self.best);
+        }
+    }
+}
+
+/// `out = opp * avg_j`; returns whether anything is non-zero.
+pub(crate) fn child_reach(opp: &[f64], avg_j: &[f64], out: &mut [f64]) -> bool {
+    let mut any = false;
+    for ((dst, &r), &p) in out.iter_mut().zip(opp).zip(avg_j) {
+        *dst = r * p;
+        any |= *dst != 0.0;
+    }
+    any
+}
+
+pub(crate) fn add_into(dst: &mut [f64], src: &[f64]) {
+    for (d, &v) in dst.iter_mut().zip(src) {
+        *d += v;
+    }
+}
+
 struct Scratch {
-    frames: Vec<DepthFrame>,
+    frames: Vec<EvalFrame>,
     term: TermScratch,
-    root_out0: Vec<f64>,
-    root_out1: Vec<f64>,
+    br: Vec<f64>,
+    ev: Vec<f64>,
 }
 impl Scratch {
     fn new(n0: usize, n1: usize, max_depth: usize, max_actions: usize) -> Self {
-        let max_hands = n0.max(n1);
-        let frames = (0..max_depth.max(1))
-            .map(|_| DepthFrame::new(max_hands, max_actions.max(1)))
-            .collect();
+        let h = n0.max(n1);
         Self {
-            frames,
-            term: TermScratch::new(max_hands),
-            root_out0: vec![0.0; n0],
-            root_out1: vec![0.0; n1],
+            frames: EvalFrame::stack(max_depth, h, max_actions),
+            term: TermScratch::new(h),
+            br: vec![0.0; h],
+            ev: vec![0.0; h],
         }
     }
 }
@@ -827,9 +952,17 @@ impl PayoffEngine {
                 same_in_oop,
             } => {
                 let (my_cards, their_cards, same_in_their) = if target == 0 {
-                    (oop_cards.as_slice(), ip_cards.as_slice(), same_in_ip.as_slice())
+                    (
+                        oop_cards.as_slice(),
+                        ip_cards.as_slice(),
+                        same_in_ip.as_slice(),
+                    )
                 } else {
-                    (ip_cards.as_slice(), oop_cards.as_slice(), same_in_oop.as_slice())
+                    (
+                        ip_cards.as_slice(),
+                        oop_cards.as_slice(),
+                        same_in_oop.as_slice(),
+                    )
                 };
                 assert!(opp.len() >= their_cards.len() && out.len() >= my_cards.len());
                 card_sum.fill(0.0);
@@ -862,7 +995,7 @@ impl PayoffEngine {
                             - *card_sum.get_unchecked(a as usize)
                             - *card_sum.get_unchecked(b as usize)
                             + s)
-                        .max(0.0)
+                            .max(0.0)
                     };
                 }
                 let blocked = self.blocked(target);
@@ -1310,6 +1443,16 @@ impl RiverDCFRSolver {
         }
         let (max_depth, max_actions) = root.max_depth_and_actions();
         let mut scratch = Scratch::new(oc.len(), ic.len(), max_depth, max_actions);
+        let mut flat = flat::FlatDcfr::new(&root, &payoff, &w0, &w1, pot, rake, cap, vp, rp)?;
+        let game = EvalGame {
+            pot,
+            payoff: &payoff,
+            rake,
+            cap,
+            vp,
+            rp,
+        };
+        let mut root_ev = vec![0.0; root.hands * root.children.len()];
         let mut ev0 = pot * 0.5;
         let mut ev1 = pot * 0.5;
         let mut exploit = f64::INFINITY;
@@ -1317,68 +1460,20 @@ impl RiverDCFRSolver {
         let mut iters = 0;
         for t in 1..=self.config.iterations {
             iters = t;
-            let ta = (t as f64).powf(self.config.dcfr_alpha);
-            let pos = ta / (ta + 1.0);
-            let neg = if self.config.dcfr_beta <= -50.0 {
-                0.0
-            } else {
-                let tb = (t as f64).powf(self.config.dcfr_beta);
-                tb / (tb + 1.0)
-            };
-            let sd = (t as f64 / (t as f64 + 1.0)).powf(self.config.dcfr_gamma);
-            Self::traverse(
-                &mut root,
-                0,
-                &w0,
-                &w1,
-                pot,
-                &payoff,
-                pos,
-                neg,
-                sd,
-                rake,
-                cap,
-                vp,
-                rp,
-                &mut scratch.frames,
-                &mut scratch.term,
-                &mut scratch.root_out0,
-            );
-            Self::traverse(
-                &mut root,
-                1,
-                &w0,
-                &w1,
-                pot,
-                &payoff,
-                pos,
-                neg,
-                sd,
-                rake,
-                cap,
-                vp,
-                rp,
-                &mut scratch.frames,
-                &mut scratch.term,
-                &mut scratch.root_out1,
-            );
+            flat.iterate(self.discount(t));
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             if t % self.config.check_every.max(1) == 0
                 || t == self.config.iterations
                 || elapsed >= self.config.time_budget_ms as f64
             {
+                flat.export(&mut root);
                 let (b0, b1, e0, e1) = Self::exploitability(
                     &root,
-                    &w0,
-                    &w1,
-                    pot,
-                    &payoff,
+                    [&w0, &w1],
+                    &game,
                     norm,
-                    rake,
-                    cap,
-                    vp,
-                    rp,
                     &mut scratch,
+                    &mut root_ev,
                 );
                 ev0 = e0;
                 ev1 = e1;
@@ -1391,27 +1486,25 @@ impl RiverDCFRSolver {
                 }
             }
         }
+        if iters == 0 {
+            // Zero iterations: still report the uniform strategy's action values.
+            Self::exploitability(&root, [&w0, &w1], &game, norm, &mut scratch, &mut root_ev);
+        }
         let safety = if rp > 0.0 {
-            let (opp, ow, out_buf) = if vp == 1 {
-                (w0.as_slice(), w1.as_slice(), &mut scratch.root_out1)
-            } else {
-                (w1.as_slice(), w0.as_slice(), &mut scratch.root_out0)
-            };
-            Self::best_response(
+            let (own, opp) = if vp == 1 { (&w1, &w0) } else { (&w0, &w1) };
+            let len = own.len();
+            Self::br_and_ev(
                 &root,
                 vp,
                 opp,
-                pot,
-                &payoff,
-                rake,
-                cap,
-                vp,
-                0.0,
+                &EvalGame { rp: 0.0, ..game },
                 &mut scratch.frames,
                 &mut scratch.term,
-                out_buf,
+                &mut scratch.br[..len],
+                &mut scratch.ev[..len],
+                None,
             );
-            let val = ow.iter().zip(out_buf.iter()).map(|(w, v)| w * v).sum::<f64>() / norm;
+            let val = own.iter().zip(&scratch.br).map(|(w, v)| w * v).sum::<f64>() / norm;
             let cur = if vp == 1 { ev1 } else { ev0 };
             Some((100.0 * (val - cur) / pot).max(0.0))
         } else {
@@ -1429,18 +1522,11 @@ impl RiverDCFRSolver {
             rake,
             cap,
         );
-        let evs = Self::root_evs(
-            &root,
-            &w0,
-            &w1,
-            pot,
-            &payoff,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch,
-        );
+        let opp_w = if acting == 0 { &w1 } else { &w0 };
+        let mut opp_cm = vec![0.0; root.hands];
+        let TermScratch { card_sum, nz, .. } = &mut scratch.term;
+        payoff.compat_mul_into(acting, opp_w, &mut opp_cm, card_sum, nz);
+        let evs = root_action_evs(&root_ev, &opp_cm);
         let acting_weights = if acting == 0 { w0 } else { w1 };
         let result = RiverSolveResult {
             acting_player: acting,
@@ -1470,8 +1556,13 @@ impl RiverDCFRSolver {
         };
         Ok((result, tree))
     }
+    /// DCFR discount factors of iteration `t` (1-based).
+    fn discount(&self, t: usize) -> flat::Discount {
+        let c = &self.config;
+        flat::Discount::at(t, c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma)
+    }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    fn build(
         &self,
         p: usize,
         c0: f64,
@@ -1633,7 +1724,7 @@ impl RiverDCFRSolver {
             }
         }
         let a = node.actions.len();
-        node.regret = vec![0.0; node.hands * a];
+        // Regrets live in the flat engine; the node only carries the exported strategy sums.
         node.strategy_sum = vec![0.0; node.hands * a];
         if p == vp {
             node.model = model_strategy(&node.actions, bias, unopened);
@@ -1644,6 +1735,7 @@ impl RiverDCFRSolver {
         node
     }
     #[inline]
+    #[cfg(test)]
     pub(crate) fn current_into(
         n: &Node,
         rnr_p: f64,
@@ -1743,18 +1835,7 @@ impl RiverDCFRSolver {
         out: &mut [f64],
     ) {
         if n.kind == 1 {
-            let mult = if n.player == target {
-                -if target == 0 { n.c0 } else { n.c1 }
-            } else {
-                let called = pot + 2.0 * n.c0.min(n.c1);
-                let r = if rake > 0.0 {
-                    (called * rake).min(if cap > 0.0 { cap } else { called })
-                } else {
-                    0.0
-                };
-                let lost = if target == 0 { n.c1 } else { n.c0 };
-                pot + lost - r
-            };
+            let mult = n.fold_payoff(target, pot, rake, cap);
             if mult == 0.0 {
                 out.fill(0.0);
                 return;
@@ -1765,18 +1846,13 @@ impl RiverDCFRSolver {
             }
             return;
         }
-        let c = n.c0.min(n.c1);
-        let total = pot + 2.0 * c;
-        let r = if rake > 0.0 {
-            (total * rake).min(if cap > 0.0 { cap } else { total })
-        } else {
-            0.0
-        };
-        let half = 0.5 * (pot - r);
-        payoff.showdown_into(target, opp, half, half + c, out, term);
+        let (half, half_plus_c) = n.showdown_payoff(pot, rake, cap);
+        payoff.showdown_into(target, opp, half, half_plus_c, out, term);
     }
+    /// Recursive `f64` DCFR+ traversal: the reference the flat `f32` engine is tested against.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn traverse(
+    fn traverse(
         n: &mut Node,
         upd: usize,
         r0: &[f64],
@@ -2002,321 +2078,107 @@ impl RiverDCFRSolver {
             }
         }
     }
+    /// Best response (`br`) and average-strategy value (`ev`) of `target` in one pass: both need
+    /// exactly the same opponent reaches and terminal values and differ only in how `target`'s own
+    /// nodes combine their children. `root_ev`, if given, receives the per-action values
+    /// (action-major) at `n`, which must be a decision node of `target`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn eval(
+    fn br_and_ev(
         n: &Node,
         target: usize,
         opp: &[f64],
-        pot: f64,
-        payoff: &PayoffEngine,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
-        frames: &mut [DepthFrame],
+        g: &EvalGame,
+        frames: &mut [EvalFrame],
         term: &mut TermScratch,
-        out: &mut [f64],
+        br: &mut [f64],
+        ev: &mut [f64],
+        mut root_ev: Option<&mut [f64]>,
     ) {
+        let EvalGame {
+            pot,
+            payoff,
+            rake,
+            cap,
+            vp,
+            rp,
+        } = *g;
         if n.kind != 0 {
-            Self::terminal_into(n, target, opp, pot, payoff, rake, cap, term, out);
+            Self::terminal_into(n, target, opp, pot, payoff, rake, cap, term, br);
+            ev.copy_from_slice(br);
             return;
         }
         let (frame, rest) = frames.split_first_mut().unwrap();
-        let a = n.children.len();
+        let EvalFrame {
+            avg,
+            sums,
+            reach,
+            br: cbr,
+            ev: cev,
+            best,
+        } = frame;
         let h = n.hands;
-        Self::average_into(n, rp, vp, &mut frame.c, &mut frame.sums);
-        let out_len = out.len();
-        if n.player == target {
-            out.fill(0.0);
-            for j in 0..a {
-                let child_out = &mut frame.child_out[..out_len];
-                Self::eval(
-                    &n.children[j],
-                    target,
-                    opp,
-                    pot,
-                    payoff,
-                    rake,
-                    cap,
-                    vp,
-                    rp,
-                    rest,
-                    term,
-                    child_out,
-                );
-                let avg_j = &frame.c[j * h..(j + 1) * h];
-                for ((dst, &aj), &v) in out.iter_mut().zip(avg_j).zip(child_out.iter()) {
-                    *dst += aj * v;
+        let len = br.len();
+        let (cbr, cev) = (&mut cbr[..len], &mut cev[..len]);
+        Self::average_into(n, rp, vp, avg, sums);
+        if n.player != target {
+            br.fill(0.0);
+            ev.fill(0.0);
+            for (child, avg_j) in n.children.iter().zip(avg.chunks_exact(h)) {
+                let cr = &mut reach[..h];
+                if child_reach(opp, avg_j, cr) {
+                    Self::br_and_ev(child, target, cr, g, rest, term, cbr, cev, None);
+                    add_into(br, cbr);
+                    add_into(ev, cev);
                 }
             }
-        } else {
-            out.fill(0.0);
-            for j in 0..a {
-                let avg_j = &frame.c[j * h..(j + 1) * h];
-                let cr = &mut frame.child_reach[..h];
-                let mut any_nz = false;
-                for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                    let v = ri * aji;
-                    *dst = v;
-                    if v != 0.0 {
-                        any_nz = true;
-                    }
-                }
-                if !any_nz {
-                    continue;
-                }
-                let child_out = &mut frame.child_out[..out_len];
-                Self::eval(
-                    &n.children[j],
-                    target,
-                    cr,
-                    pot,
-                    payoff,
-                    rake,
-                    cap,
-                    vp,
-                    rp,
-                    rest,
-                    term,
-                    child_out,
-                );
-                for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                    *dst += v;
-                }
-            }
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn best_response(
-        n: &Node,
-        br: usize,
-        opp: &[f64],
-        pot: f64,
-        payoff: &PayoffEngine,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
-        frames: &mut [DepthFrame],
-        term: &mut TermScratch,
-        out: &mut [f64],
-    ) {
-        if n.kind != 0 {
-            Self::terminal_into(n, br, opp, pot, payoff, rake, cap, term, out);
             return;
         }
-        let (frame, rest) = frames.split_first_mut().unwrap();
-        let a = n.children.len();
-        let h = n.hands;
-        let out_len = out.len();
-        if n.player == br {
-            let model_opt = if rp > 0.0 && br == vp {
-                n.model.as_deref()
-            } else {
-                None
-            };
-            if let Some(m) = model_opt {
-                for j in 0..a {
-                    let val_j = &mut frame.action_vals[j * out_len..(j + 1) * out_len];
-                    Self::best_response(
-                        &n.children[j],
-                        br,
-                        opp,
-                        pot,
-                        payoff,
-                        rake,
-                        cap,
-                        vp,
-                        rp,
-                        rest,
-                        term,
-                        val_j,
-                    );
-                }
-                let one_m = 1.0 - rp;
-                for i in 0..out_len {
-                    let mut best = f64::NEG_INFINITY;
-                    let mut model_ev = 0.0;
-                    for j in 0..a {
-                        let v = frame.action_vals[j * out_len + i];
-                        if v > best {
-                            best = v;
-                        }
-                        model_ev += m[j] * v;
-                    }
-                    out[i] = one_m * best + rp * model_ev;
-                }
-            } else {
-                Self::best_response(
-                    &n.children[0],
-                    br,
-                    opp,
-                    pot,
-                    payoff,
-                    rake,
-                    cap,
-                    vp,
-                    rp,
-                    rest,
-                    term,
-                    out,
-                );
-                for child in &n.children[1..a] {
-                    let child_out = &mut frame.child_out[..out_len];
-                    Self::best_response(
-                        child,
-                        br,
-                        opp,
-                        pot,
-                        payoff,
-                        rake,
-                        cap,
-                        vp,
-                        rp,
-                        rest,
-                        term,
-                        child_out,
-                    );
-                    for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                        if v > *dst {
-                            *dst = v;
-                        }
-                    }
-                }
-            }
-        } else {
-            Self::average_into(n, rp, vp, &mut frame.c, &mut frame.sums);
-            out.fill(0.0);
-            for j in 0..a {
-                let avg_j = &frame.c[j * h..(j + 1) * h];
-                let cr = &mut frame.child_reach[..h];
-                let mut any_nz = false;
-                for ((dst, &ri), &aji) in cr.iter_mut().zip(opp).zip(avg_j) {
-                    let v = ri * aji;
-                    *dst = v;
-                    if v != 0.0 {
-                        any_nz = true;
-                    }
-                }
-                if !any_nz {
-                    continue;
-                }
-                let child_out = &mut frame.child_out[..out_len];
-                Self::best_response(
-                    &n.children[j],
-                    br,
-                    cr,
-                    pot,
-                    payoff,
-                    rake,
-                    cap,
-                    vp,
-                    rp,
-                    rest,
-                    term,
-                    child_out,
-                );
-                for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                    *dst += v;
-                }
+        let mut own = OwnNode {
+            best: &mut best[..len],
+            model: n.model.as_deref().filter(|_| rp > 0.0 && target == vp),
+            rp,
+        };
+        own.start(br, ev);
+        for (j, (child, avg_j)) in n.children.iter().zip(avg.chunks_exact(h)).enumerate() {
+            Self::br_and_ev(child, target, opp, g, rest, term, cbr, cev, None);
+            own.add(j, avg_j, cbr, cev, br, ev);
+            if let Some(out) = root_ev.as_deref_mut() {
+                out[j * h..(j + 1) * h].copy_from_slice(cev);
             }
         }
+        own.finish(br);
     }
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluate the average strategy: `(br0, br1, ev0, ev1)` per unit of `norm`, plus the
+    /// acting player's per-action root values (action-major) in `root_ev`.
     fn exploitability(
         n: &Node,
-        w0: &[f64],
-        w1: &[f64],
-        pot: f64,
-        payoff: &PayoffEngine,
+        w: [&[f64]; 2],
+        g: &EvalGame,
         norm: f64,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
         scratch: &mut Scratch,
+        root_ev: &mut [f64],
     ) -> (f64, f64, f64, f64) {
-        Self::best_response(
-            n,
-            0,
-            w1,
-            pot,
-            payoff,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.root_out0,
-        );
-        let br0 = w0
-            .iter()
-            .zip(&scratch.root_out0)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::best_response(
-            n,
-            1,
-            w0,
-            pot,
-            payoff,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.root_out1,
-        );
-        let br1 = w1
-            .iter()
-            .zip(&scratch.root_out1)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::eval(
-            n,
-            0,
-            w1,
-            pot,
-            payoff,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.root_out0,
-        );
-        let e0 = w0
-            .iter()
-            .zip(&scratch.root_out0)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        Self::eval(
-            n,
-            1,
-            w0,
-            pot,
-            payoff,
-            rake,
-            cap,
-            vp,
-            rp,
-            &mut scratch.frames,
-            &mut scratch.term,
-            &mut scratch.root_out1,
-        );
-        let e1 = w1
-            .iter()
-            .zip(&scratch.root_out1)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / norm;
-        (br0, br1, e0, e1)
+        let mut br = [0.0; 2];
+        let mut ev = [0.0; 2];
+        for t in 0..2 {
+            let len = w[t].len();
+            let (b, e) = (&mut scratch.br[..len], &mut scratch.ev[..len]);
+            let capture = (n.player == t).then_some(&mut *root_ev);
+            Self::br_and_ev(
+                n,
+                t,
+                w[1 - t],
+                g,
+                &mut scratch.frames,
+                &mut scratch.term,
+                b,
+                e,
+                capture,
+            );
+            let dot = |v: &[f64]| w[t].iter().zip(v).map(|(a, b)| a * b).sum::<f64>() / norm;
+            (br[t], ev[t]) = (dot(b), dot(e));
+        }
+        (br[0], br[1], ev[0], ev[1])
     }
     pub(crate) fn avg_strategy(&self, n: &Node, vp: usize, rp: f64) -> Vec<Vec<f64>> {
         let a = n.actions.len().max(1);
@@ -2333,60 +2195,24 @@ impl RiverDCFRSolver {
         }
         rows
     }
-    #[allow(clippy::too_many_arguments)]
-    fn root_evs(
-        n: &Node,
-        w0: &[f64],
-        w1: &[f64],
-        pot: f64,
-        payoff: &PayoffEngine,
-        rake: f64,
-        cap: f64,
-        vp: usize,
-        rp: f64,
-        scratch: &mut Scratch,
-    ) -> Vec<Vec<f64>> {
-        let acting = n.player;
-        let opp_w = if acting == 0 { w1 } else { w0 };
-        let mut opp_cm = vec![0.0; n.hands];
-        payoff.compat_mul_into(
-            acting,
-            opp_w,
-            &mut opp_cm,
-            &mut scratch.term.card_sum,
-            &mut scratch.term.nz,
-        );
-        let mut out = vec![vec![0.0; n.children.len()]; n.hands];
-        let buf = if acting == 0 {
-            &mut scratch.root_out0
-        } else {
-            &mut scratch.root_out1
-        };
-        for j in 0..n.children.len() {
-            Self::eval(
-                &n.children[j],
-                acting,
-                opp_w,
-                pot,
-                payoff,
-                rake,
-                cap,
-                vp,
-                rp,
-                &mut scratch.frames,
-                &mut scratch.term,
-                buf,
-            );
-            for i in 0..n.hands {
-                out[i][j] = if opp_cm[i] > 1e-15 {
-                    buf[i] / opp_cm[i]
-                } else {
-                    0.0
-                };
-            }
-        }
-        out
-    }
+}
+
+/// Per-hand root action EVs: action-major counterfactual values divided by the compatible
+/// opponent weight of each hand.
+pub(crate) fn root_action_evs(root_ev: &[f64], opp_cm: &[f64]) -> Vec<Vec<f64>> {
+    let h = opp_cm.len();
+    opp_cm
+        .iter()
+        .enumerate()
+        .map(|(i, &cm)| {
+            root_ev
+                .iter()
+                .skip(i)
+                .step_by(h)
+                .map(|&v| if cm > 1e-15 { v / cm } else { 0.0 })
+                .collect()
+        })
+        .collect()
 }
 
 /// Remove the residue CFR leaves on actions that are dominated against *every* opponent
@@ -2541,7 +2367,11 @@ pub(crate) fn purify_dominated_root(
                         }
                     }
                     (CompatKernel::Dense { mat, mat_t }, _) => {
-                        let crow = if acting == 0 { mat.row(i) } else { mat_t.row(i) };
+                        let crow = if acting == 0 {
+                            mat.row(i)
+                        } else {
+                            mat_t.row(i)
+                        };
                         for (&cv, &wv) in crow.iter().zip(wrow).take(m) {
                             if cv == 0.0 {
                                 continue;
@@ -2635,49 +2465,63 @@ pub(crate) fn prepare_range_items(
     must: Option<Combo>,
     board: Option<&[Card]>,
 ) -> Vec<(Combo, f64)> {
-    // A zero cap would underflow `max - 1` below; one combo per side is the smallest solvable range.
+    // One combo per side is the smallest solvable range.
     let max = max.max(1);
-    let mut items: Vec<_> = hr
-        .weights
-        .iter()
-        .filter(|(c, w)| {
-            **w > 0.0 && w.is_finite() && !dead.contains(&c.0) && !dead.contains(&c.1)
-        })
-        .map(|(c, w)| (*c, *w))
-        .collect();
+    let dead = dead.iter().fold(0u64, |m, &c| m | (1 << c));
+    let alive = |c: Combo| dead & ((1 << c.0) | (1 << c.1)) == 0;
+    let mut items: Vec<(Combo, f64)> = Vec::with_capacity(hr.weights.len() + 1);
+    items.extend(
+        hr.weights
+            .iter()
+            .filter(|(c, w)| **w > 0.0 && w.is_finite() && alive(**c))
+            .map(|(c, w)| (*c, *w)),
+    );
     if items.len() <= max {
         items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if let Some(c) = must {
             let c = canonical_combo(c.0, c.1);
-            if !dead.contains(&c.0) && !dead.contains(&c.1) && !items.iter().any(|x| x.0 == c) {
+            if alive(c) && !items.iter().any(|x| x.0 == c) {
                 items.push((c, *hr.weights.get(&c).unwrap_or(&0.25)))
             }
         }
         return items;
     }
-    items.sort_by_cached_key(|(c, _)| {
-        let strength = if let Some(b) = board {
-            let mut cards = [0u8; 7];
-            cards[0] = c.0;
-            cards[1] = c.1;
-            let len = 2 + b.len().min(5);
-            cards[2..len].copy_from_slice(&b[..len - 2]);
-            evaluate_hand(&cards[..len])
-        } else {
-            u32::from(c.0 >> 2 == c.1 >> 2)
-        };
-        (strength, c.1 >> 2, c.0 >> 2, *c)
-    });
+    // Ascending (strength, second rank, first rank, combo), packed into one integer key with the
+    // item index in the low bits.
+    let mut cards = [0u8; 7];
+    let len = 2 + board.map_or(0, |b| b.len().min(5));
+    if let Some(b) = board {
+        cards[2..len].copy_from_slice(&b[..len - 2]);
+    }
+    let mut order: Vec<u64> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(c, _))| {
+            let strength = if board.is_some() {
+                (cards[0], cards[1]) = c;
+                evaluate_hand(&cards[..len])
+            } else {
+                u32::from(c.0 >> 2 == c.1 >> 2)
+            };
+            let tie = (u64::from(c.1 >> 2) << 16)
+                | (u64::from(c.0 >> 2) << 12)
+                | (u64::from(c.0) << 6)
+                | u64::from(c.1);
+            (u64::from(strength) << 32) | (tie << 12) | i as u64
+        })
+        .collect();
+    order.sort_unstable();
+    let items: Vec<_> = order.iter().map(|k| items[(k & 0xfff) as usize]).collect();
     let m = items.len();
     let scale = m as f64 / max as f64;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(max);
     for i in 0..max {
         let ix = (((i as f64 + 0.5) * m as f64 / max as f64) as usize).min(m - 1);
         out.push((items[ix].0, items[ix].1 * scale))
     }
     if let Some(c) = must {
         let c = canonical_combo(c.0, c.1);
-        if !dead.contains(&c.0) && !dead.contains(&c.1) && !out.iter().any(|x| x.0 == c) {
+        if alive(c) && !out.iter().any(|x| x.0 == c) {
             if let Some(i) = items.iter().position(|x| x.0 == c) {
                 let slot = (i * max / m).min(max - 1);
                 out[slot] = (c, *hr.weights.get(&c).unwrap_or(&0.5) * scale)
@@ -2943,5 +2787,229 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs `iters` iterations on the recursive `f64` reference and on the flat engine and returns
+    /// both trees with exported strategy sums.
+    #[allow(clippy::too_many_arguments)]
+    fn run_both(
+        s: &RiverDCFRSolver,
+        payoff: &PayoffEngine,
+        w: [&[f64]; 2],
+        (acting, c0, c1, raises): (usize, f64, f64, usize),
+        (rake, cap): (f64, f64),
+        (rp, bias): (f64, Option<&std::collections::BTreeMap<String, f64>>),
+        iters: usize,
+        portable: bool,
+    ) -> [Node; 2] {
+        let vp = 1 - acting;
+        let mut modeled = 0;
+        let (pot, stack) = (20.0, 70.0);
+        let root = s.build(
+            acting,
+            c0,
+            c1,
+            pot,
+            stack,
+            0,
+            raises,
+            payoff.n0,
+            payoff.n1,
+            vp,
+            bias,
+            bias,
+            &mut modeled,
+        );
+        assert_eq!(rp > 0.0, modeled > 0);
+        let mut flat =
+            flat::FlatDcfr::new(&root, payoff, w[0], w[1], pot, rake, cap, vp, rp).unwrap();
+        if portable {
+            flat.force_portable();
+        }
+        let mut exported = root.clone();
+        let mut reference = root;
+        fn alloc(n: &mut Node) {
+            n.regret = vec![0.0; n.strategy_sum.len()];
+            n.children.iter_mut().for_each(alloc);
+        }
+        alloc(&mut reference);
+        let (d, a) = reference.max_depth_and_actions();
+        let h = payoff.n0.max(payoff.n1);
+        let mut frames: Vec<_> = (0..d).map(|_| DepthFrame::new(h, a)).collect();
+        let mut term = TermScratch::new(h);
+        for t in 1..=iters {
+            let disc = s.discount(t);
+            flat.iterate(disc);
+            for u in 0..2 {
+                let mut out = vec![0.0; w[u].len()];
+                RiverDCFRSolver::traverse(
+                    &mut reference,
+                    u,
+                    w[0],
+                    w[1],
+                    pot,
+                    payoff,
+                    f64::from(disc.pos),
+                    f64::from(disc.neg),
+                    f64::from(disc.sd),
+                    rake,
+                    cap,
+                    vp,
+                    rp,
+                    &mut frames,
+                    &mut term,
+                    &mut out,
+                );
+            }
+        }
+        flat.export(&mut exported);
+        [reference, exported]
+    }
+
+    fn assert_sums_close(a: &Node, b: &Node, tol: f64, what: &str) {
+        let scale = a.strategy_sum.iter().fold(1e-3f64, |m, x| m.max(x.abs()));
+        for (x, y) in a.strategy_sum.iter().zip(&b.strategy_sum) {
+            assert!(
+                (x - y).abs() <= tol * scale,
+                "{what}: {x} vs {y} (scale {scale})"
+            );
+        }
+        for (x, y) in a.children.iter().zip(&b.children) {
+            assert_sums_close(x, y, tol, what);
+        }
+    }
+
+    /// The flat `f32` engine must follow the `f64` reference on every kernel: rank sweep, dense
+    /// win matrix, card-removal / all-ones / arbitrary compat, RNR mixing, negative-regret
+    /// discounting, wide nodes, AVX2 and portable.
+    #[test]
+    fn flat_engine_matches_f64_reference() {
+        let board = ["As", "Kd", "7c", "2s", "9h"].map(|s| card_from_str(s).unwrap());
+        let live: Vec<Combo> = poketext_core::cards::ALL_COMBOS
+            .iter()
+            .copied()
+            .filter(|c| !board.contains(&c.0) && !board.contains(&c.1))
+            .collect();
+        let pick = |n: usize, step: usize| -> Vec<Combo> {
+            (0..n).map(|i| live[(i * step + 3) % live.len()]).collect()
+        };
+        let ranks = |cs: &[Combo]| -> Vec<u32> {
+            cs.iter()
+                .map(|c| {
+                    evaluate_hand(&[c.0, c.1, board[0], board[1], board[2], board[3], board[4]])
+                })
+                .collect()
+        };
+        let weight =
+            |n: usize| -> Vec<f64> { (0..n).map(|i| 0.1 + (i % 7) as f64 / 7.0).collect() };
+        let river = |o: &[Combo], i: &[Combo]| {
+            PayoffEngine::from_river_ranks(o, i, &ranks(o), &ranks(i)).unwrap()
+        };
+        let mut games = Vec::new();
+        for (n0, n1) in [(130, 97), (70, 9), (1, 81), (61, 40), (3, 2)] {
+            let (o, i) = (pick(n0, 17), pick(n1, 29));
+            games.push((format!("river {n0}x{n1}"), river(&o, &i)));
+        }
+        let (o, i) = (pick(83, 17), pick(75, 29));
+        let (compat, win) = native::flop_expected_matrices(&board[..3], &o, &i, 60, 1).unwrap();
+        let mut odd = compat.clone();
+        odd.data.iter_mut().step_by(5).for_each(|x| *x *= 0.5);
+        let ones = Matrix {
+            data: vec![1.0; compat.data.len()],
+            ..compat.clone()
+        };
+        for (name, c) in [("blocker", compat), ("dense", odd), ("ones", ones)] {
+            let payoff = PayoffEngine::from_matrices(&o, &i, c, win.clone());
+            games.push((format!("matrices {name}"), payoff));
+        }
+        let bias = [
+            ("fold", 0.6),
+            ("call", 0.3),
+            ("raise", 0.1),
+            ("bet", 0.3),
+            ("check", 0.7),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let base = RiverSolverConfig::default();
+        let wide = RiverSolverConfig {
+            bet_sizes_pot: vec![0.2, 0.33, 0.5, 0.66, 0.8, 1.0, 1.25, 1.5],
+            raise_sizes_pot: vec![0.7, 1.0, 1.3],
+            dcfr_beta: 0.5,
+            ..base.clone()
+        };
+        for (name, payoff) in &games {
+            let (w0, w1) = (weight(payoff.n0), weight(payoff.n1));
+            for (config, spot, rake, rnr) in [
+                (&base, (0, 0.0, 0.0, 0), (0.0, 0.0), (0.0, None)),
+                (&base, (1, 10.0, 0.0, 1), (0.05, 2.0), (0.0, None)),
+                (&base, (0, 0.0, 0.0, 0), (0.05, 0.0), (0.4, Some(&bias))),
+                (&wide, (0, 0.0, 0.0, 0), (0.0, 0.0), (0.0, None)),
+                (&wide, (1, 0.0, 0.0, 0), (0.0, 0.0), (0.4, Some(&bias))),
+            ] {
+                let s = RiverDCFRSolver::new(config.clone());
+                for portable in [false, true] {
+                    let [a, b] = run_both(&s, payoff, [&w0, &w1], spot, rake, rnr, 4, portable);
+                    let what = format!("{name} {spot:?} rnr {} portable {portable}", rnr.0);
+                    assert_sums_close(&a, &b, 2e-3, &what);
+                }
+            }
+        }
+    }
+
+    /// Rounding must not change what the solver converges to.
+    #[test]
+    fn flat_engine_converges_like_f64_reference() {
+        let board = ["Qs", "8d", "4c", "2h", "Jh"].map(|s| card_from_str(s).unwrap());
+        let dead = board.into_iter().collect();
+        let o = prepare_range_items(&HandRange::uniform(board), &dead, 150, None, Some(&board));
+        let split = |v: Vec<(Combo, f64)>| -> (Vec<Combo>, Vec<f64>) { v.into_iter().unzip() };
+        let (oc, w0) = split(o);
+        let ip = HandRange::from_notation("22+,A2s+,K8s+,Q9s+,ATo+,KTo+", board).unwrap();
+        let (ic, w1) = split(prepare_range_items(&ip, &dead, 110, None, Some(&board)));
+        let ranks = |cs: &[Combo]| -> Vec<u32> {
+            cs.iter()
+                .map(|c| {
+                    evaluate_hand(&[c.0, c.1, board[0], board[1], board[2], board[3], board[4]])
+                })
+                .collect()
+        };
+        let payoff = PayoffEngine::from_river_ranks(&oc, &ic, &ranks(&oc), &ranks(&ic)).unwrap();
+        let s = RiverDCFRSolver::new(RiverSolverConfig::default());
+        let w = [w0.as_slice(), w1.as_slice()];
+        let trees = run_both(
+            &s,
+            &payoff,
+            w,
+            (0, 0.0, 0.0, 0),
+            (0.05, 3.0),
+            (0.0, None),
+            250,
+            false,
+        );
+        let mut scratch = Scratch::new(oc.len(), ic.len(), 8, 8);
+        let mut cm = vec![0.0; oc.len()];
+        payoff.compat_mul_into(0, &w1, &mut cm, &mut [0.0; 52], &mut Vec::new());
+        let norm: f64 = w0.iter().zip(&cm).map(|(a, b)| a * b).sum();
+        let game = EvalGame {
+            pot: 20.0,
+            payoff: &payoff,
+            rake: 0.05,
+            cap: 3.0,
+            vp: 1,
+            rp: 0.0,
+        };
+        let mut root_ev = vec![0.0; oc.len() * 8];
+        let [r, f] = trees.map(|t| {
+            RiverDCFRSolver::exploitability(&t, w, &game, norm, &mut scratch, &mut root_ev)
+        });
+        assert!(
+            (r.2 - f.2).abs() < 2e-3 && (r.3 - f.3).abs() < 2e-3,
+            "{r:?} vs {f:?}"
+        );
+        let gap = |x: (f64, f64, f64, f64)| 0.5 * (x.0 - x.2 + x.1 - x.3);
+        assert!(gap(r) > 0.0 && gap(f) > 0.0);
+        assert!((gap(r) - gap(f)).abs() < 2e-3, "{} vs {}", gap(r), gap(f));
     }
 }
