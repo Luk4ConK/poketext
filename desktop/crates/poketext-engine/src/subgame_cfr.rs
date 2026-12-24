@@ -138,23 +138,23 @@ impl SolvedTree {
 }
 
 #[derive(Clone)]
-struct Node {
-    kind: u8,
-    player: usize,
-    c0: f64,
-    c1: f64,
-    actions: Vec<(String, f64)>,
-    children: Vec<Node>,
+pub(crate) struct Node {
+    pub(crate) kind: u8,
+    pub(crate) player: usize,
+    pub(crate) c0: f64,
+    pub(crate) c1: f64,
+    pub(crate) actions: Vec<(String, f64)>,
+    pub(crate) children: Vec<Node>,
     /// Action-major `[j * hands + i]` so inner loops over hands `i` are unit-stride SIMD.
-    regret: Vec<f64>,
+    pub(crate) regret: Vec<f64>,
     /// Action-major `[j * hands + i]`.
-    strategy_sum: Vec<f64>,
+    pub(crate) strategy_sum: Vec<f64>,
     /// Per-action RNR model distribution of length `actions.len()` (identical across hands).
-    model: Option<Vec<f64>>,
-    hands: usize,
+    pub(crate) model: Option<Vec<f64>>,
+    pub(crate) hands: usize,
 }
 impl Node {
-    fn decision(player: usize, c0: f64, c1: f64, hands: usize) -> Self {
+    pub(crate) fn decision(player: usize, c0: f64, c1: f64, hands: usize) -> Self {
         Self {
             kind: 0,
             player,
@@ -168,7 +168,7 @@ impl Node {
             hands,
         }
     }
-    fn terminal(kind: u8, player: usize, c0: f64, c1: f64) -> Self {
+    pub(crate) fn terminal(kind: u8, player: usize, c0: f64, c1: f64) -> Self {
         Self {
             kind,
             player,
@@ -182,7 +182,7 @@ impl Node {
             hands: 0,
         }
     }
-    fn max_depth_and_actions(&self) -> (usize, usize) {
+    pub(crate) fn max_depth_and_actions(&self) -> (usize, usize) {
         if self.kind != 0 {
             return (0, 0);
         }
@@ -201,7 +201,7 @@ impl Node {
 /// skipping exact-zero entries in `v` and accumulating 4 non-zero rows per pass over `out`
 /// to cut L1 load/store traffic by 4x while enabling full SIMD auto-vectorization.
 #[inline]
-fn saxpy_mat_into(m: &Matrix, v: &[f64], out: &mut [f64], nz_buf: &mut Vec<(usize, f64)>) {
+pub(crate) fn saxpy_mat_into(m: &Matrix, v: &[f64], out: &mut [f64], nz_buf: &mut Vec<(usize, f64)>) {
     let cols = m.cols;
     debug_assert_eq!(v.len(), m.rows);
     debug_assert_eq!(out.len(), cols);
@@ -280,24 +280,26 @@ enum WinKernel {
     Dense { win: Matrix, win_t: Matrix },
 }
 
-struct PayoffEngine {
-    n0: usize,
-    n1: usize,
+pub(crate) struct PayoffEngine {
+    pub(crate) n0: usize,
+    pub(crate) n1: usize,
     compat: CompatKernel,
     win: WinKernel,
+    oop_blocked: Vec<u16>,
+    ip_blocked: Vec<u16>,
 }
 
 /// Per-depth reusable scratch buffers so DCFR+ iterations perform zero heap allocations.
-struct DepthFrame {
-    c: Vec<f64>,
-    eff: Vec<f64>,
-    sums: Vec<f64>,
-    child_reach: Vec<f64>,
-    action_vals: Vec<f64>,
-    child_out: Vec<f64>,
+pub(crate) struct DepthFrame {
+    pub(crate) c: Vec<f64>,
+    pub(crate) eff: Vec<f64>,
+    pub(crate) sums: Vec<f64>,
+    pub(crate) child_reach: Vec<f64>,
+    pub(crate) action_vals: Vec<f64>,
+    pub(crate) child_out: Vec<f64>,
 }
 impl DepthFrame {
-    fn new(max_hands: usize, max_actions: usize) -> Self {
+    pub(crate) fn new(max_hands: usize, max_actions: usize) -> Self {
         Self {
             c: vec![0.0; max_hands * max_actions],
             eff: vec![0.0; max_hands * max_actions],
@@ -309,15 +311,15 @@ impl DepthFrame {
     }
 }
 
-struct TermScratch {
-    cm: Vec<f64>,
-    win: Vec<f64>,
-    nz: Vec<(usize, f64)>,
-    card_sum: [f64; 52],
-    card_sum2: [f64; 52],
+pub(crate) struct TermScratch {
+    pub(crate) cm: Vec<f64>,
+    pub(crate) win: Vec<f64>,
+    pub(crate) nz: Vec<(usize, f64)>,
+    pub(crate) card_sum: [f64; 52],
+    pub(crate) card_sum2: [f64; 52],
 }
 impl TermScratch {
-    fn new(max_hands: usize) -> Self {
+    pub(crate) fn new(max_hands: usize) -> Self {
         Self {
             cm: vec![0.0; max_hands],
             win: vec![0.0; max_hands],
@@ -403,16 +405,47 @@ fn build_blocker_maps(oc: &[Combo], ic: &[Combo]) -> Option<BlockerMaps> {
 }
 
 impl PayoffEngine {
-    fn from_river_ranks(oc: &[Combo], ic: &[Combo], s0: &[u32], s1: &[u32]) -> Option<Self> {
+    pub(crate) fn from_river_ranks(
+        oc: &[Combo],
+        ic: &[Combo],
+        s0: &[u32],
+        s1: &[u32],
+    ) -> Option<Self> {
+        Self::from_river_ranks_masked(oc, ic, s0, s1, None)
+    }
+
+    pub(crate) fn from_river_ranks_masked(
+        oc: &[Combo],
+        ic: &[Combo],
+        s0: &[u32],
+        s1: &[u32],
+        dead_card: Option<Card>,
+    ) -> Option<Self> {
         let maps = build_blocker_maps(oc, ic)?;
-        let mut o_order: Vec<(u32, usize)> = s0.iter().copied().enumerate().map(|(i, s)| (s, i)).collect();
-        let mut i_order: Vec<(u32, usize)> = s1.iter().copied().enumerate().map(|(j, s)| (s, j)).collect();
+        let mut oop_blocked = Vec::new();
+        let mut ip_blocked = Vec::new();
+        let mut o_order: Vec<(u32, usize)> = Vec::with_capacity(oc.len());
+        for (i, (&s, &(c0, c1))) in s0.iter().zip(&maps.oop_cards).enumerate() {
+            if dead_card.is_some_and(|d| c0 == d || c1 == d) {
+                oop_blocked.push(i as u16);
+            } else {
+                o_order.push((s, i));
+            }
+        }
+        let mut i_order: Vec<(u32, usize)> = Vec::with_capacity(ic.len());
+        for (j, (&s, &(c0, c1))) in s1.iter().zip(&maps.ip_cards).enumerate() {
+            if dead_card.is_some_and(|d| c0 == d || c1 == d) {
+                ip_blocked.push(j as u16);
+            } else {
+                i_order.push((s, j));
+            }
+        }
         o_order.sort_unstable();
         i_order.sort_unstable();
 
-        let mut groups = Vec::with_capacity(oc.len().min(ic.len()) + 1);
-        let mut oop_entries = Vec::with_capacity(oc.len());
-        let mut ip_entries = Vec::with_capacity(ic.len());
+        let mut groups = Vec::with_capacity(o_order.len().min(i_order.len()) + 1);
+        let mut oop_entries = Vec::with_capacity(o_order.len());
+        let mut ip_entries = Vec::with_capacity(i_order.len());
         let (mut oi, mut ii) = (0usize, 0usize);
         while oi < o_order.len() || ii < i_order.len() {
             let next_rank = match (o_order.get(oi), i_order.get(ii)) {
@@ -468,10 +501,12 @@ impl PayoffEngine {
                 oop_entries,
                 ip_entries,
             },
+            oop_blocked,
+            ip_blocked,
         })
     }
 
-    fn from_matrices(oc: &[Combo], ic: &[Combo], compat: Matrix, win: Matrix) -> Self {
+    pub(crate) fn from_matrices(oc: &[Combo], ic: &[Combo], compat: Matrix, win: Matrix) -> Self {
         let n0 = oc.len();
         let n1 = ic.len();
         let compat_kernel = if compat.data.iter().all(|&x| x == 1.0) {
@@ -519,11 +554,22 @@ impl PayoffEngine {
             n1,
             compat: compat_kernel,
             win: WinKernel::Dense { win, win_t },
+            oop_blocked: Vec::new(),
+            ip_blocked: Vec::new(),
         }
     }
 
     #[inline]
-    fn compat_mul_into(
+    pub(crate) fn blocked(&self, player: usize) -> &[u16] {
+        if player == 0 {
+            &self.oop_blocked
+        } else {
+            &self.ip_blocked
+        }
+    }
+
+    #[inline]
+    pub(crate) fn compat_mul_into(
         &self,
         target: usize,
         opp: &[f64],
@@ -570,6 +616,12 @@ impl PayoffEngine {
                     };
                     *slot = (total - card_sum[a as usize] - card_sum[b as usize] + s).max(0.0);
                 }
+                let blocked = self.blocked(target);
+                if !blocked.is_empty() {
+                    for &idx in blocked {
+                        out[idx as usize] = 0.0;
+                    }
+                }
             }
             CompatKernel::Dense { mat, mat_t } => {
                 let m = if target == 0 { mat_t } else { mat };
@@ -579,7 +631,7 @@ impl PayoffEngine {
     }
 
     #[inline]
-    fn showdown_into(
+    pub(crate) fn showdown_into(
         &self,
         target: usize,
         opp: &[f64],
@@ -651,6 +703,11 @@ impl PayoffEngine {
                             }
                         }
                     }
+                    if !self.oop_blocked.is_empty() {
+                        for &idx in &self.oop_blocked {
+                            out[idx as usize] = 0.0;
+                        }
+                    }
                 } else {
                     for g in groups {
                         for e in &ip_entries[g.ip_start as usize..g.ip_end as usize] {
@@ -701,6 +758,11 @@ impl PayoffEngine {
                                 above_card[e.c0 as usize] += w;
                                 above_card[e.c1 as usize] += w;
                             }
+                        }
+                    }
+                    if !self.ip_blocked.is_empty() {
+                        for &idx in &self.ip_blocked {
+                            out[idx as usize] = 0.0;
                         }
                     }
                 }
@@ -1166,7 +1228,7 @@ impl RiverDCFRSolver {
         Ok((result, tree))
     }
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(crate) fn build(
         &self,
         p: usize,
         c0: f64,
@@ -1339,7 +1401,7 @@ impl RiverDCFRSolver {
         node
     }
     #[inline]
-    fn current_into(
+    pub(crate) fn current_into(
         n: &Node,
         rnr_p: f64,
         vp: usize,
@@ -1389,7 +1451,7 @@ impl RiverDCFRSolver {
         false
     }
     #[inline]
-    fn average_into(n: &Node, rnr_p: f64, vp: usize, out: &mut [f64], sums: &mut [f64]) {
+    pub(crate) fn average_into(n: &Node, rnr_p: f64, vp: usize, out: &mut [f64], sums: &mut [f64]) {
         let a = n.actions.len();
         let h = n.hands;
         let sums = &mut sums[..h];
@@ -1471,7 +1533,7 @@ impl RiverDCFRSolver {
         payoff.showdown_into(target, opp, half, half + c, out, term);
     }
     #[allow(clippy::too_many_arguments)]
-    fn traverse(
+    pub(crate) fn traverse(
         n: &mut Node,
         upd: usize,
         r0: &[f64],
@@ -1698,7 +1760,7 @@ impl RiverDCFRSolver {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn eval(
+    pub(crate) fn eval(
         n: &Node,
         target: usize,
         opp: &[f64],
@@ -1782,7 +1844,7 @@ impl RiverDCFRSolver {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn best_response(
+    pub(crate) fn best_response(
         n: &Node,
         br: usize,
         opp: &[f64],
@@ -2013,7 +2075,7 @@ impl RiverDCFRSolver {
             / norm;
         (br0, br1, e0, e1)
     }
-    fn avg_strategy(&self, n: &Node, vp: usize, rp: f64) -> Vec<Vec<f64>> {
+    pub(crate) fn avg_strategy(&self, n: &Node, vp: usize, rp: f64) -> Vec<Vec<f64>> {
         let a = n.actions.len().max(1);
         let h = n.hands;
         let mut avg = vec![0.0; h * a];
@@ -2096,7 +2158,7 @@ impl RiverDCFRSolver {
 /// target can still show e.g. 0.26% calls with a dead hand. The mass moves to fold/call; one
 /// pass after the iterations, so the solve itself is unchanged.
 #[allow(clippy::too_many_arguments)]
-fn purify_dominated_root(
+pub(crate) fn purify_dominated_root(
     avg: &mut [Vec<f64>],
     actions: &[(String, f64)],
     acting: usize,
@@ -2265,7 +2327,7 @@ fn purify_dominated_root(
     }
 }
 
-fn model_strategy(
+pub(crate) fn model_strategy(
     actions: &[(String, f64)],
     facing: Option<&std::collections::BTreeMap<String, f64>>,
     unopened: Option<&std::collections::BTreeMap<String, f64>>,

@@ -4,6 +4,7 @@ use crate::{
     native,
     ranges::HandRange,
     subgame_cfr::{prepare_range_items, RiverDCFRSolver, RiverSolveResult, RiverSolverConfig},
+    turn_two_street::{TurnTwoStreetConfig, TurnTwoStreetSolver},
 };
 use parking_lot::Mutex;
 use poketext_core::cards::{Card, Combo};
@@ -22,6 +23,16 @@ pub struct PostflopDepthLimitedConfig {
     pub max_combos_per_side: usize,
     pub time_budget_ms: u64,
     pub cache_capacity: usize,
+    /// Enable the coupled 2-street Turn -> River DCFR+ subgame solver in `solve_turn`.
+    pub enable_two_street_turn: bool,
+    /// River runouts per turn chance node (`12` default stratified; `0` or `>= 44` = exact 44).
+    pub turn_river_runouts: usize,
+    /// Per-side combo cap for 2-street turn solves (clamped to `max_combos_per_side`).
+    pub turn_two_street_max_combos: usize,
+    /// River bet sizings (fraction of river pot) used on river branches of 2-street turn solves.
+    pub turn_river_bet_sizes_pot: Vec<f64>,
+    /// Max raises per river branch inside 2-street turn solves.
+    pub turn_river_max_raises: usize,
 }
 impl Default for PostflopDepthLimitedConfig {
     fn default() -> Self {
@@ -30,13 +41,18 @@ impl Default for PostflopDepthLimitedConfig {
             turn_bet_sizes_pot: vec![0.5, 1.0],
             raise_sizes_pot: vec![1.0],
             max_raises: 2,
-            flop_iterations: 120,
+            flop_iterations: 200,
             turn_iterations: 160,
             target_exploitability_pct: 0.35,
-            flop_runouts: 180,
+            flop_runouts: 240,
             max_combos_per_side: 100,
             time_budget_ms: 1200,
             cache_capacity: 256,
+            enable_two_street_turn: true,
+            turn_river_runouts: 12,
+            turn_two_street_max_combos: 50,
+            turn_river_bet_sizes_pot: vec![0.66],
+            turn_river_max_raises: 1,
         }
     }
 }
@@ -109,6 +125,32 @@ impl DepthLimitedPostflopSolver {
     ) -> anyhow::Result<RiverSolveResult> {
         if board.len() != 4 {
             anyhow::bail!("solve_turn expects 4 board cards, got {}", board.len())
+        }
+        if self.config.enable_two_street_turn {
+            let max_combos = self
+                .config
+                .turn_two_street_max_combos
+                .min(self.config.max_combos_per_side)
+                .max(1);
+            let cfg = TurnTwoStreetConfig {
+                turn_bet_sizes_pot: self.config.turn_bet_sizes_pot.clone(),
+                turn_raise_sizes_pot: self.config.raise_sizes_pot.clone(),
+                turn_max_raises: self.config.max_raises,
+                river_bet_sizes_pot: self.config.turn_river_bet_sizes_pot.clone(),
+                river_raise_sizes_pot: self.config.raise_sizes_pot.clone(),
+                river_max_raises: self.config.turn_river_max_raises,
+                river_runouts: self.config.turn_river_runouts,
+                max_combos_per_side: max_combos,
+                iterations: self.config.turn_iterations,
+                target_exploitability_pct: self.config.target_exploitability_pct,
+                check_every: 40,
+                time_budget_ms: budget.unwrap_or(self.config.time_budget_ms),
+                ..Default::default()
+            };
+            return TurnTwoStreetSolver::new(cfg).solve(
+                board, oop, ip, pot, stack, acting, c0, c1, checks, raises, must, rake, cap, rnr,
+                bias, unopened,
+            );
         }
         let dead: std::collections::HashSet<_> = board.iter().copied().collect();
         let o = prepare_range_items(
@@ -308,6 +350,13 @@ mod tests {
     use poketext_core::cards::card_from_str;
     #[test]
     fn flop_cache_and_turn() {
+        let def = PostflopDepthLimitedConfig::default();
+        assert_eq!(def.flop_iterations, 200);
+        assert_eq!(def.flop_runouts, 240);
+        assert!(def.enable_two_street_turn);
+        assert_eq!(def.turn_river_runouts, 12);
+        assert_eq!(def.turn_two_street_max_combos, 50);
+
         let cfg = PostflopDepthLimitedConfig {
             flop_iterations: 20,
             turn_iterations: 20,

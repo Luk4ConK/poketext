@@ -142,20 +142,60 @@ fn main() {
     let pf = DepthLimitedPostflopSolver::new(PostflopDepthLimitedConfig {
         turn_iterations: 120,
         flop_iterations: 80,
+        flop_runouts: 180,
         target_exploitability_pct: 0.0,
         time_budget_ms: 60_000,
         cache_capacity: 0,
+        enable_two_street_turn: false,
         ..Default::default()
     });
     let oop_t = HandRange::from_notation("22+,A2s+,K9s+,QTs+,JTs,T9s,98s,ATo+,KJo+", b4).unwrap();
     let ip_t = HandRange::from_notation("55+,A8s+,KTs+,QJs,AJo+,KQo", b4).unwrap();
-    measure("turn solve 100x100 120it", || {
+    measure("turn solve 100x100 120it (1-street)", || {
         black_box(
             pf.solve_turn(
                 &b4, &oop_t, &ip_t, 20.0, 80.0, 0, 0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0, None,
                 None, None,
             )
             .unwrap(),
+        );
+    });
+    let pf_2s_12 = DepthLimitedPostflopSolver::new(PostflopDepthLimitedConfig {
+        turn_iterations: 80,
+        target_exploitability_pct: 0.0,
+        time_budget_ms: 60_000,
+        enable_two_street_turn: true,
+        turn_river_runouts: 12,
+        turn_two_street_max_combos: 50,
+        ..Default::default()
+    });
+    measure("turn 2-street (12 runouts, 50x50, 80it)", || {
+        black_box(
+            pf_2s_12
+                .solve_turn(
+                    &b4, &oop_t, &ip_t, 20.0, 80.0, 0, 0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0, None,
+                    None, None,
+                )
+                .unwrap(),
+        );
+    });
+    let pf_2s_44 = DepthLimitedPostflopSolver::new(PostflopDepthLimitedConfig {
+        turn_iterations: 100,
+        target_exploitability_pct: 0.0,
+        time_budget_ms: 60_000,
+        enable_two_street_turn: true,
+        turn_river_runouts: 44,
+        turn_two_street_max_combos: 40,
+        ..Default::default()
+    });
+    measure("turn 2-street (exact 44 runouts, 40x40, 100it)", || {
+        black_box(
+            pf_2s_44
+                .solve_turn(
+                    &b4, &oop_t, &ip_t, 20.0, 80.0, 0, 0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0, None,
+                    None, None,
+                )
+                .unwrap(),
         );
     });
     let oop_f = HandRange::from_notation("22+,A2s+,K9s+,QTs+,JTs,T9s,98s,ATo+,KJo+", b3).unwrap();
@@ -167,6 +207,21 @@ fn main() {
                 None, None, "bench",
             )
             .unwrap(),
+        );
+    });
+    let pf_flop_default = DepthLimitedPostflopSolver::new(PostflopDepthLimitedConfig {
+        time_budget_ms: 60_000,
+        cache_capacity: 0,
+        ..Default::default()
+    });
+    measure("flop solve default (200it, 240r, no cache)", || {
+        black_box(
+            pf_flop_default
+                .solve_flop(
+                    &b3, &oop_f, &ip_f, 20.0, 80.0, 0, 0.0, 0.0, 0, 0, None, 0.0, 0.0, 0.0, None,
+                    None, None, "bench",
+                )
+                .unwrap(),
         );
     });
 
