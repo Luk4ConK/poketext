@@ -2,6 +2,7 @@ mod api;
 #[cfg(test)]
 mod e2e_tests;
 mod heavy;
+mod quick_session;
 
 use api::{ApiResponse, AppState};
 use std::path::PathBuf;

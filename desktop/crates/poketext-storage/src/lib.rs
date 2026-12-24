@@ -76,12 +76,35 @@
 //!    `recent_big_pots_lost` in memory (lazily backfilled for reopened DBs), uses
 //!    `prepare_cached`, skips unused `player_showdowns`/`player_sizing_events` queries on the
 //!    `rnr_guidance` hot path, and uses `f64::round_ties_even` in `py_round`.
+//!
+//! # Rake-Aware Priors (Track H)
+//!
+//! 5. **Rake-adjusted archetype priors & GTO baseline ([`TableRake`], [`effective_rake`])**:
+//!    A balanced GTO player tightens under rake (HU 5%/2bb engine equilibrium: BTN RFI
+//!    `82.8% -> 78.6%`, BB vs open `31/54/15 -> 37/46/16` fold/call/3-bet, fold to flop c-bet
+//!    `+0.9pp`), so comparing it against the 0%-rake `GTO_Reg` table fired RNR on 13.2% of
+//!    decisions in the 336k-hand 5%-rake Track C run. `PoketextDb` now caches the full
+//!    [`TableMeta`] (`game_type`, `rake_pct`, `rake_cap_bb`) of each table (same single cached
+//!    `tables` query as before, zero schema changes; NULL rake columns load as no rake), and
+//!    `OpponentModeler` adjusts every rational archetype (`GTO_Reg`, `TAG`, `LAG`, `Nit`; the
+//!    recreational `Loose_Passive` / `Maniac` keep their play) to the table's effective rake
+//!    `r_eff = rake_pct * (1 - exp(-rake_cap_bb / (rake_pct * 20bb)))`: preflop and unopened-bet
+//!    elasticities are fitted on the GTO engine's 0% vs 2.5%/1bb, 5%/2bb and 5%/3bb self-play,
+//!    and facing-bet continues are scaled by the raked MDF ratio `p(1 - r) / (p(1 - r) + b)`
+//!    relative to `p / (p + b)`, raised to a single fitted exponent `kappa = 1.6`.
+//!    At `rake_pct <= 0` the priors are bit-for-bit the calibrated 0%-rake tables (end-to-end
+//!    0%-rake probe output byte-identical). Additive API: [`TableMeta`],
+//!    `PoketextDb::player_table_meta`, [`TableRake`], [`effective_rake`],
+//!    `opponent::{rake_adjusted_archetypes, archetype_node_for_table, gto_baseline_for_table}`,
+//!    `OpponentModeler::{with_default_rake, profile_for_table, rnr_guidance_for_table}` and the
+//!    typed `OpponentProfile::table_rake` field. JSON outputs keep identical keys; the existing
+//!    `*_for_format` methods override only the format (rake is still read from the `tables` row).
 
 pub mod db;
 pub mod opponent;
 
-pub use db::{default_table_record, PoketextDb};
-pub use opponent::{OpponentModeler, TableFormat};
+pub use db::{default_table_record, PoketextDb, TableMeta};
+pub use opponent::{effective_rake, OpponentModeler, TableFormat, TableRake};
 
 #[cfg(test)]
 mod tests;

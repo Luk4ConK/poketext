@@ -2,7 +2,8 @@
 //! Restricted-Nash-Response (CS-RNR) gate (calibrated port of `src/poketext/modeling/opponent.py`).
 //!
 //! * Level 1: exact Dirichlet-Multinomial log-likelihood over 6 NLHE archetypes, parameterized
-//!   by [`TableFormat`] (`HeadsUp`, `SixMax`, `FullRing`).
+//!   by [`TableFormat`] (`HeadsUp`, `SixMax`, `FullRing`) and the table's rake ([`TableRake`],
+//!   see [`effective_rake`] and [`rake_adjusted_archetypes`]).
 //! * Level 2: per-node Dirichlet posteriors blending the archetype-mixture prior with an
 //!   adaptively weighted combination of cumulative and EWMA counts, paired with an anytime-valid
 //!   Wilson radius computed at the **exact Kish effective sample size** of that blended estimator,
@@ -19,8 +20,8 @@ use poketext_core::{OpponentModel, PoketextError, Result};
 use serde_json::{json, Map, Value};
 
 use crate::db::{
-    py_round, NodeCount, PlayerModelData, PoketextDb, SessionRow, SizingEvent, CANONICAL_NODES,
-    SIZING_BUCKETS,
+    py_round, NodeCount, PlayerModelData, PoketextDb, SessionRow, SizingEvent, TableMeta,
+    CANONICAL_NODES, SIZING_BUCKETS,
 };
 
 // ---------------------------------------------------------------------------
@@ -494,6 +495,234 @@ pub fn gto_baseline(node_key: &str) -> Option<Dist> {
 }
 
 // ---------------------------------------------------------------------------
+// Rake model (Track H)
+// ---------------------------------------------------------------------------
+
+/// Reference mean final pot (bb) of raked (flop-seen) 100bb cash pots used to turn a capped rake
+/// `(rake_pct, rake_cap_bb)` into an effective pot fraction (see [`effective_rake`]).
+pub const RAKE_REFERENCE_POT_BB: f64 = 20.0;
+
+/// Upper clamp on [`effective_rake`] (no real cash game rakes more than ~10% of the pot; the clamp
+/// keeps every rake-adjusted distribution valid and monotone even for corrupt table rows).
+pub const MAX_EFFECTIVE_RAKE: f64 = 0.20;
+
+/// Rake sensitivity of each archetype (`ARCHETYPE_NAMES` order): rational regulars (`GTO_Reg`,
+/// `TAG`, `LAG`, `Nit`) respond fully to the rake's incentives; the recreational archetypes
+/// (`Loose_Passive`, `Maniac`) are defined by ignoring fundamentals and keep their 0%-rake play.
+pub const ARCHETYPE_RAKE_SENSITIVITY: [(&str, f64); 6] = [
+    ("GTO_Reg", 1.0),
+    ("TAG", 1.0),
+    ("LAG", 1.0),
+    ("Nit", 1.0),
+    ("Loose_Passive", 0.0),
+    ("Maniac", 0.0),
+];
+
+/// Rake elasticities `eps` (per unit of [`effective_rake`]) of the non-fold / bet actions of
+/// each node: an action's frequency is multiplied by `exp(-eps * r_eff)` and the remaining mass
+/// goes to `fold` (or `check` on unopened nodes). Inverse-variance weighted fits on the poketext
+/// GTO engine in HU self-play vs its 0%-rake play (16 seeds x 1,500 hands per rake level,
+/// seed-level SEs) over the realistic capped rakes 2.5%/1bb, 5%/2bb and 5%/3bb (10% uncapped and
+/// unseen seeds are held out for validation; see `reports/track_h_rake_modeler.md`):
+/// * Preflop (2.5%/1bb and 5%/2bb only, where the engine's cap-agnostic preflop rake penalty and
+///   `r_eff` agree): `preflop_rfi` raise `1.20` (`1.18 +- 0.12`; an open-limp reuses the flat
+///   call `3.45`); `preflop_vs_open` call `3.45` (`3.44 +- 0.27`: a flat pays rake without winning
+///   the pot preflop) and 3-bet `-1.50` (`-1.46 +- 0.77`: "3-bet or fold" in raked games);
+///   `preflop_vs_3bet` call `1.50` (`1.50 +- 0.72`: bigger pots sit closer to the cap), 4-bet `0`.
+/// * Unopened `flop_cbet` / `turn_barrel` / `river_bet` bet `0.50` (pooled over the 3 streets:
+///   `0.50 +- 0.24`).
+const PREFLOP_RFI_RAISE_EPS: f64 = 1.20;
+const PREFLOP_FLAT_CALL_EPS: f64 = 3.45;
+const PREFLOP_3BET_EPS: f64 = -1.50;
+const PREFLOP_CALL_3BET_EPS: f64 = 1.50;
+const UNOPENED_BET_EPS: f64 = 0.50;
+
+/// Facing-bet postflop nodes defend `p(1 - r) / (p(1 - r) + b)` (raked MDF): the continue mass
+/// (call + raise) is scaled by `M(r, b)^kappa`, `M = (1 - r)(1 + b) / (1 - r + b)`, whose
+/// first-order elasticity is `kappa * b / (1 + b)`, with reference bet fractions `b` of `0.55`
+/// (flop), `0.75` (turn) and `1.0` (river). A single equilibrium amplification `kappa = 1.6`
+/// fits all three streets (WLS `kappa = 1.58 +- 0.62`; per-street `eps`: flop `0.44 +- 0.29`,
+/// turn `0.89 +- 0.51`, river `1.00 +- 0.80`).
+const FACING_BET_RAKE: [(f64, f64); 3] = [(0.55, 1.6), (0.75, 1.6), (1.0, 1.6)];
+
+/// Table rake as stored in `tables` (`rake_pct` fraction of the pot, `rake_cap_bb` in big blinds,
+/// `rake_cap_bb <= 0` = uncapped).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TableRake {
+    pub rake_pct: f64,
+    pub rake_cap_bb: f64,
+}
+
+impl TableRake {
+    /// No rake (the calibrated 0%-rake priors, bit-for-bit).
+    pub const NONE: TableRake = TableRake { rake_pct: 0.0, rake_cap_bb: 0.0 };
+
+    pub fn new(rake_pct: f64, rake_cap_bb: f64) -> Self {
+        TableRake { rake_pct, rake_cap_bb }
+    }
+
+    /// [`effective_rake`] of this table.
+    pub fn effective(&self) -> f64 {
+        effective_rake(self.rake_pct, self.rake_cap_bb)
+    }
+}
+
+/// Effective rake `r_eff`: the expected fraction of a raked pot actually taken, for pot sizes
+/// `P ~ Exponential(mean = RAKE_REFERENCE_POT_BB)`:
+///
+/// `r_eff = E[min(r P, c)] / E[P] = r * (1 - exp(-c / (r * mu)))`
+///
+/// * `0.0` whenever `rake_pct <= 0` (or non-finite), so 0%-rake tables are bit-for-bit unchanged.
+/// * Smooth and monotone non-decreasing in both `rake_pct` and `rake_cap_bb`; `-> rake_pct` as the
+///   cap grows; `rake_cap_bb <= 0` (or non-finite) means uncapped (`r_eff = rake_pct`).
+/// * `5% / 2bb -> 0.0432`, `5% / 3bb -> 0.0475`, `5% / 1bb -> 0.0316`; clamped to
+///   [`MAX_EFFECTIVE_RAKE`].
+pub fn effective_rake(rake_pct: f64, rake_cap_bb: f64) -> f64 {
+    if !rake_pct.is_finite() || rake_pct <= 0.0 {
+        return 0.0;
+    }
+    let r = rake_pct.min(1.0);
+    let r_eff = if rake_cap_bb.is_finite() && rake_cap_bb > 0.0 {
+        // r * (1 - e^{-x}) = -r * expm1(-x), accurate for large caps.
+        -r * (-(rake_cap_bb / (r * RAKE_REFERENCE_POT_BB))).exp_m1()
+    } else {
+        r
+    };
+    r_eff.clamp(0.0, MAX_EFFECTIVE_RAKE)
+}
+
+/// Raked-MDF continue multiplier `M(r, b) = (1 - r)(1 + b) / (1 - r + b)`.
+fn raked_mdf_ratio(r: f64, b: f64) -> f64 {
+    (1.0 - r) * (1.0 + b) / (1.0 - r + b)
+}
+
+/// Per-node action multipliers at effective rake `r` (index 0 = fold/check absorbs the rest).
+fn rake_multipliers(r: f64) -> [[f64; 3]; 9] {
+    let flat = (-PREFLOP_FLAT_CALL_EPS * r).exp();
+    let unopened = (-UNOPENED_BET_EPS * r).exp();
+    let facing = FACING_BET_RAKE.map(|(b, kappa)| raked_mdf_ratio(r, b).powf(kappa));
+    [
+        [1.0, flat, (-PREFLOP_RFI_RAISE_EPS * r).exp()],      // preflop_rfi
+        [1.0, flat, (-PREFLOP_3BET_EPS * r).exp()],           // preflop_vs_open
+        [1.0, (-PREFLOP_CALL_3BET_EPS * r).exp(), 1.0],       // preflop_vs_3bet
+        [1.0, unopened, 0.0],                                 // flop_cbet
+        [1.0, facing[0], facing[0]],                          // flop_vs_cbet
+        [1.0, unopened, 0.0],                                 // turn_barrel
+        [1.0, facing[1], facing[1]],                          // turn_vs_bet
+        [1.0, unopened, 0.0],                                 // river_bet
+        [1.0, facing[2], facing[2]],                          // river_vs_bet
+    ]
+}
+
+/// Numeric archetype table `[archetype][node][action]` (`ARCHETYPE_NAMES` x `CANONICAL_NODES` x
+/// `NODE_ACTIONS` order; unused third slot of 2-action nodes is `0.0`).
+pub type ArchetypeProbs = [[[f64; 3]; 9]; 6];
+
+fn apply_rake(row: &mut [f64; 3], n_actions: usize, mult: &[f64; 3]) {
+    let mut rest = 0.0;
+    for j in 1..n_actions {
+        row[j] *= mult[j];
+        rest += row[j];
+    }
+    if rest <= 1.0 {
+        row[0] = 1.0 - rest;
+    } else {
+        // Unreachable for r <= MAX_EFFECTIVE_RAKE with the shipped tables; keep a valid simplex.
+        row[0] = 0.0;
+        for v in row.iter_mut().take(n_actions) {
+            *v /= rest;
+        }
+    }
+}
+
+/// Archetype priors for `format` adjusted to effective rake `r_eff` ([`effective_rake`]).
+///
+/// At `r_eff <= 0` this is an exact copy of [`archetypes_for_format`] (bit-for-bit identical to the
+/// calibrated 0%-rake tables). Otherwise each archetype `k` responds with effective rake
+/// `ARCHETYPE_RAKE_SENSITIVITY[k] * r_eff` via the elasticities above; every row stays a valid
+/// probability distribution summing to 1.
+pub fn rake_adjusted_archetypes(format: TableFormat, r_eff: f64) -> ArchetypeProbs {
+    let mut out = *zero_rake_probs(format);
+    let r_eff = if r_eff.is_finite() { r_eff.min(MAX_EFFECTIVE_RAKE) } else { 0.0 };
+    if r_eff > 0.0 {
+        apply_rake_to_table(&mut out, r_eff);
+    }
+    out
+}
+
+/// Exact numeric copy of a `&'static` [`ArchetypeTable`], evaluated at compile time.
+const fn numeric_table(table: &ArchetypeTable) -> ArchetypeProbs {
+    let mut out: ArchetypeProbs = [[[0.0; 3]; 9]; 6];
+    let mut k = 0;
+    while k < 6 {
+        let mut i = 0;
+        while i < 9 {
+            let probs = table[k].1[i].1;
+            let mut j = 0;
+            while j < probs.len() {
+                out[k][i][j] = probs[j].1;
+                j += 1;
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+static ZERO_RAKE_HU: ArchetypeProbs = numeric_table(&ARCHETYPES_HU);
+static ZERO_RAKE_6MAX: ArchetypeProbs = numeric_table(&ARCHETYPES_6MAX);
+static ZERO_RAKE_FULL_RING: ArchetypeProbs = numeric_table(&ARCHETYPES_FULL_RING);
+
+/// The calibrated 0%-rake tables in numeric form (bit-for-bit the `ARCHETYPES_*` constants).
+fn zero_rake_probs(format: TableFormat) -> &'static ArchetypeProbs {
+    match format {
+        TableFormat::HeadsUp => &ZERO_RAKE_HU,
+        TableFormat::SixMax => &ZERO_RAKE_6MAX,
+        TableFormat::FullRing => &ZERO_RAKE_FULL_RING,
+    }
+}
+
+fn apply_rake_to_table(out: &mut ArchetypeProbs, r_eff: f64) {
+    let full = rake_multipliers(r_eff);
+    for (k, arch_rows) in out.iter_mut().enumerate() {
+        let s = ARCHETYPE_RAKE_SENSITIVITY[k].1;
+        if s <= 0.0 {
+            continue;
+        }
+        let partial;
+        let mult = if s == 1.0 {
+            &full
+        } else {
+            partial = rake_multipliers(s * r_eff);
+            &partial
+        };
+        for (i, row) in arch_rows.iter_mut().enumerate() {
+            apply_rake(row, NODE_ACTIONS[i].1.len(), &mult[i]);
+        }
+    }
+}
+
+/// `ARCHETYPES[arch][node_key]` for `format` at the given table rake.
+pub fn archetype_node_for_table(
+    format: TableFormat,
+    rake: TableRake,
+    arch: &str,
+    node_key: &str,
+) -> Option<Dist> {
+    let k = ARCHETYPE_NAMES.iter().position(|a| *a == arch)?;
+    let i = CANONICAL_NODES.iter().position(|n| *n == node_key)?;
+    let actions = node_actions(node_key)?;
+    let probs = rake_adjusted_archetypes(format, rake.effective());
+    Some(Dist(actions.iter().enumerate().map(|(j, a)| (*a, probs[k][i][j])).collect()))
+}
+
+/// `GTO_BASELINE[node_key]` for `format` at the given table rake.
+pub fn gto_baseline_for_table(format: TableFormat, rake: TableRake, node_key: &str) -> Option<Dist> {
+    archetype_node_for_table(format, rake, "GTO_Reg", node_key)
+}
+
+// ---------------------------------------------------------------------------
 // Ordered action -> probability / count map
 // ---------------------------------------------------------------------------
 
@@ -674,6 +903,8 @@ pub struct OpponentProfile {
     pub big_pots_lost: i64,
     pub avg_decision_ms: f64,
     pub table_format: TableFormat,
+    /// Table rake the priors were adjusted for (not serialized: `to_value()` keys are unchanged).
+    pub table_rake: TableRake,
 }
 
 impl OpponentProfile {
@@ -853,6 +1084,8 @@ pub struct OpponentModeler {
     pub kl_budget: f64,
     pub archetype_concentration: f64,
     pub default_format: TableFormat,
+    /// Rake assumed when the player's table has no `tables` row (default: no rake).
+    pub default_rake: TableRake,
 }
 
 impl OpponentModeler {
@@ -867,6 +1100,7 @@ impl OpponentModeler {
             kl_budget: 0.25,
             archetype_concentration: 60.0,
             default_format: TableFormat::SixMax,
+            default_rake: TableRake::NONE,
         }
     }
 
@@ -896,6 +1130,7 @@ impl OpponentModeler {
             kl_budget,
             archetype_concentration,
             default_format: TableFormat::SixMax,
+            default_rake: TableRake::NONE,
         })
     }
 
@@ -905,14 +1140,27 @@ impl OpponentModeler {
         self
     }
 
+    /// Override the fallback [`TableRake`] used when a player has no table metadata in the DB.
+    pub fn with_default_rake(mut self, rake: TableRake) -> Self {
+        self.default_rake = rake;
+        self
+    }
+
     pub fn db(&self) -> &Arc<PoketextDb> {
         &self.db
     }
 
-    fn resolve_format(&self, game_type: Option<&str>) -> TableFormat {
-        match game_type {
+    fn resolve_format(&self, table: Option<&TableMeta>) -> TableFormat {
+        match table.and_then(|t| t.game_type.as_deref()) {
             Some(gt) if !gt.trim().is_empty() => TableFormat::from_game_type(gt),
             _ => self.default_format,
+        }
+    }
+
+    fn resolve_rake(&self, table: Option<&TableMeta>) -> TableRake {
+        match table {
+            Some(t) => TableRake::new(t.rake_pct, t.rake_cap_bb),
+            None => self.default_rake,
         }
     }
 
@@ -959,13 +1207,12 @@ impl OpponentModeler {
     fn compute_archetype_posteriors(
         &self,
         node_counts: &[NodeCounts],
-        format: TableFormat,
+        table: &ArchetypeProbs,
     ) -> (Dist, &'static str) {
         let kappa = self.archetype_concentration;
-        let table = archetypes_for_format(format);
         let mut log_posts = [0.0f64; 6];
 
-        for (arch_idx, &(arch, ref nodes)) in table.iter().enumerate() {
+        for (arch_idx, (&arch, nodes)) in ARCHETYPE_NAMES.iter().zip(table.iter()).enumerate() {
             let mut ll = (1e-12f64.max(archetype_prior(arch))).ln();
             for (i, node_key) in CANONICAL_NODES.iter().enumerate() {
                 let totals = &node_counts[i].0;
@@ -973,7 +1220,7 @@ impl OpponentModeler {
                 if n_node <= 0.0 {
                     continue;
                 }
-                let theta = nodes[i].1;
+                let theta = &nodes[i];
                 let actions = node_actions(node_key).unwrap_or(&[]);
                 // Exact Dirichlet-Multinomial marginal log-likelihood (Polya distribution),
                 // omitting the data-only multinomial coefficient that cancels across archetypes.
@@ -981,7 +1228,7 @@ impl OpponentModeler {
                 for (a_idx, a) in actions.iter().enumerate() {
                     let c_a = totals.get(a);
                     if c_a > 0.0 {
-                        let th = theta[a_idx].1;
+                        let th = theta[a_idx];
                         let alpha_a = 1e-6f64.max(kappa * th);
                         ll += lgamma(alpha_a + c_a) - lgamma(alpha_a);
                     }
@@ -1026,14 +1273,15 @@ impl OpponentModeler {
         &self,
         node_idx: usize,
         node_key: &'static str,
-        format: TableFormat,
+        table: &ArchetypeProbs,
         archetype_probs: &Dist,
         totals: &Dist,
         ewmas: &Dist,
     ) -> (NodePosterior, f64) {
         let actions = node_actions(node_key).unwrap_or(&[]);
-        let table = archetypes_for_format(format);
-        let gto = Dist(table[0].1[node_idx].1.to_vec());
+        let gto = Dist(
+            actions.iter().enumerate().map(|(a_idx, a)| (*a, table[0][node_idx][a_idx])).collect(),
+        );
 
         // Weighted archetype mixture prior: sum_k P(arch=k | data) * theta_k[node]
         let mut prior = Dist(
@@ -1044,7 +1292,7 @@ impl OpponentModeler {
                     let v: f64 = table
                         .iter()
                         .enumerate()
-                        .map(|(k_idx, (_, nodes))| archetype_probs.0[k_idx].1 * nodes[node_idx].1[a_idx].1)
+                        .map(|(k_idx, nodes)| archetype_probs.0[k_idx].1 * nodes[node_idx][a_idx])
                         .sum();
                     (*a, v)
                 })
@@ -1441,14 +1689,25 @@ impl OpponentModeler {
         &self,
         data: &PlayerModelData,
         format: TableFormat,
+        rake: TableRake,
     ) -> (Vec<NodeCounts>, Dist, &'static str, Vec<NodePosterior>, Vec<f64>) {
         let node_counts: Vec<NodeCounts> = CANONICAL_NODES
             .iter()
             .map(|nk| Self::extract_node_counts_from(&data.node_stats, nk))
             .collect();
 
+        // 0%-rake tables are borrowed from compile-time statics (no per-call work); a raked table
+        // is adjusted on the stack (~10 transcendental ops, no allocation).
+        let r_eff = rake.effective();
+        let raked;
+        let table: &ArchetypeProbs = if r_eff > 0.0 {
+            raked = rake_adjusted_archetypes(format, r_eff);
+            &raked
+        } else {
+            zero_rake_probs(format)
+        };
         let (archetype_probs, dominant_archetype) =
-            self.compute_archetype_posteriors(&node_counts, format);
+            self.compute_archetype_posteriors(&node_counts, table);
 
         let mut node_posteriors = Vec::with_capacity(CANONICAL_NODES.len());
         let mut drift_chi2s = Vec::with_capacity(CANONICAL_NODES.len());
@@ -1456,7 +1715,7 @@ impl OpponentModeler {
             let (np, chi2) = self.compute_node_posterior(
                 i,
                 nk,
-                format,
+                table,
                 &archetype_probs,
                 &node_counts[i].0,
                 &node_counts[i].1,
@@ -1468,21 +1727,36 @@ impl OpponentModeler {
         (node_counts, archetype_probs, dominant_archetype, node_posteriors, drift_chi2s)
     }
 
-    /// Python `get_profile`, typed. Automatically infers [`TableFormat`] from DB table metadata.
+    /// Python `get_profile`, typed. Automatically infers [`TableFormat`] and [`TableRake`] from
+    /// the player's most recent `tables` row (`game_type`, `rake_pct`, `rake_cap_bb`).
     pub fn profile(&self, player_id: &str) -> Result<OpponentProfile> {
         let data = self.db.player_model_data(player_id, true)?;
-        let format = self.resolve_format(data.game_type.as_deref());
-        Ok(self.build_profile(player_id, &data, format))
+        let format = self.resolve_format(data.table.as_ref());
+        let rake = self.resolve_rake(data.table.as_ref());
+        Ok(self.build_profile(player_id, &data, format, rake))
     }
 
-    /// Build an [`OpponentProfile`] using an explicit [`TableFormat`].
+    /// Build an [`OpponentProfile`] using an explicit [`TableFormat`] (rake still inferred from
+    /// the player's `tables` row).
     pub fn profile_for_format(
         &self,
         player_id: &str,
         format: TableFormat,
     ) -> Result<OpponentProfile> {
         let data = self.db.player_model_data(player_id, true)?;
-        Ok(self.build_profile(player_id, &data, format))
+        let rake = self.resolve_rake(data.table.as_ref());
+        Ok(self.build_profile(player_id, &data, format, rake))
+    }
+
+    /// Build an [`OpponentProfile`] using an explicit [`TableFormat`] and [`TableRake`].
+    pub fn profile_for_table(
+        &self,
+        player_id: &str,
+        format: TableFormat,
+        rake: TableRake,
+    ) -> Result<OpponentProfile> {
+        let data = self.db.player_model_data(player_id, true)?;
+        Ok(self.build_profile(player_id, &data, format, rake))
     }
 
     fn build_profile(
@@ -1490,9 +1764,10 @@ impl OpponentModeler {
         player_id: &str,
         data: &PlayerModelData,
         format: TableFormat,
+        rake: TableRake,
     ) -> OpponentProfile {
         let (node_counts, archetype_probs, dominant_archetype, node_posteriors, drift_chi2s) =
-            self.compute_core_posteriors(data, format);
+            self.compute_core_posteriors(data, format, rake);
         let archetype_confidence =
             archetype_probs.iter().map(|(_, v)| v).fold(f64::NEG_INFINITY, f64::max);
 
@@ -1521,11 +1796,12 @@ impl OpponentModeler {
             big_pots_lost: data.session.big_pots_lost,
             avg_decision_ms: data.session.avg_decision_ms,
             table_format: format,
+            table_rake: rake,
         }
     }
 
     /// Python `get_rnr_guidance(player_id, node_key, kl_budget_remaining)`, typed.
-    /// Automatically infers [`TableFormat`] from DB table metadata.
+    /// Automatically infers [`TableFormat`] and [`TableRake`] from DB table metadata.
     pub fn rnr_guidance(
         &self,
         player_id: &str,
@@ -1533,11 +1809,13 @@ impl OpponentModeler {
         kl_budget_remaining: Option<f64>,
     ) -> Result<RnrGuidance> {
         let data = self.db.player_model_data(player_id, false)?;
-        let format = self.resolve_format(data.game_type.as_deref());
-        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format))
+        let format = self.resolve_format(data.table.as_ref());
+        let rake = self.resolve_rake(data.table.as_ref());
+        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
     }
 
-    /// Compute [`RnrGuidance`] using an explicit [`TableFormat`].
+    /// Compute [`RnrGuidance`] using an explicit [`TableFormat`] (rake still inferred from the
+    /// player's `tables` row).
     pub fn rnr_guidance_for_format(
         &self,
         player_id: &str,
@@ -1546,7 +1824,21 @@ impl OpponentModeler {
         kl_budget_remaining: Option<f64>,
     ) -> Result<RnrGuidance> {
         let data = self.db.player_model_data(player_id, false)?;
-        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format))
+        let rake = self.resolve_rake(data.table.as_ref());
+        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
+    }
+
+    /// Compute [`RnrGuidance`] using an explicit [`TableFormat`] and [`TableRake`].
+    pub fn rnr_guidance_for_table(
+        &self,
+        player_id: &str,
+        node_key: &str,
+        format: TableFormat,
+        rake: TableRake,
+        kl_budget_remaining: Option<f64>,
+    ) -> Result<RnrGuidance> {
+        let data = self.db.player_model_data(player_id, false)?;
+        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
     }
 
     fn build_rnr_guidance(
@@ -1556,9 +1848,10 @@ impl OpponentModeler {
         kl_budget_remaining: Option<f64>,
         data: &PlayerModelData,
         format: TableFormat,
+        rake: TableRake,
     ) -> RnrGuidance {
         let (_, _, dominant_archetype, node_posteriors, drift_chi2s) =
-            self.compute_core_posteriors(data, format);
+            self.compute_core_posteriors(data, format, rake);
         let (drift_alert, _) = Self::detect_drift(
             &node_posteriors,
             &drift_chi2s,

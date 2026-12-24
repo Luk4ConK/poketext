@@ -1217,6 +1217,8 @@ fn e2e_ui_contract_every_frontend_route_is_wired() {
         ("POST", "/v1/custom-table/players/rebuy"), ("POST", "/v1/custom-table/players/swap"),
         ("POST", "/v1/custom-table/players/update"),
         ("POST", "/v1/study/review"), ("GET", "/v1/study/reviews"), ("POST", "/v1/study/reviews/delete"), ("POST", "/v1/history/import"),
+        ("GET", "/v1/quick-session/status"), ("POST", "/v1/quick-session/start"),
+        ("POST", "/v1/quick-session/analyze-draft"), ("POST", "/v1/quick-session/end"),
         ("POST", "/v1/vision/screenshot"), ("GET", "/v1/vision/folder/list"), ("POST", "/v1/vision/folder/select"),
         ("POST", "/v1/vision/folder/read"), ("GET", "/v1/settings/database"), ("POST", "/v1/settings/database"),
     ]
@@ -1261,4 +1263,130 @@ fn e2e_ui_has_no_automatic_folder_analysis() {
         }
     }
     assert!(!APP_JS.contains("watch("), "no filesystem watch in the UI");
+}
+
+#[test]
+fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() {
+    let env = TempEnv::new("quick_session");
+
+    // 1. Before starting, status is inactive and analyze-draft rejects cleanly.
+    let (st, s0) = env.get("/v1/quick-session/status");
+    assert_eq!(st, 200);
+    assert_eq!(s0["active"], false);
+    let (st, err) = env.post("/v1/quick-session/analyze-draft", json!({"draft": {}}));
+    assert_eq!(st, 400, "should require active session: {err}");
+
+    // 2. Start a manual session.
+    let (st, started) = env.post(
+        "/v1/quick-session/start",
+        json!({"name": "Stream Review HU", "rake_pct": 0.05, "rake_cap_bb": 2.0}),
+    );
+    assert_eq!(st, 200, "start failed: {started}");
+    assert_eq!(started["active"], true);
+    let sid = started["session_id"].as_str().unwrap().to_string();
+
+    // 3. Capture 1 (Hand 1 preflop: Villain opens 2.5bb, Hero in BB with AhKs).
+    let draft_h1_pre = json!({
+        "street": "preflop",
+        "small_blind": 0.5,
+        "big_blind": 1.0,
+        "button_seat": 0,
+        "hero_seat": 1,
+        "initial_board": "",
+        "initial_pot_bb": 0.0,
+        "seats": [
+            {"player_id": "Villain_Reg", "stack_bb": 100.0, "hole_cards": "", "street_bet_bb": 2.5, "status": "active"},
+            {"player_id": "Hero_Manual", "stack_bb": 100.0, "hole_cards": "AhKs", "street_bet_bb": 1.0, "status": "active"}
+        ]
+    });
+    let (st, r1) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_h1_pre}),
+    );
+    assert_eq!(st, 200, "capture 1 failed: {r1}");
+    assert_eq!(r1["continued_same_hand"], false);
+    assert_eq!(r1["session"]["captures_count"], 1);
+    assert_eq!(r1["session"]["hands_count"], 1);
+    assert_finite_strategy(&r1["advisor"]["strategy"], "quick_session capture 1");
+    assert_tier_labeled(&r1["advisor"]["engine_tier"], "quick_session capture 1");
+
+    // 4. Capture 2 (Hand 1 flop: same hero cards + flop board -> continues SAME hand, hands_count stays 1).
+    let draft_h1_flop = json!({
+        "street": "flop",
+        "small_blind": 0.5,
+        "big_blind": 1.0,
+        "button_seat": 0,
+        "hero_seat": 1,
+        "initial_board": "Ac7d2s",
+        "initial_pot_bb": 5.0,
+        "seats": [
+            {"player_id": "Villain_Reg", "stack_bb": 97.5, "hole_cards": "", "street_bet_bb": 0.0, "status": "active"},
+            {"player_id": "Hero_Manual", "stack_bb": 97.5, "hole_cards": "AhKs", "street_bet_bb": 0.0, "status": "active"}
+        ]
+    });
+    let (st, r2) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_h1_flop}),
+    );
+    assert_eq!(st, 200, "capture 2 failed: {r2}");
+    assert_eq!(r2["continued_same_hand"], true);
+    assert_eq!(r2["session"]["captures_count"], 2);
+    assert_eq!(r2["session"]["hands_count"], 1);
+    assert_finite_strategy(&r2["advisor"]["strategy"], "quick_session capture 2");
+
+    // 5. Capture 3 (Hand 2 preflop with a new player joining and shifted seat rotation:
+    //    Villain_Reg moves to seat 2, New_Fish joins seat 0, Hero at seat 1 -> hands_count becomes 2,
+    //    Villain_Reg keeps accumulated count = 2 by player_id, New_Fish starts at 1).
+    let draft_h2_pre = json!({
+        "street": "preflop",
+        "small_blind": 0.5,
+        "big_blind": 1.0,
+        "button_seat": 2,
+        "hero_seat": 1,
+        "initial_board": "",
+        "initial_pot_bb": 0.0,
+        "seats": [
+            {"player_id": "New_Fish", "stack_bb": 80.0, "hole_cards": "", "street_bet_bb": 2.5, "status": "active"},
+            {"player_id": "Hero_Manual", "stack_bb": 105.0, "hole_cards": "QdQc", "street_bet_bb": 1.0, "status": "active"},
+            {"player_id": "Villain_Reg", "stack_bb": 95.0, "hole_cards": "", "street_bet_bb": 2.5, "status": "active"}
+        ]
+    });
+    let (st, r3) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_h2_pre}),
+    );
+    assert_eq!(st, 200, "capture 3 failed: {r3}");
+    assert_eq!(r3["continued_same_hand"], false);
+    assert_eq!(r3["session"]["captures_count"], 3);
+    assert_eq!(r3["session"]["hands_count"], 2);
+    assert_eq!(r3["session"]["game_type"], "nlhe_6max");
+    let players = r3["session"]["players"].as_array().unwrap();
+    let villain_row = players
+        .iter()
+        .find(|p| p["player_id"] == "Villain_Reg")
+        .expect("Villain_Reg should keep accumulated profile across rotation/join");
+    assert_eq!(villain_row["hands_played"], 2);
+    let fish_row = players
+        .iter()
+        .find(|p| p["player_id"] == "New_Fish")
+        .expect("New_Fish should be tracked on join");
+    assert_eq!(fish_row["hands_played"], 1);
+
+    // Main SQLite DB and live custom-table sessions must remain completely untouched.
+    let (st, main_players) = env.get("/v1/players");
+    assert_eq!(st, 200);
+    assert_eq!(main_players["players"].as_array().unwrap().len(), 0);
+    let (st, live_tables) = env.get("/v1/custom-table/sessions");
+    assert_eq!(st, 200);
+    assert_eq!(live_tables["sessions"].as_array().unwrap().len(), 0);
+
+    // 6. End session -> resets cleanly to zero.
+    let (st, ended) = env.post("/v1/quick-session/end", json!({}));
+    assert_eq!(st, 200);
+    assert_eq!(ended["active"], false);
+    assert_eq!(ended["hands_count"], 2);
+    let (st, s_after) = env.get("/v1/quick-session/status");
+    assert_eq!(st, 200);
+    assert_eq!(s_after["active"], false);
+    assert_eq!(s_after["players"].as_array().unwrap().len(), 0);
 }

@@ -63,6 +63,7 @@ pub(crate) struct NativeServices {
     table_manager: InteractiveTableManager,
     custom_manager: CustomTableManager,
     study: StudyService,
+    quick_session: crate::quick_session::QuickSessionManager,
 }
 impl NativeServices {
     pub(crate) fn open(path: &Path) -> Self {
@@ -106,6 +107,7 @@ impl NativeServices {
             table_manager,
             custom_manager,
             study,
+            quick_session: crate::quick_session::QuickSessionManager::new(),
         }
     }
 }
@@ -340,6 +342,20 @@ impl Services for NativeServices {
                     Err(error) => decide_err(&error),
                 });
             }
+            ("GET", "/v1/quick-session/status") => Some(self.quick_session.status()),
+            ("POST", "/v1/quick-session/start") => {
+                return Some(match self.quick_session.start(&body) {
+                    Ok(v) => (200, v),
+                    Err(e) => (e.status, error_body(&e)),
+                });
+            }
+            ("POST", "/v1/quick-session/analyze-draft") => {
+                return Some(match self.quick_session.analyze_draft(&body) {
+                    Ok(v) => (200, v),
+                    Err(e) => (e.status, error_body(&e)),
+                });
+            }
+            ("POST", "/v1/quick-session/end") => Some(self.quick_session.end()),
             ("POST", "/v1/vision/screenshot") => match poketext_vision::read_screenshot_payload(&body) {
                 Ok(value) => return Some((200, value)), Err(error) => return Some((error.http_status(), json!({"error":error.to_string()}))),
             },
@@ -632,6 +648,7 @@ fn is_known_route(method: &str, path: &str) -> bool {
                 | "/v1/players"
                 | "/v1/pool"
                 | "/v1/study/reviews"
+                | "/v1/quick-session/status"
                 | "/v1/benchmarks"
                 | "/v1/custom-table/presets"
                 | "/v1/custom-table/sessions"
@@ -653,6 +670,9 @@ fn is_known_route(method: &str, path: &str) -> bool {
             | "/v1/benchmarks/run"
             | "/v1/study/review"
             | "/v1/study/reviews/delete"
+            | "/v1/quick-session/start"
+            | "/v1/quick-session/analyze-draft"
+            | "/v1/quick-session/end"
             | "/v1/history/import"
             | "/v1/custom-table/create"
             | "/v1/custom-table/next-hand"

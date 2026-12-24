@@ -657,20 +657,34 @@ const STUDY_COLUMNS: [&str; 22] = [
     "notes",
 ];
 
+/// Modeler-relevant metadata of one `tables` row (`game_type`, `rake_pct`, `rake_cap_bb`).
+///
+/// `rake_pct` is a fraction of the pot (`0.05` = 5%) and `rake_cap_bb` is in big blinds
+/// (`<= 0.0` = uncapped), exactly as written by `upsert_table`. SQL `NULL` rake columns load
+/// as `0.0` (no rake).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableMeta {
+    pub game_type: Option<String>,
+    pub rake_pct: f64,
+    pub rake_cap_bb: f64,
+}
+
 /// Lightweight modeler input snapshot (omits unused `player_showdowns` query).
 #[derive(Debug, Clone)]
 pub(crate) struct PlayerModelData {
     pub session: SessionRow,
     pub node_stats: Vec<(String, Vec<(String, NodeCount)>)>,
     pub sizing_events: Vec<(String, SizingEvent)>,
-    pub game_type: Option<String>,
+    /// Metadata of the player's most recent table (`None` when no `tables` row is known).
+    pub table: Option<TableMeta>,
     pub recent_big_pots_lost: f64,
 }
 
 #[derive(Default)]
 struct DbCache {
-    /// `table_id -> game_type` cached from `upsert_table` and lazy lookups.
-    table_game_types: HashMap<String, Option<String>>,
+    /// `table_id -> tables row metadata` (`None` = no row) cached from `upsert_table` and lazy
+    /// lookups (same single indexed query as before: zero extra hot-path queries).
+    table_meta: HashMap<String, Option<TableMeta>>,
     /// `player_id -> most recent table_id` cached from `record_hand` and lazy lookups.
     player_last_table: HashMap<String, Option<String>>,
     /// `player_id -> exponentially decayed recent big pots lost`.
@@ -826,7 +840,14 @@ impl PoketextDb {
                 ],
             )
             .db()?;
-            cache.table_game_types.insert(t.table_id.clone(), Some(t.game_type.clone()));
+            cache.table_meta.insert(
+                t.table_id.clone(),
+                Some(TableMeta {
+                    game_type: Some(t.game_type.clone()),
+                    rake_pct: t.rake_pct,
+                    rake_cap_bb: t.rake_cap_bb,
+                }),
+            );
             Ok(())
         })
     }
@@ -1253,30 +1274,35 @@ impl PoketextDb {
 
     // -- format & decaying tilt helpers --------------------------------------
 
-    fn lookup_table_game_type(
+    fn lookup_table_meta(
         conn: &mut Connection,
         cache: &mut DbCache,
         table_id: &str,
-    ) -> Result<Option<String>> {
-        if let Some(gt) = cache.table_game_types.get(table_id) {
-            return Ok(gt.clone());
+    ) -> Result<Option<TableMeta>> {
+        if let Some(meta) = cache.table_meta.get(table_id) {
+            return Ok(meta.clone());
         }
-        let gt: Option<String> = conn
-            .prepare_cached("SELECT game_type FROM tables WHERE table_id = ?")
+        let meta: Option<TableMeta> = conn
+            .prepare_cached("SELECT game_type, rake_pct, rake_cap_bb FROM tables WHERE table_id = ?")
             .db()?
-            .query_row([table_id], |r| Ok(col_opt_str(r, 0)))
+            .query_row([table_id], |r| {
+                Ok(TableMeta {
+                    game_type: col_opt_str(r, 0),
+                    rake_pct: col_opt_f64(r, 1).unwrap_or(0.0),
+                    rake_cap_bb: col_opt_f64(r, 2).unwrap_or(0.0),
+                })
+            })
             .optional()
-            .db()?
-            .flatten();
-        cache.table_game_types.insert(table_id.to_string(), gt.clone());
-        Ok(gt)
+            .db()?;
+        cache.table_meta.insert(table_id.to_string(), meta.clone());
+        Ok(meta)
     }
 
-    fn lookup_player_game_type(
+    fn lookup_player_table_meta(
         conn: &mut Connection,
         cache: &mut DbCache,
         player_id: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<TableMeta>> {
         let tid = if let Some(cached) = cache.player_last_table.get(player_id) {
             cached.clone()
         } else {
@@ -1325,7 +1351,7 @@ impl PoketextDb {
             found
         };
         match tid {
-            Some(ref t) => Self::lookup_table_game_type(conn, cache, t),
+            Some(ref t) => Self::lookup_table_meta(conn, cache, t),
             None => Ok(None),
         }
     }
@@ -1382,7 +1408,15 @@ impl PoketextDb {
     /// Infer the `game_type` (e.g. `"nlhe_hu"`, `"nlhe_6max"`, `"nlhe_9max"`) of the player's
     /// most recent table, if recorded in `tables`.
     pub fn player_game_type(&self, player_id: &str) -> Result<Option<String>> {
-        self.with_inner(|conn, cache| Self::lookup_player_game_type(conn, cache, player_id))
+        self.with_inner(|conn, cache| {
+            Ok(Self::lookup_player_table_meta(conn, cache, player_id)?.and_then(|m| m.game_type))
+        })
+    }
+
+    /// `(game_type, rake_pct, rake_cap_bb)` of the player's most recent table, if a `tables` row
+    /// is recorded for it (`None` otherwise). Shares the in-memory cache used by the modeler.
+    pub fn player_table_meta(&self, player_id: &str) -> Result<Option<TableMeta>> {
+        self.with_inner(|conn, cache| Self::lookup_player_table_meta(conn, cache, player_id))
     }
 
     /// Exponentially decayed recent big-pot-loss score for `player_id` (`RECENT_BIG_POT_DECAY`).
@@ -1472,8 +1506,8 @@ impl PoketextDb {
             };
 
             let session = sess_row.unwrap_or_default();
-            let game_type = if session.hands_played > 0 || !node_stats.is_empty() {
-                Self::lookup_player_game_type(conn, cache, player_id)?
+            let table = if session.hands_played > 0 || !node_stats.is_empty() {
+                Self::lookup_player_table_meta(conn, cache, player_id)?
             } else {
                 None
             };
@@ -1487,7 +1521,7 @@ impl PoketextDb {
                 session,
                 node_stats,
                 sizing_events,
-                game_type,
+                table,
                 recent_big_pots_lost,
             })
         })

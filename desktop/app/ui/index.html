@@ -91,6 +91,11 @@
         <span class="tab-title">Estudio</span>
         <span class="tab-tag">Post-sesión</span>
       </button>
+      <button type="button" class="tab-btn" data-tab="quick-capture" role="tab" aria-selected="false">
+        <span class="tab-icon">▣</span>
+        <span class="tab-title">Captura → RTA</span>
+        <span class="tab-tag">Sesión Manual</span>
+      </button>
       <button type="button" class="tab-btn" data-tab="bench" role="tab" aria-selected="false">
         <span class="tab-icon">▤</span>
         <span class="tab-title">Arena Benchmark A/B</span>
@@ -1553,6 +1558,121 @@
                 <tr><td colspan="8" class="empty-cell">Cargando historial de benchmarks...</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB: CAPTURA → RTA (SESIÓN MANUAL CONSECUTIVA)                  -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="tab-quick-capture" role="tabpanel">
+        <div class="card toolbar-card qc-toolbar">
+          <div class="qc-toolbar-left">
+            <label class="field-inline">
+              <span class="field-label">Sesión</span>
+              <input type="text" id="qc-session-name" value="Sesión de mesa" maxlength="80" placeholder="Ej: Mesa NL50 #1">
+            </label>
+            <label class="field-inline">
+              <span class="field-label">Rake %</span>
+              <input type="number" id="qc-rake-pct" value="5" min="0" max="20" step="0.5" style="width:70px">
+            </label>
+            <label class="field-inline">
+              <span class="field-label">Tope (bb)</span>
+              <input type="number" id="qc-rake-cap" value="2" min="0" max="20" step="0.5" style="width:70px">
+            </label>
+            <button type="button" class="btn btn-primary" id="btn-qc-start">▶ Iniciar sesión</button>
+            <button type="button" class="btn btn-ghost hidden" id="btn-qc-end">■ Finalizar sesión</button>
+          </div>
+          <div class="qc-toolbar-right">
+            <span class="status-pill status-neutral" id="qc-session-badge">
+              <span class="status-dot"></span>
+              <span class="status-label" id="qc-session-badge-text">Sin sesión activa</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="qc-layout">
+          <!-- Columna izquierda: subir captura manual -->
+          <div class="card qc-upload-card">
+            <div class="card-header">
+              <div>
+                <h3>Subir captura</h3>
+                <p class="card-sub">100% manual · Cada captura continúa la sesión activa y actualiza el perfil de los rivales</p>
+              </div>
+            </div>
+
+            <div class="qc-dropzone" id="qc-dropzone" tabindex="0" role="button" aria-label="Subir o pegar captura">
+              <input type="file" id="qc-file-input" accept="image/png,image/jpeg,image/webp" class="hidden">
+              <div id="qc-drop-empty" class="qc-drop-empty">
+                <div class="qc-drop-icon">▣</div>
+                <div class="qc-drop-title">Elegí, arrastrá o pegá (Ctrl+V) una captura</div>
+                <div class="qc-drop-sub">PNG, JPG o WebP · Se analiza solo cuando tocás el botón</div>
+              </div>
+              <img id="qc-preview-img" class="qc-preview-img hidden" alt="Vista previa de captura">
+            </div>
+
+            <div class="qc-hints-row">
+              <label class="field-inline">
+                <span class="field-label">BB (opcional)</span>
+                <input type="number" id="qc-hint-bb" min="0" step="any" placeholder="Auto" style="width:82px">
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Unidades</span>
+                <select id="qc-hint-units">
+                  <option value="">Auto</option>
+                  <option value="bb">bb</option>
+                  <option value="currency">$ / €</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span class="field-label">Hero</span>
+                <input type="text" id="qc-hint-hero" maxlength="32" placeholder="Auto" style="width:110px">
+              </label>
+            </div>
+
+            <div class="qc-actions-row">
+              <button type="button" class="btn btn-primary" id="btn-qc-analyze" disabled>✦ Analizar captura</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-qc-clear-img" disabled>Limpiar imagen</button>
+            </div>
+            <div class="qc-status-msg muted" id="qc-status-msg">Iniciá una sesión y subí la primera captura de la mesa.</div>
+          </div>
+
+          <!-- Columna derecha: únicamente la decisión del RTA -->
+          <div class="card qc-decision-card">
+            <div class="card-header">
+              <div>
+                <h3>Decisión RTA</h3>
+                <p class="card-sub" id="qc-spot-subtitle">Esperando captura…</p>
+              </div>
+              <span class="pill mono hidden" id="qc-tier-pill">—</span>
+            </div>
+
+            <div id="qc-decision-empty" class="qc-decision-empty">
+              <p class="muted">Subí una captura y tocá <strong>Analizar captura</strong> para ver aquí la jugada recomendada por el RTA.</p>
+            </div>
+
+            <div id="qc-decision-body" class="qc-decision-body hidden">
+              <div class="qc-hero-decision">
+                <div class="qc-action-label" id="qc-rec-action">—</div>
+                <div class="qc-action-meta mono" id="qc-rec-meta">—</div>
+              </div>
+
+              <div class="qc-rnr-row hidden" id="qc-rnr-row"></div>
+
+              <div class="qc-spot-chips mono" id="qc-spot-chips"></div>
+
+              <div class="qc-strategy-section">
+                <div class="qc-section-title">Estrategia mixta del solver</div>
+                <div id="qc-strategy-bars" class="qc-strategy-bars"></div>
+              </div>
+
+              <div id="qc-warnings-box" class="qc-warnings-box hidden"></div>
+
+              <div class="qc-players-section" id="qc-players-section">
+                <div class="qc-section-title">Rivales observados en esta sesión</div>
+                <div id="qc-players-list" class="qc-players-list"></div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

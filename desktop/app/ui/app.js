@@ -661,6 +661,8 @@
       loadBenchmarkHistory();
     } else if (tabName === "study") {
       loadStudyJournal();
+    } else if (tabName === "quick-capture") {
+      refreshQuickSessionStatus();
     }
   }
 
@@ -5842,8 +5844,308 @@
     });
   }
 
+  // --------------------------------------------------------------------------
+  // TAB: CAPTURA -> RTA (SESIÓN MANUAL CONSECUTIVA, SIN WATCHERS NI TIMERS)
+  // --------------------------------------------------------------------------
+  const quickCapture = {
+    active: false,
+    sessionId: null,
+    image: null,
+    busy: false,
+  };
+
+  function setQcStatus(msg, kind = "") {
+    const el = $("qc-status-msg");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = kind === "error" ? "qc-status-msg error" : "qc-status-msg muted";
+  }
+
+  function updateQcControls() {
+    const startBtn = $("btn-qc-start");
+    const endBtn = $("btn-qc-end");
+    const analyzeBtn = $("btn-qc-analyze");
+    const clearBtn = $("btn-qc-clear-img");
+    if (!startBtn) return;
+    startBtn.classList.toggle("hidden", quickCapture.active);
+    endBtn.classList.toggle("hidden", !quickCapture.active);
+    analyzeBtn.disabled = !quickCapture.active || !quickCapture.image || quickCapture.busy;
+    clearBtn.disabled = !quickCapture.image || quickCapture.busy;
+  }
+
+  function renderQcSessionBadge(sess) {
+    const badge = $("qc-session-badge");
+    const text = $("qc-session-badge-text");
+    if (!badge || !text) return;
+    if (sess && sess.active) {
+      quickCapture.active = true;
+      quickCapture.sessionId = sess.session_id;
+      badge.className = "status-pill status-ok";
+      const nPlayers = (sess.players || []).length;
+      text.textContent = `${sess.name || "Sesión"} · ${sess.captures_count || 0} capturas · ${sess.hands_count || 0} manos · ${nPlayers} jugadores`;
+    } else {
+      quickCapture.active = false;
+      quickCapture.sessionId = null;
+      badge.className = "status-pill status-neutral";
+      text.textContent = "Sin sesión activa";
+    }
+    updateQcControls();
+  }
+
+  function renderQcPlayers(players) {
+    const box = $("qc-players-list");
+    if (!box) return;
+    if (!players || !players.length) {
+      box.innerHTML = `<div class="muted" style="font-size:12px">Todavía no hay acciones registradas en esta sesión.</div>`;
+      return;
+    }
+    box.innerHTML = players
+      .map((p) => {
+        const hud = p.hud_stats || {};
+        const vpip = hud.vpip != null ? `${Math.round(hud.vpip * 100)}%` : "—";
+        const pfr = hud.pfr != null ? `${Math.round(hud.pfr * 100)}%` : "—";
+        const arch = p.dominant_archetype || "GTO_Reg";
+        return `<div class="qc-player-row">
+          <span><strong>${esc(p.player_id)}</strong> <span class="muted">(${p.hands_played || 0}m)</span></span>
+          <span class="mono">${esc(arch)} · VPIP ${vpip} · PFR ${pfr}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function clearQcImage() {
+    quickCapture.image = null;
+    const img = $("qc-preview-img");
+    const empty = $("qc-drop-empty");
+    const input = $("qc-file-input");
+    if (img) { img.src = ""; img.classList.add("hidden"); }
+    if (empty) empty.classList.remove("hidden");
+    if (input) input.value = "";
+    updateQcControls();
+  }
+
+  async function setQcImageFile(file) {
+    if (!file || !file.type || !file.type.startsWith("image/")) {
+      setQcStatus("Elegí una imagen PNG, JPG o WebP válida.", "error");
+      return;
+    }
+    try {
+      const prepared = await prepareImportImage(file);
+      quickCapture.image = prepared;
+      const img = $("qc-preview-img");
+      const empty = $("qc-drop-empty");
+      if (img) { img.src = prepared.dataUrl; img.classList.remove("hidden"); }
+      if (empty) empty.classList.add("hidden");
+      setQcStatus(
+        quickCapture.active
+          ? `Imagen lista (${file.name || "portapapeles"}). Tocá Analizar captura.`
+          : "Imagen cargada. Tocá Iniciar sesión para analizarla."
+      );
+      updateQcControls();
+    } catch (err) {
+      setQcStatus(err.message || String(err), "error");
+    }
+  }
+
+  async function refreshQuickSessionStatus() {
+    try {
+      const data = await apiFetch("/v1/quick-session/status");
+      renderQcSessionBadge(data);
+      renderQcPlayers(data.players || []);
+    } catch (_) {
+      renderQcSessionBadge(null);
+    }
+  }
+
+  async function startQuickSession() {
+    const name = ($("qc-session-name")?.value || "").trim() || "Sesión de mesa";
+    const rakePct = Number($("qc-rake-pct")?.value || 0) / 100.0;
+    const rakeCap = Number($("qc-rake-cap")?.value || 0);
+    try {
+      const sess = await apiFetch("/v1/quick-session/start", {
+        method: "POST",
+        body: { name, rake_pct: Number.isFinite(rakePct) ? rakePct : 0, rake_cap_bb: Number.isFinite(rakeCap) ? rakeCap : 0 },
+      });
+      renderQcSessionBadge(sess);
+      renderQcPlayers([]);
+      $("qc-decision-empty")?.classList.remove("hidden");
+      $("qc-decision-body")?.classList.add("hidden");
+      $("qc-tier-pill")?.classList.add("hidden");
+      if ($("qc-spot-subtitle")) $("qc-spot-subtitle").textContent = "Sesión iniciada · Esperando captura…";
+      setQcStatus("Sesión iniciada desde cero. Subí una captura y tocá Analizar captura.");
+    } catch (err) {
+      setQcStatus(err.message || String(err), "error");
+    }
+  }
+
+  async function endQuickSession() {
+    try {
+      await apiFetch("/v1/quick-session/end", { method: "POST", body: {} });
+      renderQcSessionBadge(null);
+      renderQcPlayers([]);
+      clearQcImage();
+      $("qc-decision-empty")?.classList.remove("hidden");
+      $("qc-decision-body")?.classList.add("hidden");
+      $("qc-tier-pill")?.classList.add("hidden");
+      if ($("qc-spot-subtitle")) $("qc-spot-subtitle").textContent = "Sesión finalizada.";
+      setQcStatus("Sesión finalizada y reiniciada. Podés iniciar una nueva desde cero.");
+    } catch (err) {
+      setQcStatus(err.message || String(err), "error");
+    }
+  }
+
+  function renderQcDecision(adviseRes, visionRes) {
+    const adv = adviseRes.advisor || {};
+    const spot = adviseRes.spot || {};
+    const sess = adviseRes.session || {};
+    const meta = adv.metadata || {};
+
+    $("qc-decision-empty")?.classList.add("hidden");
+    $("qc-decision-body")?.classList.remove("hidden");
+
+    const rec = String(adv.recommended_action || "check").toLowerCase();
+    const amt = Number(adv.amount || 0);
+    const labelMap = { fold: "FOLD", check: "CHECK", call: "CALL", bet: "BET", raise: "RAISE", all_in: "ALL-IN" };
+    const recText = (rec === "bet" || rec === "raise" || rec === "all_in" || rec === "call") && amt > 0
+      ? `${labelMap[rec] || rec.toUpperCase()} ${amt.toFixed(2)} bb`
+      : (labelMap[rec] || rec.toUpperCase());
+
+    const heroBox = document.querySelector(".qc-hero-decision");
+    if (heroBox) {
+      heroBox.className = "qc-hero-decision " + (rec === "fold" ? "act-fold" : rec === "call" || rec === "check" ? "act-call" : "act-raise");
+    }
+    $("qc-rec-action").textContent = recText;
+    const expl = adv.exploitability_pct_pot != null ? `Exploit ${Number(adv.exploitability_pct_pot).toFixed(2)}%` : "Preflop lookup";
+    const lat = adv.latency_ms != null ? `${Number(adv.latency_ms).toFixed(1)} ms` : "";
+    $("qc-rec-meta").textContent = [expl, lat].filter(Boolean).join(" · ");
+
+    const tier = adv.engine_tier || "";
+    const tierPill = $("qc-tier-pill");
+    if (tierPill) {
+      tierPill.textContent = ENGINE_TIER_LABELS[tier] || tier || "RTA";
+      tierPill.classList.remove("hidden");
+    }
+
+    const contTag = adviseRes.continued_same_hand ? "Misma mano (calle siguiente)" : `Mano #${sess.hands_count || 1} de la sesión`;
+    $("qc-spot-subtitle").textContent = `${contTag} · ${(spot.street || "").toUpperCase()} · ${spot.hero_position || ""}`;
+
+    const rnrRow = $("qc-rnr-row");
+    if (rnrRow) {
+      if (meta.rnr_active) {
+        const pPct = Math.round(Number(meta.rnr_p || 0) * 100);
+        rnrRow.textContent = `RNR adaptativo activo (p=${pPct}%) vs ${meta.villain_id || "rival"} (${meta.villain_archetype || "perfil sesión"})`;
+        rnrRow.classList.remove("hidden");
+      } else {
+        rnrRow.classList.add("hidden");
+      }
+    }
+
+    const chips = [
+      `Hero: ${(spot.hero_cards || []).join(" ") || "—"}`,
+      (spot.board || []).length ? `Board: ${spot.board.join(" ")}` : "Board: Preflop",
+      `Pozo: ${Number(spot.pot_bb || 0).toFixed(2)} bb`,
+      `A pagar: ${Number(spot.to_call_bb || 0).toFixed(2)} bb`,
+      `Stack: ${Number(spot.hero_stack_bb || 0).toFixed(1)} bb`,
+    ];
+    $("qc-spot-chips").innerHTML = chips.map((c) => `<span class="qc-chip">${esc(c)}</span>`).join("");
+
+    const stratObj = adv.strategy || {};
+    const evObj = adv.action_evs || {};
+    const entries = Object.entries(stratObj).sort((a, b) => Number(b[1]) - Number(a[1]));
+    $("qc-strategy-bars").innerHTML = entries
+      .map(([k, prob]) => {
+        const pct = Math.max(0, Math.min(100, Number(prob) * 100));
+        const ev = evObj[k] != null ? `${Number(evObj[k]) >= 0 ? "+" : ""}${Number(evObj[k]).toFixed(2)} bb` : "";
+        const cls = k.startsWith("fold") ? "fold" : k.startsWith("call") ? "call" : k.startsWith("check") ? "check" : "";
+        return `<div class="qc-bar-row">
+          <span class="mono">${esc(k)}</span>
+          <div class="qc-bar-track"><div class="qc-bar-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
+          <span class="mono" style="text-align:right">${pct.toFixed(1)}%</span>
+          <span class="mono muted" style="text-align:right">${esc(ev)}</span>
+        </div>`;
+      })
+      .join("");
+
+    const allWarnings = [...(visionRes?.warnings || []), ...(adviseRes?.warnings || [])];
+    const warnBox = $("qc-warnings-box");
+    if (warnBox) {
+      if (allWarnings.length) {
+        warnBox.innerHTML = `<strong>Avisos de lectura:</strong> ${allWarnings.map((w) => esc(String(w))).join(" · ")}`;
+        warnBox.classList.remove("hidden");
+      } else {
+        warnBox.classList.add("hidden");
+      }
+    }
+
+    renderQcSessionBadge(sess);
+    renderQcPlayers(sess.players || []);
+  }
+
+  async function analyzeQuickCapture() {
+    if (!quickCapture.active || !quickCapture.image || quickCapture.busy) return;
+    quickCapture.busy = true;
+    updateQcControls();
+    setQcStatus("Leyendo captura con visión y consultando al RTA…");
+    try {
+      const hints = {};
+      const bbVal = Number($("qc-hint-bb")?.value);
+      if ($("qc-hint-bb")?.value && Number.isFinite(bbVal) && bbVal > 0) hints.big_blind = bbVal;
+      if ($("qc-hint-units")?.value) hints.stack_units = $("qc-hint-units").value;
+      const heroName = ($("qc-hint-hero")?.value || "").trim();
+      if (heroName) hints.hero_name = heroName;
+
+      const visionRes = await apiFetch("/v1/vision/screenshot", {
+        method: "POST",
+        body: { image_base64: quickCapture.image.base64, media_type: quickCapture.image.mediaType, hints },
+      });
+      const adviseRes = await apiFetch("/v1/quick-session/analyze-draft", {
+        method: "POST",
+        body: { session_id: quickCapture.sessionId, draft: visionRes.draft || {} },
+      });
+      renderQcDecision(adviseRes, visionRes);
+      setQcStatus("Listo. Subí la próxima captura de la sesión cuando quieras.");
+    } catch (err) {
+      setQcStatus(err.message || String(err), "error");
+    } finally {
+      quickCapture.busy = false;
+      updateQcControls();
+    }
+  }
+
+  function bindQuickCaptureUi() {
+    const drop = $("qc-dropzone");
+    const fileInput = $("qc-file-input");
+    if (!drop || !fileInput) return;
+    $("btn-qc-start")?.addEventListener("click", startQuickSession);
+    $("btn-qc-end")?.addEventListener("click", endQuickSession);
+    $("btn-qc-analyze")?.addEventListener("click", analyzeQuickCapture);
+    $("btn-qc-clear-img")?.addEventListener("click", () => { clearQcImage(); setQcStatus("Imagen limpiada."); });
+    drop.addEventListener("click", () => fileInput.click());
+    drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
+    fileInput.addEventListener("change", () => { if (fileInput.files?.[0]) setQcImageFile(fileInput.files[0]); });
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("drag-over"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("drag-over"));
+    drop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      drop.classList.remove("drag-over");
+      if (e.dataTransfer?.files?.[0]) setQcImageFile(e.dataTransfer.files[0]);
+    });
+    document.addEventListener("paste", (e) => {
+      if (state.activeTab !== "quick-capture") return;
+      const items = e.clipboardData?.items || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          const f = it.getAsFile();
+          if (f) { e.preventDefault(); setQcImageFile(f); }
+          break;
+        }
+      }
+    });
+  }
+
   function init() {
     bindEvents();
+    bindQuickCaptureUi();
     renderEmptyMatrix13x13();
     updateSolverBoardPreview();
     updateRnrSliderBadge();

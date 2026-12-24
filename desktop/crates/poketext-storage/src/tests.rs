@@ -1562,3 +1562,566 @@ fn format_aware_archetype_classification_hu_sixmax_fullring_and_track_c_baseline
     eprintln!("[Track C Nit_Baseline HU classification] Nit={nit_ok}/16");
     assert_eq!(nit_ok, 16, "Track C HU Nit_Baseline must classify as Nit in 16/16 seeds");
 }
+
+// ---------------------------------------------------------------------------
+// Track H: Rake-aware priors (effective rake, raked GTO baseline) and RNR calibration
+// ---------------------------------------------------------------------------
+
+const RAKE_5_2: TableRake = TableRake { rake_pct: 0.05, rake_cap_bb: 2.0 };
+
+fn policy_for_table(format: TableFormat, rake: TableRake, arch: &str) -> Policy {
+    CANONICAL_NODES
+        .iter()
+        .map(|nk| (*nk, archetype_node_for_table(format, rake, arch, nk).unwrap().0))
+        .collect()
+}
+
+/// Pooled per-node frequencies of the poketext GTO engine (`Poketext_GTO_Villain`) in HU self-play
+/// at 5% rake / 2bb cap: Track C/H probe, 16 seeds (`2026 + k*1000`) x 1,500 hands, the exact
+/// matches behind `reports/track_c_benchmarks_rake5.md` (13.2% RNR false positives before Track H).
+fn hu_rake5_engine_policy() -> Policy {
+    vec![
+        ("preflop_rfi", vec![("fold", 0.2140), ("call", 0.0000), ("raise", 0.7860)]),
+        ("preflop_vs_open", vec![("fold", 0.3751), ("call", 0.4623), ("raise", 0.1626)]),
+        ("preflop_vs_3bet", vec![("fold", 0.4925), ("call", 0.4187), ("raise", 0.0888)]),
+        ("flop_cbet", vec![("check", 0.7150), ("bet", 0.2850)]),
+        ("flop_vs_cbet", vec![("fold", 0.3630), ("call", 0.4766), ("raise", 0.1604)]),
+        ("turn_barrel", vec![("check", 0.8018), ("bet", 0.1982)]),
+        ("turn_vs_bet", vec![("fold", 0.5304), ("call", 0.3564), ("raise", 0.1132)]),
+        ("river_bet", vec![("check", 0.8282), ("bet", 0.1718)]),
+        ("river_vs_bet", vec![("fold", 0.6838), ("call", 0.2474), ("raise", 0.0688)]),
+    ]
+}
+
+/// Same probe at 0% rake (the matches behind `reports/track_c_benchmarks_wave2.md`, 0.3% RNR).
+fn hu_rake0_engine_policy() -> Policy {
+    vec![
+        ("preflop_rfi", vec![("fold", 0.1710), ("call", 0.0013), ("raise", 0.8277)]),
+        ("preflop_vs_open", vec![("fold", 0.3074), ("call", 0.5401), ("raise", 0.1525)]),
+        ("preflop_vs_3bet", vec![("fold", 0.4673), ("call", 0.4530), ("raise", 0.0797)]),
+        ("flop_cbet", vec![("check", 0.7124), ("bet", 0.2876)]),
+        ("flop_vs_cbet", vec![("fold", 0.3541), ("call", 0.4740), ("raise", 0.1719)]),
+        ("turn_barrel", vec![("check", 0.7959), ("bet", 0.2041)]),
+        ("turn_vs_bet", vec![("fold", 0.5208), ("call", 0.3606), ("raise", 0.1186)]),
+        ("river_bet", vec![("check", 0.8181), ("bet", 0.1819)]),
+        ("river_vs_bet", vec![("fold", 0.6394), ("call", 0.2876), ("raise", 0.0730)]),
+    ]
+}
+
+fn upsert_raked_table(db: &PoketextDb, table_id: &str, game_type: &str, rake: TableRake) {
+    db.upsert_table(&poketext_core::TableRecord {
+        game_type: game_type.to_string(),
+        rake_pct: rake.rake_pct,
+        rake_cap_bb: rake.rake_cap_bb,
+        ..default_table_record(table_id)
+    })
+    .unwrap();
+}
+
+#[test]
+fn effective_rake_and_zero_rake_bit_identity() {
+    // 1. r_eff: exact zero below/at 0, uncapped identity, closed form, monotone, clamped, robust.
+    assert_eq!(effective_rake(0.0, 2.0).to_bits(), 0.0f64.to_bits());
+    assert_eq!(effective_rake(-0.03, 2.0), 0.0);
+    assert_eq!(effective_rake(f64::NAN, 2.0), 0.0);
+    assert_eq!(effective_rake(0.05, 0.0), 0.05);
+    assert_eq!(effective_rake(0.05, -1.0), 0.05);
+    assert_eq!(effective_rake(0.05, f64::INFINITY), 0.05);
+    assert_eq!(effective_rake(0.05, f64::NAN), 0.05);
+    assert_eq!(effective_rake(5.0, 0.0), MAX_EFFECTIVE_RAKE);
+    let r52 = effective_rake(0.05, 2.0);
+    assert!((r52 - 0.05 * (1.0 - (-2.0f64).exp())).abs() < 1e-15, "r_eff(5%,2bb)={r52}");
+    assert!((0.0432..0.0433).contains(&r52));
+    assert!((RAKE_5_2.effective() - r52).abs() == 0.0);
+    let mut prev = 0.0;
+    for i in 1..=400 {
+        let r = effective_rake(i as f64 * 0.00025, 2.0);
+        assert!(r > prev, "r_eff must increase strictly in rake_pct");
+        prev = r;
+    }
+    let mut prev = 0.0;
+    for i in 1..=400 {
+        let r = effective_rake(0.05, i as f64 * 0.025);
+        assert!(r > prev && r <= 0.05, "r_eff must increase in cap and stay <= rake_pct");
+        prev = r;
+    }
+
+    // 2. Zero rake (any cap, negative/NaN rake) reproduces the calibrated tables bit-for-bit.
+    for fmt in [TableFormat::HeadsUp, TableFormat::SixMax, TableFormat::FullRing] {
+        for rake in [
+            TableRake::NONE,
+            TableRake::new(0.0, 2.0),
+            TableRake::new(-0.01, 5.0),
+            TableRake::new(f64::NAN, 1.0),
+        ] {
+            let probs = rake_adjusted_archetypes(fmt, rake.effective());
+            for (k, (arch, nodes)) in archetypes_for_format(fmt).iter().enumerate() {
+                assert_eq!(*arch, ARCHETYPE_NAMES[k]);
+                for (i, (nk, row)) in nodes.iter().enumerate() {
+                    assert_eq!(*nk, CANONICAL_NODES[i]);
+                    for (j, (_, p)) in row.iter().enumerate() {
+                        assert_eq!(probs[k][i][j].to_bits(), p.to_bits(), "{fmt:?}:{arch}:{nk}");
+                    }
+                }
+            }
+            for nk in CANONICAL_NODES {
+                assert_eq!(
+                    gto_baseline_for_table(fmt, rake, nk).unwrap(),
+                    gto_baseline_for_format(fmt, nk).unwrap()
+                );
+            }
+        }
+    }
+
+    // 3. Continuity: a vanishing rake moves the priors by O(rake), never by a jump.
+    let tiny = rake_adjusted_archetypes(TableFormat::HeadsUp, effective_rake(1e-9, 2.0));
+    let zero = rake_adjusted_archetypes(TableFormat::HeadsUp, 0.0);
+    for k in 0..6 {
+        for i in 0..9 {
+            for j in 0..3 {
+                assert!((tiny[k][i][j] - zero[k][i][j]).abs() < 1e-8);
+            }
+        }
+    }
+
+    // 4. Profiles at a 0%-rake table are identical whether the rake is inferred or explicit.
+    let db = mem_db();
+    upsert_raked_table(&db, "z_tbl", "nlhe_hu", TableRake::new(0.0, 2.0));
+    let gto = policy_for_format(TableFormat::HeadsUp, "GTO_Reg");
+    simulate_hands_at_table(&db, "z_tbl", "z", &gto, 400, 777, "z", 0, Some(60), 0.0);
+    let m = OpponentModeler::new(db.clone());
+    let inferred = m.profile("z").unwrap();
+    assert_eq!(inferred.table_rake, TableRake::new(0.0, 2.0));
+    let explicit = m.profile_for_table("z", TableFormat::HeadsUp, TableRake::NONE).unwrap();
+    assert_eq!(inferred.to_value(), explicit.to_value());
+    for nk in CANONICAL_NODES {
+        let a = m.rnr_guidance("z", nk, None).unwrap();
+        let b = m.rnr_guidance_for_table("z", nk, TableFormat::HeadsUp, TableRake::NONE, None).unwrap();
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn rake_monotonicity_and_valid_distributions() {
+    // (c) Higher rake smoothly tightens GTO_Reg entry/call priors; every row of every archetype
+    // stays a valid distribution (non-negative, sums to 1) for all formats and any rake input.
+    let grid: Vec<f64> = (0..=60).map(|i| i as f64 * 0.0025).collect(); // 0% .. 15%
+    for fmt in [TableFormat::HeadsUp, TableFormat::SixMax, TableFormat::FullRing] {
+        for cap in [0.5, 1.0, 2.0, 3.0, 0.0] {
+            let mut prev: Option<ArchetypeProbs> = None;
+            for &rp in &grid {
+                let probs = rake_adjusted_archetypes(fmt, effective_rake(rp, cap));
+                for (k, nodes) in probs.iter().enumerate() {
+                    for (i, row) in nodes.iter().enumerate() {
+                        let n_act = node_actions(CANONICAL_NODES[i]).unwrap().len();
+                        let sum: f64 = row[..n_act].iter().sum();
+                        assert!((sum - 1.0).abs() < 1e-12, "{fmt:?} k={k} {} sum={sum}", CANONICAL_NODES[i]);
+                        assert!(row.iter().all(|p| *p >= 0.0 && *p <= 1.0));
+                    }
+                }
+                if let Some(pv) = prev {
+                    let g = |p: &ArchetypeProbs, nk: &str, j: usize| {
+                        p[0][CANONICAL_NODES.iter().position(|n| *n == nk).unwrap()][j]
+                    };
+                    let tol = 1e-15;
+                    // Preflop: RFI raise/limp down, fold up; vs open & vs 3-bet: call down, fold up.
+                    for nk in ["preflop_rfi", "preflop_vs_open", "preflop_vs_3bet"] {
+                        assert!(g(&probs, nk, 0) >= g(&pv, nk, 0) - tol, "{fmt:?} {nk} fold must rise");
+                        assert!(g(&probs, nk, 1) <= g(&pv, nk, 1) + tol, "{fmt:?} {nk} call must fall");
+                    }
+                    assert!(g(&probs, "preflop_rfi", 2) <= g(&pv, "preflop_rfi", 2) + tol);
+                    assert!(g(&probs, "preflop_vs_open", 2) >= g(&pv, "preflop_vs_open", 2) - tol);
+                    // Postflop facing bets: fold up, call and raise down (raked MDF).
+                    for nk in ["flop_vs_cbet", "turn_vs_bet", "river_vs_bet"] {
+                        assert!(g(&probs, nk, 0) >= g(&pv, nk, 0) - tol, "{fmt:?} {nk}");
+                        assert!(g(&probs, nk, 1) <= g(&pv, nk, 1) + tol, "{fmt:?} {nk}");
+                        assert!(g(&probs, nk, 2) <= g(&pv, nk, 2) + tol, "{fmt:?} {nk}");
+                    }
+                    // Unopened: bet frequency weakly decreasing.
+                    for nk in ["flop_cbet", "turn_barrel", "river_bet"] {
+                        assert!(g(&probs, nk, 1) <= g(&pv, nk, 1) + tol, "{fmt:?} {nk}");
+                    }
+                }
+                prev = Some(probs);
+            }
+        }
+    }
+
+    // Extreme / corrupt rake inputs still give valid distributions (clamped at MAX_EFFECTIVE_RAKE).
+    for r in [1.0, 5.0, 100.0, f64::INFINITY] {
+        let probs = rake_adjusted_archetypes(TableFormat::HeadsUp, effective_rake(r, 0.0));
+        for nodes in probs.iter() {
+            for (i, row) in nodes.iter().enumerate() {
+                let n_act = node_actions(CANONICAL_NODES[i]).unwrap().len();
+                let sum: f64 = row[..n_act].iter().sum();
+                assert!((sum - 1.0).abs() < 1e-12 && row.iter().all(|p| *p >= 0.0));
+            }
+        }
+    }
+
+    // Magnitudes at HU 5% / 2bb match the measured engine equilibrium shifts.
+    let hu = |nk: &str| gto_baseline_for_table(TableFormat::HeadsUp, RAKE_5_2, nk).unwrap();
+    let rfi = hu("preflop_rfi");
+    assert!((0.77..=0.79).contains(&rfi["raise"]), "HU BTN RFI at 5%/2bb: {rfi:?}");
+    let vso = hu("preflop_vs_open");
+    assert!((0.36..=0.38).contains(&vso["fold"]) && (0.46..=0.48).contains(&vso["call"]), "{vso:?}");
+    assert!((0.155..=0.165).contains(&vso["raise"]), "{vso:?}");
+    let vs3 = hu("preflop_vs_3bet");
+    assert!((0.49..=0.51).contains(&vs3["fold"]), "{vs3:?}");
+    for (nk, lo, hi) in [("flop_vs_cbet", 0.01, 0.025), ("turn_vs_bet", 0.01, 0.025), ("river_vs_bet", 0.01, 0.025)] {
+        let d = hu(nk)["fold"] - gto_baseline_for_format(TableFormat::HeadsUp, nk).unwrap()["fold"];
+        assert!((lo..=hi).contains(&d), "{nk} fold shift {d}");
+    }
+    let six = gto_baseline_for_table(TableFormat::SixMax, RAKE_5_2, "preflop_rfi").unwrap();
+    let d6 = gto_baseline_for_format(TableFormat::SixMax, "preflop_rfi").unwrap()["raise"] - six["raise"];
+    assert!((0.01..=0.02).contains(&d6), "6-max RFI tightening {d6}");
+
+    // Recreational archetypes ignore rake; regulars respond.
+    for arch in ["Loose_Passive", "Maniac"] {
+        for nk in CANONICAL_NODES {
+            assert_eq!(
+                archetype_node_for_table(TableFormat::HeadsUp, RAKE_5_2, arch, nk).unwrap().0,
+                archetype_node_for_format(TableFormat::HeadsUp, arch, nk).unwrap().to_vec()
+            );
+        }
+    }
+    for arch in ["GTO_Reg", "TAG", "LAG", "Nit"] {
+        let a = archetype_node_for_table(TableFormat::HeadsUp, RAKE_5_2, arch, "preflop_vs_open").unwrap();
+        let z = archetype_node_for_format(TableFormat::HeadsUp, arch, "preflop_vs_open").unwrap();
+        assert!(a["call"] < z[1].1 && a["fold"] > z[0].1, "{arch} must tighten under rake");
+    }
+
+    // Archetype separation is preserved under rake: the smallest per-node-averaged TV distance
+    // between GTO_Reg and any other archetype shrinks by at most 10%.
+    let sep = |probs: &ArchetypeProbs| -> f64 {
+        (1..6)
+            .map(|k| {
+                (0..9)
+                    .map(|i| 0.5 * (0..3).map(|j| (probs[0][i][j] - probs[k][i][j]).abs()).sum::<f64>())
+                    .sum::<f64>()
+                    / 9.0
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    for fmt in [TableFormat::HeadsUp, TableFormat::SixMax, TableFormat::FullRing] {
+        let s0 = sep(&rake_adjusted_archetypes(fmt, 0.0));
+        let s5 = sep(&rake_adjusted_archetypes(fmt, RAKE_5_2.effective()));
+        eprintln!("[archetype separation {fmt:?}] 0%={s0:.4} 5%/2bb={s5:.4}");
+        assert!(s5 >= 0.9 * s0, "{fmt:?}: separation {s0} -> {s5}");
+    }
+}
+
+#[test]
+fn monte_carlo_rake5_gto_rnr_false_positives_classification_and_drift() {
+    // (a) A stationary HU GTO player at a 5% / 2bb table: RNR is queried on ALL 9 nodes every
+    //     25 hands (16 seeds x 1,500 hands; this simulator reaches river nodes ~5x more often
+    //     than real HU play, so it is far stricter than the router's own queries).
+    //   * `model_rake5`: the modeler's own raked GTO_Reg prior.
+    //   * `engine_rake5`: the GTO engine's measured raked equilibrium (Track C 5% run: 13.2% RNR).
+    //   * `engine_rake0` (control, 0% table): isolates the one pre-existing 0%-rake calibration
+    //     gap of `ARCHETYPES_HU` (`river_vs_bet` fold 0.58 vs engine 0.64), which is unrelated to
+    //     rake and must stay bit-for-bit unchanged at 0%; it shows up identically at both rakes.
+    let engine_pol = hu_rake5_engine_policy();
+    let engine0_pol = hu_rake0_engine_policy();
+    let model_pol = policy_for_table(TableFormat::HeadsUp, RAKE_5_2, "GTO_Reg");
+    let river_idx = CANONICAL_NODES.iter().position(|n| *n == "river_vs_bet").unwrap();
+    for (label, pol, rake) in [
+        ("engine_rake0", &engine0_pol, TableRake::NONE),
+        ("engine_rake5", &engine_pol, RAKE_5_2),
+        ("model_rake5", &model_pol, RAKE_5_2),
+    ] {
+        let n_seeds = 16u64;
+        type SeedResult = (usize, usize, usize, bool, usize, usize, bool, [usize; 9], [usize; 9]);
+        let results: Vec<SeedResult> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_seeds)
+                .map(|k| {
+                    let pol = pol.clone();
+                    s.spawn(move || {
+                        let db = Arc::new(PoketextDb::open_memory().unwrap());
+                        upsert_raked_table(&db, "r5_tbl", "nlhe_hu", rake);
+                        let modeler = OpponentModeler::new(db.clone());
+                        let (mut act, mut tot, mut act_old, mut drift_alerts, mut drift_checks) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize);
+                        let (mut by_node, mut by_node_old) = ([0usize; 9], [0usize; 9]);
+                        let stride = 25usize;
+                        for c in 0..(1_500 / stride) {
+                            simulate_hands_at_table(
+                                &db,
+                                "r5_tbl",
+                                "gto5",
+                                &pol,
+                                stride,
+                                70_000 + k * 1000 + c as u64,
+                                &format!("r{c}"),
+                                c * stride,
+                                Some(60),
+                                0.0,
+                            );
+                            for (ni, nk) in CANONICAL_NODES.iter().enumerate() {
+                                let g = modeler.rnr_guidance("gto5", nk, None).unwrap();
+                                tot += 1;
+                                if g.rnr_p > 1e-6 {
+                                    act += 1;
+                                    by_node[ni] += 1;
+                                }
+                                let old = modeler
+                                    .rnr_guidance_for_table("gto5", nk, TableFormat::HeadsUp, TableRake::NONE, None)
+                                    .unwrap();
+                                if old.rnr_p > 1e-6 {
+                                    act_old += 1;
+                                    by_node_old[ni] += 1;
+                                }
+                            }
+                            if (c + 1) % 2 == 0 {
+                                drift_checks += 1;
+                                if modeler.profile("gto5").unwrap().drift_alert.is_some() {
+                                    drift_alerts += 1;
+                                }
+                            }
+                        }
+                        let prof = modeler.profile("gto5").unwrap();
+                        assert_eq!(prof.table_rake, rake);
+                        assert_eq!(prof.table_format, TableFormat::HeadsUp);
+                        (
+                            act,
+                            tot,
+                            act_old,
+                            prof.dominant_archetype == "GTO_Reg",
+                            drift_alerts,
+                            drift_checks,
+                            prof.drift_alert.is_some(),
+                            by_node,
+                            by_node_old,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let act: usize = results.iter().map(|r| r.0).sum();
+        let tot: usize = results.iter().map(|r| r.1).sum();
+        let act_old: usize = results.iter().map(|r| r.2).sum();
+        let gto_ok = results.iter().filter(|r| r.3).count();
+        let d_alerts: usize = results.iter().map(|r| r.4).sum();
+        let d_checks: usize = results.iter().map(|r| r.5).sum();
+        let d_end = results.iter().filter(|r| r.6).count();
+        let per_node = |f: fn(&SeedResult) -> &[usize; 9]| -> String {
+            CANONICAL_NODES
+                .iter()
+                .enumerate()
+                .map(|(i, nk)| format!("{nk}={}", results.iter().map(|r| f(r)[i]).sum::<usize>()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        eprintln!("[RNR HU 5%/2bb {label}] rake-aware by node: {}", per_node(|r| &r.7));
+        eprintln!("[RNR HU 5%/2bb {label}] 0%-rake by node:    {}", per_node(|r| &r.8));
+        let fp = act as f64 / tot as f64;
+        let fp_old = act_old as f64 / tot as f64;
+        eprintln!(
+            "[RNR HU 5%/2bb {label}] rake-aware FP={act}/{tot} ({:.2}%) | 0%-rake priors FP={act_old}/{tot} ({:.2}%) | GTO_Reg={gto_ok}/16 | drift periodic={d_alerts}/{d_checks} end={d_end}/16",
+            fp * 100.0,
+            fp_old * 100.0
+        );
+        let river: usize = results.iter().map(|r| r.7[river_idx]).sum();
+        let river_old: usize = results.iter().map(|r| r.8[river_idx]).sum();
+        let tot_node = tot / CANONICAL_NODES.len();
+        let fp_ex_river = (act - river) as f64 / (tot - tot_node) as f64;
+        eprintln!(
+            "[RNR HU {label}] excluding river_vs_bet: {}/{} ({:.2}%) | river_vs_bet: {river}/{tot_node} ({:.2}%)",
+            act - river,
+            tot - tot_node,
+            fp_ex_river * 100.0,
+            100.0 * river as f64 / tot_node as f64
+        );
+        match label {
+            "engine_rake0" => {
+                // 0% table: rake-aware and 0%-rake priors are the same model, bit for bit.
+                assert_eq!(act, act_old, "{label}: 0%-rake table must be unchanged");
+                assert!(fp_ex_river < 0.01, "{label}: {:.2}%", fp_ex_river * 100.0);
+            }
+            "engine_rake5" => {
+                assert!(fp_ex_river < 0.01, "{label}: FP excl. river {:.2}%", fp_ex_river * 100.0);
+                assert!(fp_old > 3.0 * fp, "{label}: 0%-rake priors should be far worse");
+                // The residual river_vs_bet activations come from the pre-existing 0%-rake table
+                // gap (see the 0% control), not from the rake adjustment: on the same raked data
+                // the rake-aware model never fires more on the river than the 0%-rake priors.
+                assert!(river <= river_old, "{label}: river {river} > 0%-rake priors {river_old}");
+            }
+            _ => {
+                assert!(fp < 0.01, "{label}: rake-aware RNR FP {:.2}%", fp * 100.0);
+                assert!(fp_old > 3.0 * fp, "{label}: 0%-rake priors should be far worse");
+            }
+        }
+        assert_eq!(gto_ok, 16, "{label}: GTO_Reg classification {gto_ok}/16");
+        assert_eq!(d_end, 0, "{label}: end-of-session drift alerts {d_end}/16");
+        assert!(d_alerts as f64 / d_checks as f64 <= 0.01, "{label}: drift {d_alerts}/{d_checks}");
+    }
+}
+
+#[test]
+fn rake5_exploitable_archetypes_activate_rnr_and_classify() {
+    // (b) Under 5% / 2bb rake, exploitable HU archetypes still activate RNR on their leaky node
+    //     (8/8 seeds x 300 hands) whether they adapt to the rake (rake-adjusted priors) or ignore
+    //     it (0%-rake play at a raked table), and all 6 archetypes classify correctly.
+    let exploit_cases = [
+        ("Loose_Passive", "flop_vs_cbet"),
+        ("Nit", "preflop_rfi"),
+        ("LAG", "flop_cbet"),
+        ("Maniac", "flop_cbet"),
+    ];
+    for (arch, key_node) in exploit_cases {
+        for (variant, pol) in [
+            ("rake-adapted", policy_for_table(TableFormat::HeadsUp, RAKE_5_2, arch)),
+            ("rake-ignoring", policy_for_format(TableFormat::HeadsUp, arch)),
+        ] {
+            let mut activated = 0usize;
+            let mut classified = 0usize;
+            for k in 0..8u64 {
+                let db = mem_db();
+                upsert_raked_table(&db, "x_tbl", "nlhe_hu", RAKE_5_2);
+                let modeler = OpponentModeler::new(db.clone());
+                simulate_hands_at_table(&db, "x_tbl", "v", &pol, 300, 12_000 + k * 97, "x", 0, None, 0.0);
+                if modeler.rnr_guidance("v", key_node, None).unwrap().rnr_p > 0.08 {
+                    activated += 1;
+                }
+                if modeler.profile("v").unwrap().dominant_archetype == arch {
+                    classified += 1;
+                }
+            }
+            eprintln!("[RNR exploit HU 5%/2bb {arch:14} {variant:13} @ {key_node}] activated={activated}/8 classified={classified}/8");
+            assert_eq!(activated, 8, "{arch} ({variant}) RNR activation {activated}/8 on {key_node}");
+            assert!(classified >= 7, "{arch} ({variant}) classification {classified}/8");
+        }
+    }
+
+    // Classification accuracy, 48 seeds x 250 hands per (format, archetype, rake) cell, each
+    // archetype playing its own priors at that rake: 5%/2bb must not be materially worse than 0%.
+    const N: u64 = 48;
+    let cells: Vec<(TableFormat, &str, &str)> = [
+        (TableFormat::HeadsUp, "nlhe_hu"),
+        (TableFormat::SixMax, "nlhe_6max"),
+        (TableFormat::FullRing, "nlhe_9max"),
+    ]
+    .iter()
+    .flat_map(|&(f, g)| ARCHETYPE_NAMES.iter().map(move |a| (f, g, *a)))
+    .collect();
+    let acc: Vec<(usize, usize)> = std::thread::scope(|s| {
+        let handles: Vec<_> = cells
+            .iter()
+            .map(|&(fmt, game_type, arch)| {
+                s.spawn(move || {
+                    let mut correct = [0usize; 2];
+                    for (ri, rake) in [TableRake::NONE, RAKE_5_2].into_iter().enumerate() {
+                        let pol = policy_for_table(fmt, rake, arch);
+                        for k in 0..N {
+                            let db = mem_db();
+                            upsert_raked_table(&db, "c_tbl", game_type, rake);
+                            let modeler = OpponentModeler::new(db.clone());
+                            simulate_hands_at_table(&db, "c_tbl", "v", &pol, 250, 31_000 + k * 131, "c", 0, None, 0.0);
+                            let prof = modeler.profile("v").unwrap();
+                            assert_eq!((prof.table_format, prof.table_rake), (fmt, rake));
+                            if prof.dominant_archetype == arch {
+                                correct[ri] += 1;
+                            }
+                        }
+                    }
+                    (correct[0], correct[1])
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let (mut tot0, mut tot5) = (0usize, 0usize);
+    for (&(fmt, _, arch), &(c0, c5)) in cells.iter().zip(&acc) {
+        eprintln!("[classification {fmt:?} {arch:14}] 0%: {c0}/{N}  5%/2bb: {c5}/{N}");
+        tot0 += c0;
+        tot5 += c5;
+        if fmt == TableFormat::HeadsUp {
+            assert_eq!((c0, c5), (N as usize, N as usize), "HU {arch}: {c0}/{c5}");
+        }
+        assert!(c5 + 5 >= c0, "{fmt:?} {arch}: 5%/2bb accuracy {c5}/{N} vs 0% {c0}/{N}");
+    }
+    let n_all = cells.len() * N as usize;
+    eprintln!("[classification overall] 0%: {tot0}/{n_all}  5%/2bb: {tot5}/{n_all}");
+    assert!(tot5 as f64 >= 0.97 * n_all as f64, "overall 5%/2bb accuracy {tot5}/{n_all}");
+}
+
+#[test]
+fn cold_cache_reopen_preserves_table_rake_inference() {
+    // (d) Table rake metadata is cached from upsert_table, updated live, and lazily reloaded from
+    //     `tables` after a cold reopen (zero schema changes); NULL rake columns load as no rake.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rake_reopen.db");
+    let gto5 = policy_for_table(TableFormat::HeadsUp, RAKE_5_2, "GTO_Reg");
+    let (warm_profile, warm_rnr) = {
+        let db = Arc::new(PoketextDb::open(&path).unwrap());
+        upsert_raked_table(&db, "t_r5", "nlhe_hu", RAKE_5_2);
+        upsert_raked_table(&db, "t_6r", "nlhe_6max", TableRake::new(0.05, 3.0));
+        simulate_hands_at_table(&db, "t_r5", "p5", &gto5, 300, 4242, "w", 0, None, 0.0);
+        let six = policy_for_table(TableFormat::SixMax, TableRake::new(0.05, 3.0), "TAG");
+        simulate_hands_at_table(&db, "t_6r", "p6", &six, 200, 4343, "s", 0, None, 0.0);
+
+        let meta = db.player_table_meta("p5").unwrap().unwrap();
+        assert_eq!(meta, TableMeta { game_type: Some(b("nlhe_hu")), rake_pct: 0.05, rake_cap_bb: 2.0 });
+        assert_eq!(db.player_game_type("p5").unwrap().as_deref(), Some("nlhe_hu"));
+        let m = OpponentModeler::new(db.clone());
+        let prof = m.profile("p5").unwrap();
+        assert_eq!((prof.table_format, prof.table_rake), (TableFormat::HeadsUp, RAKE_5_2));
+        let g = m.rnr_guidance("p5", "preflop_vs_open", None).unwrap();
+        assert_eq!(
+            g.gto_reference,
+            gto_baseline_for_table(TableFormat::HeadsUp, RAKE_5_2, "preflop_vs_open").unwrap()
+        );
+        let p6 = m.profile("p6").unwrap();
+        assert_eq!((p6.table_format, p6.table_rake), (TableFormat::SixMax, TableRake::new(0.05, 3.0)));
+
+        // Live upsert to 0% updates the cache immediately: identical to explicit 0%-rake priors.
+        upsert_raked_table(&db, "t_r5", "nlhe_hu", TableRake::NONE);
+        let zero = m.profile("p5").unwrap();
+        assert_eq!(zero.table_rake, TableRake::NONE);
+        assert_eq!(
+            zero.to_value(),
+            m.profile_for_table("p5", TableFormat::HeadsUp, TableRake::NONE).unwrap().to_value()
+        );
+        upsert_raked_table(&db, "t_r5", "nlhe_hu", RAKE_5_2);
+        (m.profile("p5").unwrap(), m.rnr_guidance("p5", "preflop_vs_open", None).unwrap())
+    };
+
+    // Cold reopen: identical inference, profile, and guidance.
+    {
+        let db2 = Arc::new(PoketextDb::open(&path).unwrap());
+        assert_eq!(db2.player_table_meta("p6").unwrap().unwrap().rake_cap_bb, 3.0);
+        let m2 = OpponentModeler::new(db2.clone());
+        let prof2 = m2.profile("p5").unwrap();
+        assert_eq!((prof2.table_format, prof2.table_rake), (TableFormat::HeadsUp, RAKE_5_2));
+        assert_eq!(prof2.to_value(), warm_profile.to_value());
+        assert_eq!(m2.rnr_guidance("p5", "preflop_vs_open", None).unwrap(), warm_rnr);
+        let p6 = m2.profile("p6").unwrap();
+        assert_eq!((p6.table_format, p6.table_rake), (TableFormat::SixMax, TableRake::new(0.05, 3.0)));
+    }
+
+    // A legacy row with NULL rake columns (and a player with no table row) -> no rake.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE tables SET rake_pct = NULL, rake_cap_bb = NULL WHERE table_id = 't_r5'",
+            [],
+        )
+        .unwrap();
+    }
+    let db3 = Arc::new(PoketextDb::open(&path).unwrap());
+    let meta = db3.player_table_meta("p5").unwrap().unwrap();
+    assert_eq!((meta.rake_pct, meta.rake_cap_bb), (0.0, 0.0));
+    let m3 = OpponentModeler::new(db3.clone());
+    let prof3 = m3.profile("p5").unwrap();
+    assert_eq!(prof3.table_rake, TableRake::NONE);
+    assert_eq!(
+        prof3.to_value(),
+        m3.profile_for_table("p5", TableFormat::HeadsUp, TableRake::NONE).unwrap().to_value()
+    );
+    assert!(db3.player_table_meta("nobody").unwrap().is_none());
+    let m_def = OpponentModeler::new(db3.clone()).with_default_rake(RAKE_5_2);
+    db3.record_hand(&flop_vs_cbet_hand("no_tbl_1", "untabled", 1, "call", 0.0, 6.0)).unwrap();
+    let unt = m_def.profile("untabled").unwrap();
+    assert_eq!((unt.table_format, unt.table_rake), (TableFormat::SixMax, RAKE_5_2));
+}

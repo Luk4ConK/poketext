@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use poketext_core::{HandRecord, OpponentModel};
+use poketext_core::{HandRecord, OpponentModel, TableRecord};
 use poketext_storage::opponent::ARCHETYPES;
 use poketext_storage::{default_table_record, OpponentModeler, PoketextDb};
 use rand::rngs::StdRng;
@@ -26,7 +26,17 @@ fn sample_action(probs: &[(&'static str, f64)], rng: &mut StdRng) -> &'static st
 }
 
 fn populate_db(db: &PoketextDb, player_id: &str, num_hands: usize, seed: u64) -> f64 {
-    db.upsert_table(&default_table_record("bench_tbl")).unwrap();
+    populate_db_at_table(db, player_id, num_hands, seed, default_table_record("bench_tbl"))
+}
+
+fn populate_db_at_table(
+    db: &PoketextDb,
+    player_id: &str,
+    num_hands: usize,
+    seed: u64,
+    table: TableRecord,
+) -> f64 {
+    db.upsert_table(&table).unwrap();
     let (_, nodes) = ARCHETYPES.iter().find(|(a, _)| *a == "GTO_Reg").unwrap();
     let pol = |nk: &str| nodes.iter().find(|(k, _)| *k == nk).unwrap().1;
     let mut rng = StdRng::seed_from_u64(seed);
@@ -104,7 +114,7 @@ fn populate_db(db: &PoketextDb, player_id: &str, num_hands: usize, seed: u64) ->
         let net = rng.gen_range(-12.0..12.0);
         db.record_hand(&HandRecord {
             hand_id: format!("bh_{i}"),
-            table_id: "bench_tbl".into(),
+            table_id: table.table_id.clone(),
             deal_id: i as i64,
             board,
             pot_bb: 12.0,
@@ -194,5 +204,26 @@ fn main() {
     println!("rnr_guidance      : mean={rnr_mean:8.2} us  p50={rnr_p50:7.2} us  p95={rnr_p95:7.2} us");
     println!("get_rnr_guidance  : mean={trait_rnr_mean:8.2} us  p50={trait_rnr_p50:7.2} us  p95={trait_rnr_p95:7.2} us");
     println!("get_profile (JSON): mean={trait_prof_mean:8.2} us  p50={trait_prof_p50:7.2} us  p95={trait_prof_p95:7.2} us");
+
+    // Same workload at a 5% / 2bb raked table (rake-adjusted priors on every call).
+    let db5 = Arc::new(PoketextDb::open_memory().unwrap());
+    populate_db_at_table(
+        &db5,
+        pid,
+        1500,
+        2026,
+        TableRecord { rake_pct: 0.05, rake_cap_bb: 2.0, ..default_table_record("bench_tbl") },
+    );
+    let modeler5 = OpponentModeler::new(db5.clone());
+    let (prof5_mean, prof5_p50, prof5_p95) = bench_us(iters, || {
+        let p = modeler5.profile(pid).unwrap();
+        sink += p.max_drift_score;
+    });
+    let (rnr5_mean, rnr5_p50, rnr5_p95) = bench_us(iters, || {
+        let g = modeler5.rnr_guidance(pid, "flop_vs_cbet", None).unwrap();
+        sink += g.rnr_p;
+    });
+    println!("profile (5%/2bb)  : mean={prof5_mean:8.2} us  p50={prof5_p50:7.2} us  p95={prof5_p95:7.2} us");
+    println!("rnr_guidance 5%   : mean={rnr5_mean:8.2} us  p50={rnr5_p50:7.2} us  p95={rnr5_p95:7.2} us");
     println!("(sink={sink:.4})");
 }
