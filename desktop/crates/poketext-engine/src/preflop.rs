@@ -169,6 +169,21 @@ pub fn default_range_tables() -> RangeTables {
     d.insert("nlhe_6max".into(), six);
     d
 }
+/// Smooth cap-aware effective rake matching `poketext-storage::effective_rake`:
+/// `r_eff = rake_pct * (1 - exp(-rake_cap_bb / (rake_pct * 20.0)))` when `rake_cap_bb > 0`,
+/// else `rake_pct` (and `0.0` whenever `rake_pct <= 0` or non-finite).
+pub fn effective_preflop_rake(rake_pct: f64, rake_cap_bb: f64) -> f64 {
+    if !rake_pct.is_finite() || rake_pct <= 0.0 {
+        return 0.0;
+    }
+    let r = rake_pct.min(1.0);
+    if rake_cap_bb.is_finite() && rake_cap_bb > 0.0 {
+        r * (-(-(rake_cap_bb / (r * 20.0))).exp_m1())
+    } else {
+        r
+    }
+}
+
 /// Calling frequency when the hero faces an all-in (raising is not legal). Re-raising hands want
 /// the money in, so their full-weight (value) raise mass becomes a call, and premiums always
 /// call; mixed-weight raises are the bluff part of the table and fold, since there is no fold
@@ -292,7 +307,13 @@ impl PreflopEngine {
         let call = s.to_call();
         let bb = s.big_blind;
         let eff = s.effective_stack_bb();
-        let rake = (s.rake_pct * 3.0).clamp(0.0, 0.25);
+        let rake_cap_bb = if s.rake_cap.is_finite() && s.rake_cap > 0.0 && bb > 0.0 {
+            s.rake_cap / bb
+        } else {
+            0.0
+        };
+        let r_eff = effective_preflop_rake(s.rake_pct, rake_cap_bb);
+        let rake = (r_eff * 3.0).clamp(0.0, 0.25);
         let bunch = if gt == "nlhe_6max" {
             0.025 * folds as f64
         } else {
@@ -390,7 +411,7 @@ impl PreflopEngine {
                     && base == 0.0
                     && p == 0.0
                     && cancall
-                    && s.rake_pct < 0.03
+                    && r_eff < 0.03
                 {
                     let lim = if h.ends_with('s') { 0.15 } else { 0.0 };
                     (
@@ -1075,6 +1096,115 @@ mod tests {
         assert!(
             a.strategy.get("call").copied().unwrap_or(0.0)
                 > b.strategy.get("call").copied().unwrap_or(0.0)
+        );
+    }
+
+    #[test]
+    fn cap_aware_preflop_rake_monotonicity_and_zero_invariance() {
+        // 1. 0% rake is bit-identical regardless of cap.
+        assert_eq!(effective_preflop_rake(0.0, 0.0), 0.0);
+        assert_eq!(effective_preflop_rake(0.0, 1.0), 0.0);
+        assert_eq!(effective_preflop_rake(0.0, 3.0), 0.0);
+        assert_eq!(effective_preflop_rake(-0.05, 2.0), 0.0);
+        assert_eq!(effective_preflop_rake(f64::NAN, 2.0), 0.0);
+
+        // 2. Strictly monotone in rake_cap_bb (at fixed rake_pct = 5%) and in rake_pct (at fixed cap).
+        let r5_1 = effective_preflop_rake(0.05, 1.0);
+        let r5_2 = effective_preflop_rake(0.05, 2.0);
+        let r5_3 = effective_preflop_rake(0.05, 3.0);
+        let r5_u = effective_preflop_rake(0.05, 0.0);
+        assert!(0.0 < r5_1 && r5_1 < r5_2 && r5_2 < r5_3 && r5_3 < r5_u);
+        assert!((r5_u - 0.05).abs() < 1e-12);
+        assert!((r5_2 - 0.05 * (1.0 - (-2.0_f64).exp())).abs() < 1e-12);
+        let r2_2 = effective_preflop_rake(0.02, 2.0);
+        let r8_2 = effective_preflop_rake(0.08, 2.0);
+        assert!(r2_2 < r5_2 && r5_2 < r8_2);
+
+        // 3. End-to-end PreflopEngine::evaluate on BB vs open (98s) and BTN RFI (63s):
+        //    0% rake (any cap) is bit-identical, and 5%/1bb < 5%/2bb < 5%/3bb < 5%/uncapped tightening.
+        let make_vs_open = |rake_pct: f64, rake_cap_bb: f64| {
+            let seats = vec![
+                SeatState {
+                    seat: 0,
+                    player_id: "p0".into(),
+                    stack: 99.0,
+                    committed_street: 1.0,
+                    committed_total: 1.0,
+                    in_hand: true,
+                    all_in: false,
+                },
+                SeatState {
+                    seat: 1,
+                    player_id: "p1".into(),
+                    stack: 97.5,
+                    committed_street: 2.5,
+                    committed_total: 2.5,
+                    in_hand: true,
+                    all_in: false,
+                },
+            ];
+            let mut s = GameState::new(
+                "cap-rake",
+                Street::Preflop,
+                0,
+                1,
+                ["9s".into(), "8s".into()],
+                vec![],
+                seats,
+            );
+            s.legal_actions = vec![
+                LegalAction::new(ActionType::Fold, 0.0, 0.0),
+                LegalAction::new(ActionType::Call, 2.5, 2.5),
+                LegalAction::new(ActionType::Raise, 8.0, 100.0),
+            ];
+            s.actions = vec![ActionEvent {
+                street: Street::Preflop,
+                seat: 1,
+                action: ActionType::Raise,
+                amount: 2.5,
+            }];
+            s.rake_pct = rake_pct;
+            s.rake_cap = rake_cap_bb * s.big_blind;
+            s
+        };
+
+        let mut pf = PreflopEngine::default();
+        let z0 = pf.evaluate(&make_vs_open(0.0, 0.0), 0.0, None).unwrap();
+        let z2 = pf.evaluate(&make_vs_open(0.0, 2.0), 0.0, None).unwrap();
+        assert_eq!(z0.strategy, z2.strategy, "0% rake must be bit-identical across caps");
+
+        let c0 = z0.strategy.get("call").copied().unwrap_or(0.0);
+        let c1 = pf
+            .evaluate(&make_vs_open(0.05, 1.0), 0.0, None)
+            .unwrap()
+            .strategy
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
+        let c2 = pf
+            .evaluate(&make_vs_open(0.05, 2.0), 0.0, None)
+            .unwrap()
+            .strategy
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
+        let c3 = pf
+            .evaluate(&make_vs_open(0.05, 3.0), 0.0, None)
+            .unwrap()
+            .strategy
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
+        let cu = pf
+            .evaluate(&make_vs_open(0.05, 0.0), 0.0, None)
+            .unwrap()
+            .strategy
+            .get("call")
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            c0 > c1 && c1 > c2 && c2 > c3 && c3 > cu,
+            "BB call must strictly tighten with cap: 0%={c0:.5}, 5%/1bb={c1:.5}, 5%/2bb={c2:.5}, 5%/3bb={c3:.5}, 5%/uncap={cu:.5}"
         );
     }
 

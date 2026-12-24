@@ -473,6 +473,62 @@ fn hu_preflop_frequencies_match_solver_calibration() {
     assert!(btn_v3_5 < btn_v3_0, "5% rake must tighten HU BTN vs 3-bet ({btn_v3_0:.3} -> {btn_v3_5:.3})");
 }
 
+#[test]
+fn preflop_cap_aware_rake_tightens_monotonically_across_169_hands() {
+    let mut e = PreflopEngine::default();
+    let classes = audit::hand_classes();
+    let measure = |e: &mut PreflopEngine, rake_pct: f64, rake_cap_bb: f64| {
+        let mut tot = 0.0;
+        let (mut btn_open, mut bb_call, mut btn_c3) = (0.0, 0.0, 0.0);
+        for (_, c, cnt) in &classes {
+            let mut s_rfi = preflop_state(2, 0, PreflopScenario::Rfi, 100.0, rake_pct, *c).unwrap();
+            s_rfi.rake_cap = rake_cap_bb * s_rfi.big_blind;
+            let p_open = get(&e.evaluate(&s_rfi, 0.0, None).unwrap().strategy, "raise");
+
+            let mut s_vo = preflop_state(2, 1, PreflopScenario::VsOpen, 100.0, rake_pct, *c).unwrap();
+            s_vo.rake_cap = rake_cap_bb * s_vo.big_blind;
+            let p_bb_call = get(&e.evaluate(&s_vo, 0.0, None).unwrap().strategy, "call");
+
+            let mut s_v3 = preflop_state(2, 0, PreflopScenario::Vs3Bet, 100.0, rake_pct, *c).unwrap();
+            s_v3.rake_cap = rake_cap_bb * s_v3.big_blind;
+            let p_c3 = get(&e.evaluate(&s_v3, 0.0, None).unwrap().strategy, "call");
+
+            tot += cnt;
+            btn_open += cnt * p_open;
+            bb_call += cnt * p_bb_call;
+            btn_c3 += cnt * p_c3;
+        }
+        (btn_open / tot, bb_call / tot, btn_c3 / tot)
+    };
+
+    // 0% rake is bit-identical across all cap values.
+    let z0 = measure(&mut e, 0.0, 0.0);
+    let z2 = measure(&mut e, 0.0, 2.0);
+    assert_eq!(z0, z2, "0% rake must be bit-identical across caps");
+
+    // 5% rake strictly tightens: 0% > 5%/1bb > 5%/2bb > 5%/3bb > 5%/uncapped.
+    let r1 = measure(&mut e, 0.05, 1.0);
+    let r2 = measure(&mut e, 0.05, 2.0);
+    let r3 = measure(&mut e, 0.05, 3.0);
+    let ru = measure(&mut e, 0.05, 0.0);
+
+    assert!(
+        z0.0 > r1.0 && r1.0 > r2.0 && r2.0 > r3.0 && r3.0 > ru.0,
+        "HU BTN RFI must tighten monotonically with cap: 0%={:.4} 1bb={:.4} 2bb={:.4} 3bb={:.4} uncap={:.4}",
+        z0.0, r1.0, r2.0, r3.0, ru.0
+    );
+    assert!(
+        z0.1 > r1.1 && r1.1 > r2.1 && r2.1 > r3.1 && r3.1 > ru.1,
+        "HU BB call vs open must tighten monotonically with cap: 0%={:.4} 1bb={:.4} 2bb={:.4} 3bb={:.4} uncap={:.4}",
+        z0.1, r1.1, r2.1, r3.1, ru.1
+    );
+    assert!(
+        z0.2 > r1.2 && r1.2 > r2.2 && r2.2 > r3.2 && r3.2 > ru.2,
+        "HU BTN call vs 3-bet must tighten monotonically with cap: 0%={:.4} 1bb={:.4} 2bb={:.4} 3bb={:.4} uncap={:.4}",
+        z0.2, r1.2, r2.2, r3.2, ru.2
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------------------------

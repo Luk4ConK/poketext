@@ -1,6 +1,6 @@
-//! Depth-limited flop and turn solves, including a bounded suit-isomorphic flop cache.
+//! Depth-limited flop and turn solves, including bounded suit-isomorphic flop and turn caches.
 use crate::{
-    isomorphism::{canonicalize_flop, CanonicalFlop},
+    isomorphism::{canonicalize_flop, canonicalize_turn, CanonicalFlop, CanonicalTurn},
     native,
     ranges::HandRange,
     subgame_cfr::{prepare_range_items, RiverDCFRSolver, RiverSolveResult, RiverSolverConfig},
@@ -56,12 +56,52 @@ impl Default for PostflopDepthLimitedConfig {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnCacheKey {
+    board: [Card; 4],
+    oop_hash: u64,
+    ip_hash: u64,
+    oop_len: usize,
+    ip_len: usize,
+    spr_q: i64,
+    c0_q: i64,
+    c1_q: i64,
+    cap_q: i64,
+    rake_q: i64,
+    acting: u8,
+    checks: u8,
+    raises: u8,
+    two_street: bool,
+}
+
+fn hash_canonical_range(hr: &HandRange, board: &[Card; 4]) -> (u64, usize) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut count = 0usize;
+    for (&c, &w) in &hr.weights {
+        if !w.is_finite() || w <= 0.0 || board.contains(&c.0) || board.contains(&c.1) {
+            continue;
+        }
+        count += 1;
+        let pair = ((c.0 as u64) << 8) | (c.1 as u64);
+        h ^= pair;
+        h = h.wrapping_mul(0x100000001b3);
+        // Normalize -0.0 to +0.0 before hashing bits.
+        let bits = if w == 0.0 { 0u64 } else { w.to_bits() };
+        h ^= bits;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h, count)
+}
+
 #[derive(Debug)]
 pub struct DepthLimitedPostflopSolver {
     pub config: PostflopDepthLimitedConfig,
     cache: Mutex<VecDeque<(String, RiverSolveResult)>>,
     pub cache_hits: Mutex<usize>,
     pub cache_misses: Mutex<usize>,
+    turn_cache: Mutex<VecDeque<(TurnCacheKey, RiverSolveResult)>>,
+    pub turn_cache_hits: Mutex<usize>,
+    pub turn_cache_misses: Mutex<usize>,
 }
 impl Default for DepthLimitedPostflopSolver {
     fn default() -> Self {
@@ -100,6 +140,9 @@ impl DepthLimitedPostflopSolver {
             cache: Mutex::new(VecDeque::new()),
             cache_hits: Mutex::new(0),
             cache_misses: Mutex::new(0),
+            turn_cache: Mutex::new(VecDeque::new()),
+            turn_cache_hits: Mutex::new(0),
+            turn_cache_misses: Mutex::new(0),
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -126,6 +169,133 @@ impl DepthLimitedPostflopSolver {
         if board.len() != 4 {
             anyhow::bail!("solve_turn expects 4 board cards, got {}", board.len())
         }
+        if !pot.is_finite() || pot <= 0.0 {
+            anyhow::bail!("pot_before_turn must be positive")
+        }
+        if !stack.is_finite() || !c0.is_finite() || !c1.is_finite() {
+            anyhow::bail!("stack and street contributions must be finite numbers")
+        }
+        let pure_gto = !rnr.is_finite() || rnr <= 1e-9;
+        if pure_gto {
+            let iso = canonicalize_turn(board)?;
+            let co = transform_range_turn(oop, &iso);
+            let ci = transform_range_turn(ip, &iso);
+            let cm = must.map(|c| iso.map_combo(c));
+            let spr = stack / pot;
+            let c0n = c0 / pot;
+            let c1n = c1 / pot;
+            let capn = if cap.is_finite() && cap > 0.0 {
+                cap / pot
+            } else {
+                0.0
+            };
+            let rake_norm = if rake.is_finite() && rake > 0.0 {
+                rake
+            } else {
+                0.0
+            };
+            let (oop_hash, oop_len) = hash_canonical_range(&co, &iso.canonical_cards);
+            let (ip_hash, ip_len) = hash_canonical_range(&ci, &iso.canonical_cards);
+            let q6 = |x: f64| (x * 1_000_000.0).round() as i64;
+            let key = TurnCacheKey {
+                board: iso.canonical_cards,
+                oop_hash,
+                ip_hash,
+                oop_len,
+                ip_len,
+                spr_q: q6(spr),
+                c0_q: q6(c0n),
+                c1_q: q6(c1n),
+                cap_q: q6(capn),
+                rake_q: q6(rake_norm),
+                acting: acting as u8,
+                checks: checks.min(u8::MAX as usize) as u8,
+                raises: raises.min(u8::MAX as usize) as u8,
+                two_street: self.config.enable_two_street_turn,
+            };
+            if self.config.cache_capacity > 0 {
+                let mut cache = self.turn_cache.lock();
+                if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                    let (_, res) = cache.remove(pos).unwrap();
+                    let target = if acting == 0 {
+                        &res.oop_combos
+                    } else {
+                        &res.ip_combos
+                    };
+                    if cm.is_none_or(|c| target.contains(&c)) {
+                        *self.turn_cache_hits.lock() += 1;
+                        cache.push_back((key, res.clone()));
+                        drop(cache);
+                        return Ok(unmap_scale_turn(&res, &iso, pot, stack));
+                    }
+                    cache.push_back((key, res));
+                }
+            }
+            *self.turn_cache_misses.lock() += 1;
+            let res = self.solve_turn_uncached(
+                &iso.canonical_cards,
+                &co,
+                &ci,
+                1.0,
+                spr,
+                acting,
+                c0n,
+                c1n,
+                checks,
+                raises,
+                cm,
+                rake,
+                capn,
+                0.0,
+                None,
+                None,
+                budget,
+            )?;
+            let should_cache = self.config.cache_capacity > 0
+                && cm.is_none_or(|c| {
+                    if acting == 0 {
+                        co.weights.contains_key(&c)
+                    } else {
+                        ci.weights.contains_key(&c)
+                    }
+                });
+            if should_cache {
+                let mut cache = self.turn_cache.lock();
+                cache.push_back((key, res.clone()));
+                while cache.len() > self.config.cache_capacity {
+                    cache.pop_front();
+                }
+            }
+            return Ok(unmap_scale_turn(&res, &iso, pot, stack));
+        }
+        // RNR active (`rnr > 1e-9`): strictly bypass the canonical turn cache.
+        self.solve_turn_uncached(
+            board, oop, ip, pot, stack, acting, c0, c1, checks, raises, must, rake, cap, rnr, bias,
+            unopened, budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_turn_uncached(
+        &self,
+        board: &[Card],
+        oop: &HandRange,
+        ip: &HandRange,
+        pot: f64,
+        stack: f64,
+        acting: usize,
+        c0: f64,
+        c1: f64,
+        checks: usize,
+        raises: usize,
+        must: Option<Combo>,
+        rake: f64,
+        cap: f64,
+        rnr: f64,
+        bias: Option<&std::collections::BTreeMap<String, f64>>,
+        unopened: Option<&std::collections::BTreeMap<String, f64>>,
+        budget: Option<u64>,
+    ) -> anyhow::Result<RiverSolveResult> {
         if self.config.enable_two_street_turn {
             let max_combos = self
                 .config
@@ -319,6 +489,9 @@ impl DepthLimitedPostflopSolver {
 fn transform_range(hr: &HandRange, iso: &CanonicalFlop) -> HandRange {
     HandRange::new(hr.weights.iter().map(|(c, w)| (iso.map_combo(*c), *w)))
 }
+fn transform_range_turn(hr: &HandRange, iso: &CanonicalTurn) -> HandRange {
+    HandRange::new(hr.weights.iter().map(|(c, w)| (iso.map_combo(*c), *w)))
+}
 fn unmap_scale(
     r: &RiverSolveResult,
     iso: &CanonicalFlop,
@@ -329,6 +502,29 @@ fn unmap_scale(
     for a in &mut x.root_actions {
         // The cache key buckets SPR to 0.1, so a cached tree may have been built for a slightly
         // deeper stack: never report a target commitment above the real effective stack.
+        a.1 = (a.1 * scale).min(stack)
+    }
+    for row in &mut x.root_action_evs {
+        for v in row {
+            *v *= scale
+        }
+    }
+    x.oop_combos = x.oop_combos.iter().map(|c| iso.unmap_combo(*c)).collect();
+    x.ip_combos = x.ip_combos.iter().map(|c| iso.unmap_combo(*c)).collect();
+    x.oop_ev *= scale;
+    x.ip_ev *= scale;
+    x.exploitability_chips *= scale;
+    x.rake_cap *= scale;
+    x
+}
+fn unmap_scale_turn(
+    r: &RiverSolveResult,
+    iso: &CanonicalTurn,
+    scale: f64,
+    stack: f64,
+) -> RiverSolveResult {
+    let mut x = r.clone();
+    for a in &mut x.root_actions {
         a.1 = (a.1 * scale).min(stack)
     }
     for row in &mut x.root_action_evs {
@@ -432,5 +628,108 @@ mod tests {
         assert_eq!(grid.len(), 13);
         assert_eq!(grid[0].len(), 13);
         assert_eq!(grid[0][0]["in_range"], true);
+    }
+
+    #[test]
+    fn turn_canonical_cache_exactness_and_rnr_bypass() {
+        let cfg_cached = PostflopDepthLimitedConfig {
+            turn_iterations: 40,
+            target_exploitability_pct: 0.0,
+            max_combos_per_side: 20,
+            turn_two_street_max_combos: 20,
+            time_budget_ms: 10_000,
+            cache_capacity: 16,
+            ..Default::default()
+        };
+        let cfg_uncached = PostflopDepthLimitedConfig {
+            cache_capacity: 0,
+            ..cfg_cached.clone()
+        };
+        let cached = DepthLimitedPostflopSolver::new(cfg_cached);
+        let uncached = DepthLimitedPostflopSolver::new(cfg_uncached);
+
+        let b1 = ["As", "Ks", "2d", "7c"].map(|c| card_from_str(c).unwrap());
+        let b2 = ["Ah", "Kh", "2c", "7d"].map(|c| card_from_str(c).unwrap());
+        let o1 = HandRange::from_notation("AA,KK,QQ,AQs,JTs", b1).unwrap();
+        let i1 = HandRange::from_notation("JJ,TT,99,AJs,KQs", b1).unwrap();
+        let o2 = HandRange::from_notation("AA,KK,QQ,AQs,JTs", b2).unwrap();
+        let i2 = HandRange::from_notation("JJ,TT,99,AJs,KQs", b2).unwrap();
+
+        let _r1 = cached
+            .solve_turn(
+                &b1, &o1, &i1, 10.0, 30.0, 0, 0.0, 0.0, 0, 0, None, 0.05, 2.0, 0.0, None, None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(*cached.turn_cache_misses.lock(), 1);
+        assert_eq!(*cached.turn_cache_hits.lock(), 0);
+
+        // Suit-isomorphic board at 2x scaled pot/stack/cap -> exact cache hit!
+        let r2_hit = cached
+            .solve_turn(
+                &b2, &o2, &i2, 20.0, 60.0, 0, 0.0, 0.0, 0, 0, None, 0.05, 4.0, 0.0, None, None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(*cached.turn_cache_hits.lock(), 1);
+
+        // Compare unmapped combo strategies against fresh uncached solve on b2 -> < 1e-12!
+        let r2_fresh = uncached
+            .solve_turn(
+                &b2, &o2, &i2, 20.0, 60.0, 0, 0.0, 0.0, 0, 0, None, 0.05, 4.0, 0.0, None, None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2_hit.root_actions.len(), r2_fresh.root_actions.len());
+        for (a, b) in r2_hit.root_actions.iter().zip(&r2_fresh.root_actions) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - b.1).abs() < 1e-12);
+        }
+        assert!((r2_hit.oop_ev - r2_fresh.oop_ev).abs() < 1e-12);
+        assert!((r2_hit.ip_ev - r2_fresh.ip_ev).abs() < 1e-12);
+        for &c in &r2_fresh.oop_combos {
+            let (s_hit, e_hit) = r2_hit.combo_decision(c).unwrap();
+            let (s_fresh, e_fresh) = r2_fresh.combo_decision(c).unwrap();
+            for ((k1, v1), (k2, v2)) in s_hit.iter().zip(&s_fresh) {
+                assert_eq!(k1, k2);
+                assert!((v1 - v2).abs() < 1e-12, "strat diff {v1} vs {v2}");
+            }
+            for ((k1, v1), (k2, v2)) in e_hit.iter().zip(&e_fresh) {
+                assert_eq!(k1, k2);
+                assert!((v1 - v2).abs() < 1e-12, "ev diff {v1} vs {v2}");
+            }
+        }
+
+        // RNR > 0 must strictly bypass the cache (no hit, no miss pollution, RNR modeled > 0).
+        let mut bias = std::collections::BTreeMap::new();
+        bias.insert("fold".into(), 0.80);
+        bias.insert("call".into(), 0.15);
+        bias.insert("raise".into(), 0.05);
+        let hits_before = *cached.turn_cache_hits.lock();
+        let misses_before = *cached.turn_cache_misses.lock();
+        let r_rnr = cached
+            .solve_turn(
+                &b2,
+                &o2,
+                &i2,
+                20.0,
+                60.0,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                None,
+                0.05,
+                4.0,
+                0.5,
+                Some(&bias),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(*cached.turn_cache_hits.lock(), hits_before);
+        assert_eq!(*cached.turn_cache_misses.lock(), misses_before);
+        assert!(r_rnr.rnr_p > 0.0 && r_rnr.rnr_nodes_modeled > 0);
     }
 }

@@ -262,17 +262,221 @@ struct RiverRankGroup {
 }
 
 #[derive(Clone, Copy)]
+struct SweepSegment {
+    my_start: u16,
+    my_end: u16,
+    opp_start: u16,
+    opp_end: u16,
+}
+
+#[derive(Clone, Copy)]
 struct RankEntry {
     idx: u16,
     c0: u8,
     c1: u8,
+    /// Index into opponent's `entries` slice, or `opp_entries.len() as u16` (sentinel `0.0`)
+    /// when the opponent range does not contain this exact combo.
     same_opp: u16,
 }
 
+fn build_collapsed_segments(groups: &[RiverRankGroup], oop_is_my: bool) -> Vec<SweepSegment> {
+    let mut segs: Vec<SweepSegment> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let (ms, me, os, oe) = if oop_is_my {
+            (
+                g.oop_start as u16,
+                g.oop_end as u16,
+                g.ip_start as u16,
+                g.ip_end as u16,
+            )
+        } else {
+            (
+                g.ip_start as u16,
+                g.ip_end as u16,
+                g.oop_start as u16,
+                g.oop_end as u16,
+            )
+        };
+        let my_empty = ms == me;
+        let opp_empty = os == oe;
+        if my_empty && opp_empty {
+            continue;
+        }
+        if let Some(last) = segs.last_mut() {
+            if my_empty && last.my_start == last.my_end && last.opp_end == os {
+                last.opp_end = oe;
+                continue;
+            }
+            if opp_empty && last.opp_start == last.opp_end && last.my_end == ms {
+                last.my_end = me;
+                continue;
+            }
+        }
+        segs.push(SweepSegment {
+            my_start: ms,
+            my_end: me,
+            opp_start: os,
+            opp_end: oe,
+        });
+    }
+    segs
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn river_sweep_inner<const WRITE_FOLD: bool>(
+    segs: &[SweepSegment],
+    my_entries: &[RankEntry],
+    opp_entries: &[RankEntry],
+    my_blocked: &[u16],
+    my_n: usize,
+    opp_n: usize,
+    opp: &[f64],
+    fold_mult: f64,
+    lose_pay: f64,
+    half_plus_c: f64,
+    fold_out: &mut [f64],
+    sd_out: &mut [f64],
+    term: &mut TermScratch,
+) {
+    let opp_len = opp_entries.len();
+    assert!(opp.len() >= opp_n && sd_out.len() >= my_n && term.win.len() > opp_len);
+    if WRITE_FOLD {
+        assert!(fold_out.len() >= my_n);
+    }
+    let total_card = &mut term.card_sum;
+    total_card.fill(0.0);
+    let mut total = 0.0;
+    let opp_w = &mut term.win[..opp_len + 1];
+    for (k, e) in opp_entries.iter().enumerate() {
+        // SAFETY: `e.idx < opp_n <= opp.len()`, `e.c0, e.c1 < 52`, `k < opp_len`.
+        let w = unsafe { *opp.get_unchecked(e.idx as usize) };
+        unsafe { *opp_w.get_unchecked_mut(k) = w };
+        if w != 0.0 {
+            total += w;
+            unsafe {
+                *total_card.get_unchecked_mut(e.c0 as usize) += w;
+                *total_card.get_unchecked_mut(e.c1 as usize) += w;
+            }
+        }
+    }
+    unsafe { *opp_w.get_unchecked_mut(opp_len) = 0.0 };
+    if total == 0.0 {
+        sd_out[..my_n].fill(0.0);
+        if WRITE_FOLD {
+            fold_out[..my_n].fill(0.0);
+        }
+        return;
+    }
+    let acc_card = &mut term.card_sum2;
+    acc_card.fill(0.0);
+    let mut acc = 0.0;
+    for seg in segs {
+        let ms = seg.my_start as usize;
+        let me = seg.my_end as usize;
+        let os = seg.opp_start as usize;
+        let oe = seg.opp_end as usize;
+        if ms == me {
+            for k in os..oe {
+                // SAFETY: `k < opp_len`, `e.c0, e.c1 < 52`.
+                let w = unsafe { *opp_w.get_unchecked(k) };
+                if w != 0.0 {
+                    let w2 = w + w;
+                    let e = unsafe { opp_entries.get_unchecked(k) };
+                    acc += w2;
+                    unsafe {
+                        *acc_card.get_unchecked_mut(e.c0 as usize) += w2;
+                        *acc_card.get_unchecked_mut(e.c1 as usize) += w2;
+                    }
+                }
+            }
+        } else if os == oe {
+            for k in ms..me {
+                // SAFETY: `k < my_entries.len()`, `e.idx < my_n`, `e.c0, e.c1 < 52`.
+                let e = unsafe { my_entries.get_unchecked(k) };
+                let c0 = e.c0 as usize;
+                let c1 = e.c1 as usize;
+                let cm = unsafe {
+                    (total - *total_card.get_unchecked(c0) - *total_card.get_unchecked(c1))
+                        .max(0.0)
+                };
+                let tw = unsafe {
+                    (acc - *acc_card.get_unchecked(c0) - *acc_card.get_unchecked(c1)).max(0.0)
+                };
+                let i = e.idx as usize;
+                unsafe {
+                    *sd_out.get_unchecked_mut(i) = lose_pay * cm + half_plus_c * tw;
+                    if WRITE_FOLD {
+                        *fold_out.get_unchecked_mut(i) = fold_mult * cm;
+                    }
+                }
+            }
+        } else {
+            for k in os..oe {
+                // SAFETY: `k < opp_len`, `e.c0, e.c1 < 52`.
+                let w = unsafe { *opp_w.get_unchecked(k) };
+                if w != 0.0 {
+                    let e = unsafe { opp_entries.get_unchecked(k) };
+                    acc += w;
+                    unsafe {
+                        *acc_card.get_unchecked_mut(e.c0 as usize) += w;
+                        *acc_card.get_unchecked_mut(e.c1 as usize) += w;
+                    }
+                }
+            }
+            for k in ms..me {
+                // SAFETY: `k < my_entries.len()`, `e.same_opp <= opp_len`, `e.idx < my_n`, `c0/c1 < 52`.
+                let e = unsafe { my_entries.get_unchecked(k) };
+                let c0 = e.c0 as usize;
+                let c1 = e.c1 as usize;
+                let same = unsafe { *opp_w.get_unchecked(e.same_opp as usize) };
+                let cm = unsafe {
+                    (total - *total_card.get_unchecked(c0) - *total_card.get_unchecked(c1) + same)
+                        .max(0.0)
+                };
+                let tw = unsafe {
+                    (acc - *acc_card.get_unchecked(c0) - *acc_card.get_unchecked(c1) + same)
+                        .max(0.0)
+                };
+                let i = e.idx as usize;
+                unsafe {
+                    *sd_out.get_unchecked_mut(i) = lose_pay * cm + half_plus_c * tw;
+                    if WRITE_FOLD {
+                        *fold_out.get_unchecked_mut(i) = fold_mult * cm;
+                    }
+                }
+            }
+            for k in os..oe {
+                // SAFETY: `k < opp_len`, `e.c0, e.c1 < 52`.
+                let w = unsafe { *opp_w.get_unchecked(k) };
+                if w != 0.0 {
+                    let e = unsafe { opp_entries.get_unchecked(k) };
+                    acc += w;
+                    unsafe {
+                        *acc_card.get_unchecked_mut(e.c0 as usize) += w;
+                        *acc_card.get_unchecked_mut(e.c1 as usize) += w;
+                    }
+                }
+            }
+        }
+    }
+    for &idx in my_blocked {
+        // SAFETY: `idx < my_n`.
+        unsafe {
+            *sd_out.get_unchecked_mut(idx as usize) = 0.0;
+            if WRITE_FOLD {
+                *fold_out.get_unchecked_mut(idx as usize) = 0.0;
+            }
+        }
+    }
+}
+
 enum WinKernel {
-    /// Exact `O(n0 + n1)` river showdown kernel via sorted hand-rank groups + 52-card blockers.
+    /// Exact `O(n0 + n1)` single-pass river showdown kernel via collapsed hand-rank segments + 52-card blockers.
     RiverSweep {
         groups: Vec<RiverRankGroup>,
+        oop_segs: Vec<SweepSegment>,
+        ip_segs: Vec<SweepSegment>,
         oop_entries: Vec<RankEntry>,
         ip_entries: Vec<RankEntry>,
     },
@@ -321,8 +525,8 @@ pub(crate) struct TermScratch {
 impl TermScratch {
     pub(crate) fn new(max_hands: usize) -> Self {
         Self {
-            cm: vec![0.0; max_hands],
-            win: vec![0.0; max_hands],
+            cm: vec![0.0; max_hands + 1],
+            win: vec![0.0; max_hands + 1],
             nz: Vec::with_capacity(max_hands),
             card_sum: [0.0; 52],
             card_sum2: [0.0; 52],
@@ -446,6 +650,8 @@ impl PayoffEngine {
         let mut groups = Vec::with_capacity(o_order.len().min(i_order.len()) + 1);
         let mut oop_entries = Vec::with_capacity(o_order.len());
         let mut ip_entries = Vec::with_capacity(i_order.len());
+        let mut oop_pos = vec![u16::MAX; oc.len()];
+        let mut ip_pos = vec![u16::MAX; ic.len()];
         let (mut oi, mut ii) = (0usize, 0usize);
         while oi < o_order.len() || ii < i_order.len() {
             let next_rank = match (o_order.get(oi), i_order.get(ii)) {
@@ -458,6 +664,7 @@ impl PayoffEngine {
             while oi < o_order.len() && o_order[oi].0 == next_rank {
                 let idx = o_order[oi].1;
                 let (c0, c1) = maps.oop_cards[idx];
+                oop_pos[idx] = oop_entries.len() as u16;
                 oop_entries.push(RankEntry {
                     idx: idx as u16,
                     c0,
@@ -471,6 +678,7 @@ impl PayoffEngine {
             while ii < i_order.len() && i_order[ii].0 == next_rank {
                 let idx = i_order[ii].1;
                 let (c0, c1) = maps.ip_cards[idx];
+                ip_pos[idx] = ip_entries.len() as u16;
                 ip_entries.push(RankEntry {
                     idx: idx as u16,
                     c0,
@@ -487,6 +695,34 @@ impl PayoffEngine {
                 ip_end,
             });
         }
+        let ip_sentinel = ip_entries.len() as u16;
+        for e in &mut oop_entries {
+            e.same_opp = if e.same_opp == u16::MAX {
+                ip_sentinel
+            } else {
+                let pos = ip_pos[e.same_opp as usize];
+                if pos == u16::MAX {
+                    ip_sentinel
+                } else {
+                    pos
+                }
+            };
+        }
+        let oop_sentinel = oop_entries.len() as u16;
+        for e in &mut ip_entries {
+            e.same_opp = if e.same_opp == u16::MAX {
+                oop_sentinel
+            } else {
+                let pos = oop_pos[e.same_opp as usize];
+                if pos == u16::MAX {
+                    oop_sentinel
+                } else {
+                    pos
+                }
+            };
+        }
+        let oop_segs = build_collapsed_segments(&groups, true);
+        let ip_segs = build_collapsed_segments(&groups, false);
         Some(Self {
             n0: oc.len(),
             n1: ic.len(),
@@ -498,6 +734,8 @@ impl PayoffEngine {
             },
             win: WinKernel::RiverSweep {
                 groups,
+                oop_segs,
+                ip_segs,
                 oop_entries,
                 ip_entries,
             },
@@ -593,13 +831,17 @@ impl PayoffEngine {
                 } else {
                     (ip_cards.as_slice(), oop_cards.as_slice(), same_in_oop.as_slice())
                 };
+                assert!(opp.len() >= their_cards.len() && out.len() >= my_cards.len());
                 card_sum.fill(0.0);
                 let mut total = 0.0;
                 for (&(c0, c1), &w) in their_cards.iter().zip(opp) {
                     if w != 0.0 {
                         total += w;
-                        card_sum[c0 as usize] += w;
-                        card_sum[c1 as usize] += w;
+                        // SAFETY: `c0, c1 < 52` validated in `build_blocker_maps`.
+                        unsafe {
+                            *card_sum.get_unchecked_mut(c0 as usize) += w;
+                            *card_sum.get_unchecked_mut(c1 as usize) += w;
+                        }
                     }
                 }
                 if total == 0.0 {
@@ -609,17 +851,27 @@ impl PayoffEngine {
                 for ((&(a, b), &same), slot) in
                     my_cards.iter().zip(same_in_their).zip(out.iter_mut())
                 {
+                    // SAFETY: `same < their_cards.len() <= opp.len()` when != u16::MAX; `a, b < 52`.
                     let s = if same == u16::MAX {
                         0.0
                     } else {
-                        opp[same as usize]
+                        unsafe { *opp.get_unchecked(same as usize) }
                     };
-                    *slot = (total - card_sum[a as usize] - card_sum[b as usize] + s).max(0.0);
+                    *slot = unsafe {
+                        (total
+                            - *card_sum.get_unchecked(a as usize)
+                            - *card_sum.get_unchecked(b as usize)
+                            + s)
+                        .max(0.0)
+                    };
                 }
                 let blocked = self.blocked(target);
                 if !blocked.is_empty() {
                     for &idx in blocked {
-                        out[idx as usize] = 0.0;
+                        // SAFETY: `idx < my_cards.len() <= out.len()`.
+                        unsafe {
+                            *out.get_unchecked_mut(idx as usize) = 0.0;
+                        }
                     }
                 }
             }
@@ -643,128 +895,46 @@ impl PayoffEngine {
         let my_len = out.len();
         match &self.win {
             WinKernel::RiverSweep {
-                groups,
+                oop_segs,
+                ip_segs,
                 oop_entries,
                 ip_entries,
+                ..
             } => {
-                let below_card = &mut term.card_sum;
-                below_card.fill(0.0);
-                let mut below_total = 0.0;
-                let wins_buf = &mut term.win[..my_len];
+                let lose_pay = half - half_plus_c;
+                let mut empty_fold: [f64; 0] = [];
                 if target == 0 {
-                    for g in groups {
-                        for e in &oop_entries[g.oop_start as usize..g.oop_end as usize] {
-                            wins_buf[e.idx as usize] = (below_total
-                                - below_card[e.c0 as usize]
-                                - below_card[e.c1 as usize])
-                                .max(0.0);
-                        }
-                        for e in &ip_entries[g.ip_start as usize..g.ip_end as usize] {
-                            let w = opp[e.idx as usize];
-                            if w != 0.0 {
-                                below_total += w;
-                                below_card[e.c0 as usize] += w;
-                                below_card[e.c1 as usize] += w;
-                            }
-                        }
-                    }
-                    if below_total == 0.0 {
-                        out.fill(0.0);
-                        return;
-                    }
-                    let above_card = &mut term.card_sum2;
-                    above_card.fill(0.0);
-                    let mut above_total = 0.0;
-                    for g in groups.iter().rev() {
-                        for e in &oop_entries[g.oop_start as usize..g.oop_end as usize] {
-                            let i = e.idx as usize;
-                            let losses = (above_total
-                                - above_card[e.c0 as usize]
-                                - above_card[e.c1 as usize])
-                                .max(0.0);
-                            let same = if e.same_opp == u16::MAX {
-                                0.0
-                            } else {
-                                opp[e.same_opp as usize]
-                            };
-                            let cm = (below_total
-                                - below_card[e.c0 as usize]
-                                - below_card[e.c1 as usize]
-                                + same)
-                                .max(0.0);
-                            out[i] = half * cm + half_plus_c * (wins_buf[i] - losses);
-                        }
-                        for e in &ip_entries[g.ip_start as usize..g.ip_end as usize] {
-                            let w = opp[e.idx as usize];
-                            if w != 0.0 {
-                                above_total += w;
-                                above_card[e.c0 as usize] += w;
-                                above_card[e.c1 as usize] += w;
-                            }
-                        }
-                    }
-                    if !self.oop_blocked.is_empty() {
-                        for &idx in &self.oop_blocked {
-                            out[idx as usize] = 0.0;
-                        }
-                    }
+                    river_sweep_inner::<false>(
+                        oop_segs,
+                        oop_entries,
+                        ip_entries,
+                        &self.oop_blocked,
+                        self.n0,
+                        self.n1,
+                        opp,
+                        0.0,
+                        lose_pay,
+                        half_plus_c,
+                        &mut empty_fold,
+                        out,
+                        term,
+                    );
                 } else {
-                    for g in groups {
-                        for e in &ip_entries[g.ip_start as usize..g.ip_end as usize] {
-                            wins_buf[e.idx as usize] = (below_total
-                                - below_card[e.c0 as usize]
-                                - below_card[e.c1 as usize])
-                                .max(0.0);
-                        }
-                        for e in &oop_entries[g.oop_start as usize..g.oop_end as usize] {
-                            let w = opp[e.idx as usize];
-                            if w != 0.0 {
-                                below_total += w;
-                                below_card[e.c0 as usize] += w;
-                                below_card[e.c1 as usize] += w;
-                            }
-                        }
-                    }
-                    if below_total == 0.0 {
-                        out.fill(0.0);
-                        return;
-                    }
-                    let above_card = &mut term.card_sum2;
-                    above_card.fill(0.0);
-                    let mut above_total = 0.0;
-                    for g in groups.iter().rev() {
-                        for e in &ip_entries[g.ip_start as usize..g.ip_end as usize] {
-                            let i = e.idx as usize;
-                            let losses = (above_total
-                                - above_card[e.c0 as usize]
-                                - above_card[e.c1 as usize])
-                                .max(0.0);
-                            let same = if e.same_opp == u16::MAX {
-                                0.0
-                            } else {
-                                opp[e.same_opp as usize]
-                            };
-                            let cm = (below_total
-                                - below_card[e.c0 as usize]
-                                - below_card[e.c1 as usize]
-                                + same)
-                                .max(0.0);
-                            out[i] = half * cm + half_plus_c * (wins_buf[i] - losses);
-                        }
-                        for e in &oop_entries[g.oop_start as usize..g.oop_end as usize] {
-                            let w = opp[e.idx as usize];
-                            if w != 0.0 {
-                                above_total += w;
-                                above_card[e.c0 as usize] += w;
-                                above_card[e.c1 as usize] += w;
-                            }
-                        }
-                    }
-                    if !self.ip_blocked.is_empty() {
-                        for &idx in &self.ip_blocked {
-                            out[idx as usize] = 0.0;
-                        }
-                    }
+                    river_sweep_inner::<false>(
+                        ip_segs,
+                        ip_entries,
+                        oop_entries,
+                        &self.ip_blocked,
+                        self.n1,
+                        self.n0,
+                        opp,
+                        0.0,
+                        lose_pay,
+                        half_plus_c,
+                        &mut empty_fold,
+                        out,
+                        term,
+                    );
                 }
             }
             WinKernel::Dense { win, win_t } => {
@@ -782,6 +952,79 @@ impl PayoffEngine {
                         *dst = half * x - half_plus_c * y;
                     }
                 }
+            }
+        }
+    }
+
+    /// Computes both fold (`fold_mult * compat * opp`) and showdown (`half * cm + half_plus_c * (wins - losses)`)
+    /// in a single `RiverSweep` pass when both share the same opponent reach vector.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fold_and_showdown_into(
+        &self,
+        target: usize,
+        opp: &[f64],
+        fold_mult: f64,
+        half: f64,
+        half_plus_c: f64,
+        fold_out: &mut [f64],
+        sd_out: &mut [f64],
+        term: &mut TermScratch,
+    ) {
+        if fold_mult == 0.0 {
+            fold_out.fill(0.0);
+            self.showdown_into(target, opp, half, half_plus_c, sd_out, term);
+            return;
+        }
+        match &self.win {
+            WinKernel::RiverSweep {
+                oop_segs,
+                ip_segs,
+                oop_entries,
+                ip_entries,
+                ..
+            } => {
+                let lose_pay = half - half_plus_c;
+                if target == 0 {
+                    river_sweep_inner::<true>(
+                        oop_segs,
+                        oop_entries,
+                        ip_entries,
+                        &self.oop_blocked,
+                        self.n0,
+                        self.n1,
+                        opp,
+                        fold_mult,
+                        lose_pay,
+                        half_plus_c,
+                        fold_out,
+                        sd_out,
+                        term,
+                    );
+                } else {
+                    river_sweep_inner::<true>(
+                        ip_segs,
+                        ip_entries,
+                        oop_entries,
+                        &self.ip_blocked,
+                        self.n1,
+                        self.n0,
+                        opp,
+                        fold_mult,
+                        lose_pay,
+                        half_plus_c,
+                        fold_out,
+                        sd_out,
+                        term,
+                    );
+                }
+            }
+            WinKernel::Dense { .. } => {
+                self.compat_mul_into(target, opp, fold_out, &mut term.card_sum, &mut term.nz);
+                for dst in fold_out.iter_mut() {
+                    *dst *= fold_mult;
+                }
+                self.showdown_into(target, opp, half, half_plus_c, sd_out, term);
             }
         }
     }
@@ -2189,11 +2432,13 @@ pub(crate) fn purify_dominated_root(
             groups,
             oop_entries,
             ip_entries,
+            ..
         } => {
             let n = if acting == 0 { payoff.n0 } else { payoff.n1 };
             let mut total_cnt = 0i32;
             let mut total_card = [0i32; 52];
             let th_entries = if acting == 0 { ip_entries } else { oop_entries };
+            let th_sentinel = th_entries.len() as u16;
             for e in th_entries {
                 total_cnt += 1;
                 total_card[e.c0 as usize] += 1;
@@ -2218,7 +2463,7 @@ pub(crate) fn purify_dominated_root(
                     if i >= n {
                         continue;
                     }
-                    let same = i32::from(e.same_opp != u16::MAX);
+                    let same = i32::from(e.same_opp != th_sentinel);
                     let total_compat =
                         total_cnt - total_card[e.c0 as usize] - total_card[e.c1 as usize] + same;
                     if total_compat <= 0 {
