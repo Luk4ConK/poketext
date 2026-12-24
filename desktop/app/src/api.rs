@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -116,8 +117,46 @@ fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
 
+/// `vision_backend_status()`, remembered for a short while. Every call searches `PATH` for the
+/// Claude Code binary (about 15 ms), and the header asks for `/v1/health` after each table action.
+/// Only looked up on request: nothing refreshes it in the background.
+fn vision_backend_status() -> Value {
+    const MAX_AGE: Duration = Duration::from_secs(30);
+    static LAST: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*last {
+        Some((at, status)) if at.elapsed() < MAX_AGE => status.clone(),
+        _ => {
+            let status = poketext_vision::vision_backend_status();
+            *last = Some((Instant::now(), status.clone()));
+            status
+        }
+    }
+}
+
+/// One row of `GET /v1/players`: the roster fields of `get_profile`, without building the JSON of
+/// the per-node posteriors and sizing tells that the roster does not show.
+fn roster_row(model: &OpponentModeler, player_id: &str) -> Value {
+    let Ok(p) = model.profile(player_id) else {
+        return json!({
+            "player_id": player_id, "hands_played": 0, "dominant_archetype": null, "archetype_probs": {},
+            "hud_stats": {}, "drift_alert": null, "session_net_bb": 0.0, "table_format": "6max",
+        });
+    };
+    json!({
+        "player_id": player_id,
+        "hands_played": p.hands_played,
+        "dominant_archetype": p.dominant_archetype,
+        "archetype_probs": p.archetype_probs.to_value(6),
+        "hud_stats": p.hud_stats.to_value(6),
+        "drift_alert": p.drift_alert,
+        "session_net_bb": poketext_storage::db::py_round(p.session_net_bb, 4),
+        "table_format": p.table_format.as_str(),
+    })
+}
+
 fn vision_status_value() -> Value {
-    let mut status = poketext_vision::vision_backend_status();
+    let mut status = vision_backend_status();
     if let Some(obj) = status.as_object_mut() {
         obj.insert(
             "vision_sdk_available".into(),
@@ -215,20 +254,7 @@ impl Services for NativeServices {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|row| {
-                        let pid = row.get("player_id").and_then(Value::as_str).unwrap_or("");
-                        let prof = model.get_profile(pid);
-                        json!({
-                            "player_id": pid,
-                            "hands_played": prof.get("hands_played").cloned().unwrap_or(json!(0)),
-                            "dominant_archetype": prof.get("dominant_archetype").cloned().unwrap_or(Value::Null),
-                            "archetype_probs": prof.get("archetype_probs").cloned().unwrap_or(json!({})),
-                            "hud_stats": prof.get("hud_stats").cloned().unwrap_or(json!({})),
-                            "drift_alert": prof.get("drift_alert").cloned().unwrap_or(Value::Null),
-                            "session_net_bb": prof.get("session_net_bb").cloned().unwrap_or(json!(0.0)),
-                            "table_format": prof.get("table_format").cloned().unwrap_or(json!("6max")),
-                        })
-                    })
+                    .map(|row| roster_row(model, row.get("player_id").and_then(Value::as_str).unwrap_or("")))
                     .collect::<Vec<_>>();
                 Some(json!({"players": enriched}))
             }
@@ -385,7 +411,7 @@ impl Services for NativeServices {
     fn health(&self) -> Value {
         json!({"status":"ok","version":env!("CARGO_PKG_VERSION"),"sampling_mode":self.router.sampling_mode,"native_cpp_available":true,"rnr_enabled":self.router.enable_rnr,
             "depth_limited_postflop":self.router.enable_depth_limited_postflop,"external_backend":self.router.external_backend.name(),"external_backend_available":self.router.external_backend.is_available(),"db_connected":self.db.is_some(),
-            "vision_sdk_available":poketext_vision::vision_sdk_available(),"vision":poketext_vision::vision_backend_status(),"flop_cache_hits":*self.router.postflop_solver.cache_hits.lock(),"flop_cache_misses":*self.router.postflop_solver.cache_misses.lock()})
+            "vision_sdk_available":poketext_vision::vision_sdk_available(),"vision":vision_backend_status(),"flop_cache_hits":*self.router.postflop_solver.cache_hits.lock(),"flop_cache_misses":*self.router.postflop_solver.cache_misses.lock()})
     }
 }
 
@@ -638,12 +664,10 @@ pub fn route(state: &AppState, method: &str, path: &str, query: &str, body: Valu
         };
     }
     if is_known_route(&method, path) {
-        if let Some((status, body)) = state
-            .services
-            .read()
-            .ok()
-            .and_then(|svc| svc.dispatch(&method, path, query, body))
-        {
+        // Take the services out of the lock first: a database switch waits for every reader, and
+        // while it waits it blocks new ones, so one long solve would stall all other requests.
+        let services = state.services.read().ok().map(|services| Arc::clone(&services));
+        if let Some((status, body)) = services.and_then(|svc| svc.dispatch(&method, path, query, body)) {
             return ApiResponse { status, body };
         }
         return ApiResponse {

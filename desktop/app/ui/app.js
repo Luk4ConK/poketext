@@ -298,7 +298,8 @@
     activeTab: "table",
     metrics: null,
     study: {
-      dirty: true,
+      dirty: true, // the journal changed since it was last rendered
+      reviews: [],
       source: "",
       importing: false,
     },
@@ -407,6 +408,38 @@
       .replace(/'/g, "&#39;");
   }
   const esc = escapeHtml;
+
+  // Markup last written by patchHtml / patchList. Only for elements nothing else writes to.
+  const writtenHtml = new WeakMap();
+
+  /** Set innerHTML unless the element already shows exactly this markup. */
+  function patchHtml(el, html) {
+    if (writtenHtml.get(el) === html) return;
+    el.innerHTML = html;
+    writtenHtml.set(el, html);
+  }
+
+  /** Like patchHtml for a list of items with one root element each: only changed items are replaced. */
+  function patchList(el, items) {
+    let prev = writtenHtml.get(el);
+    if (!Array.isArray(prev) || prev.length !== el.children.length) {
+      el.innerHTML = items.join("");
+    } else {
+      // Newest-first lists grow at the top: insert there instead of rewriting every row below.
+      const added = prev.length ? items.indexOf(prev[0]) : 0;
+      if (added > 0) {
+        el.insertAdjacentHTML("afterbegin", items.slice(0, added).join(""));
+        prev = [...items.slice(0, added), ...prev];
+      }
+      const common = Math.min(prev.length, items.length);
+      for (let i = 0; i < common; i += 1) {
+        if (prev[i] !== items[i]) el.children[i].outerHTML = items[i];
+      }
+      while (el.children.length > items.length) el.lastElementChild.remove();
+      if (items.length > common) el.insertAdjacentHTML("beforeend", items.slice(common).join(""));
+    }
+    writtenHtml.set(el, items);
+  }
 
   function parseCardCodes(raw) {
     if (Array.isArray(raw)) {
@@ -716,7 +749,7 @@
           explBadge.classList.add("hidden");
         }
       }
-      if (state.table.session) {
+      if (state.table.session && state.activeTab === "table") {
         renderTableRnrMeta(state.table.session);
       }
     } catch (_) {
@@ -743,7 +776,10 @@
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
 
-    if (tabName === "custom") {
+    if (tabName === "table") {
+      // Header refreshes skip this panel while it is hidden.
+      if (state.table.session) renderTableRnrMeta(state.table.session);
+    } else if (tabName === "custom") {
       initCustomTabIfNeeded();
     } else if (tabName === "solver" && !state.solver.initialized) {
       state.solver.initialized = true;
@@ -753,7 +789,7 @@
     } else if (tabName === "bench") {
       loadBenchmarkHistory();
     } else if (tabName === "study") {
-      loadStudyJournal();
+      if (state.study.dirty) loadStudyJournal();
     } else if (tabName === "quick-capture") {
       refreshQuickSessionStatus();
     }
@@ -1668,16 +1704,15 @@
       $("ply-pool-summary").textContent =
         `Pool: ${state.players.roster.length} jugadores · ${recentCount} manos recientes`;
 
+      // Keep selected player or pick first available
+      const exists = state.players.roster.some((p) => p.player_id === state.players.selectedId);
+      if (!exists) state.players.selectedId = state.players.roster.length ? state.players.roster[0].player_id : null;
+
       renderPlayerRoster();
       renderRecentHandsTable(state.players.pool.recent_hands || []);
-
-      // Keep selected player or pick first available
-      if (state.players.roster.length) {
-        const exists = state.players.roster.some((p) => p.player_id === state.players.selectedId);
-        const targetId = exists ? state.players.selectedId : state.players.roster[0].player_id;
-        await loadPlayerDetail(targetId);
+      if (state.players.selectedId !== null) {
+        await loadPlayerDetail(state.players.selectedId);
       } else {
-        state.players.selectedId = null;
         renderEmptyPlayerDetail();
       }
     } catch (_) {
@@ -1729,9 +1764,12 @@
 
   async function loadPlayerDetail(playerId) {
     state.players.selectedId = playerId;
-    renderPlayerRoster();
+    $("ply-roster-body").querySelectorAll("tr[data-player-id]").forEach((row) => {
+      row.classList.toggle("selected-row", row.dataset.playerId === playerId);
+    });
     try {
       const prof = await apiFetch(`/v1/players/${encodeURIComponent(playerId)}`);
+      if (state.players.selectedId !== playerId) return; // another player was picked meanwhile
       state.players.detail = prof;
       renderPlayerDetail(prof);
     } catch (_) {
@@ -2734,6 +2772,7 @@
   async function initCustomTabIfNeeded() {
     if (!state.custom.initialized) {
       state.custom.initialized = true;
+      const knownPlayers = refreshCustomKnownPlayers();
       try {
         const res = await apiFetch("/v1/custom-table/presets");
         if (res && res.presets) {
@@ -2744,13 +2783,13 @@
       }
       populateBuilderFromPreset("live_6max_autopilot");
       setCustomBuilderOpen(false);
-      await refreshCustomKnownPlayers();
+      await knownPlayers;
       await launchCustomPreset("live_6max_autopilot");
-      await refreshCustomSessionsList();
+      // Creating a table already refreshes the session list.
+      if (!state.custom.session) await refreshCustomSessionsList();
       return;
     }
-    await refreshCustomKnownPlayers();
-    await refreshCustomSessionsList();
+    await Promise.all([refreshCustomKnownPlayers(), refreshCustomSessionsList()]);
     scheduleCustomSimTick();
     if (state.custom.sync.enabled) startCustomSyncPolling();
   }
@@ -3035,6 +3074,8 @@
   const IMPORT_MAX_EDGE = 2000;
   const IMPORT_KEEP_BYTES = 3.5 * 1024 * 1024;
   const IMPORT_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+  // Screenshots of one explicit batch that are read or analyzed at the same time.
+  const IMPORT_WORKERS = 3;
   const importState = { queue: [], selectedId: null, busy: false, folderBusy: false, seq: 0 };
 
   function setCustomImportOpen(open) {
@@ -3105,22 +3146,50 @@
     return importState.queue.find((q) => q.id === importState.selectedId) || null;
   }
 
+  /** Run `worker(item, index)` for every item, in order, with at most `limit` running at once. */
+  async function runBounded(items, limit, worker) {
+    let next = 0;
+    const lane = async () => {
+      while (next < items.length) {
+        const i = next;
+        next += 1;
+        await worker(items[i], i);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  }
+
+  function importStatusPillHtml(q) {
+    const tone = q.status === "done" ? "pill-emerald" : q.status === "error" ? "pill-crimson" : q.status === "analyzing" ? "pill-cyan" : "pill-neutral";
+    return `<span class="pill ${tone}">${esc(IMPORT_STATUS_LABEL[q.status] || q.status)}</span>`;
+  }
+
+  /** Show a new status of one item without rebuilding the list, which would decode every image again. */
+  function renderImportItemStatus(item) {
+    const btn = $("cti-queue").querySelector(`[data-cti-select="${item.id}"]`);
+    if (btn) btn.lastElementChild.outerHTML = importStatusPillHtml(item);
+    renderImportControls();
+  }
+
   function renderImportQueue() {
     const list = $("cti-queue");
     if (!list) return;
     list.innerHTML = importState.queue
       .map((q) => {
-        const tone = q.status === "done" ? "pill-emerald" : q.status === "error" ? "pill-crimson" : q.status === "analyzing" ? "pill-cyan" : "pill-neutral";
         return `<li class="cti-queue-item ${q.id === importState.selectedId ? "is-selected" : ""}">
             <button type="button" class="cti-queue-btn" data-cti-select="${q.id}" title="${esc(q.name)}">
-              <img src="${q.image.objectUrl}" alt="">
+              <img src="${q.image.objectUrl}" alt="" decoding="async">
               <span class="cti-queue-name">${esc(q.name)}</span>
-              <span class="pill ${tone}">${esc(IMPORT_STATUS_LABEL[q.status] || q.status)}</span>
+              ${importStatusPillHtml(q)}
             </button>
             <button type="button" class="btn-icon" data-cti-remove="${q.id}" title="Quitar de la lista">✕</button>
           </li>`;
       })
       .join("");
+    renderImportControls();
+  }
+
+  function renderImportControls() {
     const pending = importState.queue.filter((q) => q.status === "pending" || q.status === "error").length;
     $("btn-cti-analyze-all").disabled = importState.busy || pending === 0;
     $("btn-cti-analyze-all").textContent = pending > 1 ? `Analizar todas (${pending})` : "Analizar todas";
@@ -3275,7 +3344,7 @@
   async function analyzeImportItem(item) {
     item.status = "analyzing";
     item.error = "";
-    renderImportQueue();
+    renderImportItemStatus(item);
     try {
       const res = await apiFetch("/v1/vision/screenshot", {
         method: "POST",
@@ -3289,7 +3358,7 @@
       item.error = err.message || String(err);
       return false;
     } finally {
-      renderImportQueue();
+      renderImportItemStatus(item);
     }
   }
 
@@ -3327,11 +3396,18 @@
     if (!todo.length) return;
     importState.busy = true;
     let ok = 0;
+    let started = 0;
+    let finished = 0;
+    const showProgress = () => setImportStatus(`Analizando ${started}/${todo.length}… (${finished} terminadas)`);
     try {
-      for (let i = 0; i < todo.length; i += 1) {
-        setImportStatus(`Analizando ${i + 1} de ${todo.length}…`);
-        if (await analyzeImportItem(todo[i])) ok += 1;
-      }
+      await runBounded(todo, IMPORT_WORKERS, async (item) => {
+        started += 1;
+        showProgress();
+        // Skip what the user took off the list while it was waiting.
+        if (importState.queue.includes(item) && (await analyzeImportItem(item))) ok += 1;
+        finished += 1;
+        showProgress();
+      });
     } finally {
       importState.busy = false;
     }
@@ -3431,22 +3507,34 @@
     const result = await refreshScreenshotFolder();
     const images = result.images || [];
     if (!images.length) { setImportStatus("No hay imágenes compatibles en la carpeta."); return; }
-    let firstNew = null;
-    for (const entry of images) {
-      if (importState.queue.some((item) => item.fromFolder && item.folderName === entry.name)) continue;
+    const entries = images.filter((entry) => !importState.queue.some((item) => item.fromFolder && item.folderName === entry.name));
+    const loaded = new Array(entries.length).fill(null);
+    const failures = [];
+    let read = 0;
+    await runBounded(entries, IMPORT_WORKERS, async (entry, i) => {
       try {
         const data = await apiFetch("/v1/vision/folder/read", { method: "POST", body: { name: entry.name } });
         const raw = atob(data.image_base64);
         const blob = new Blob([Uint8Array.from(raw, (c) => c.charCodeAt(0))], { type: data.media_type });
         const image = await prepareImportImage(new File([blob], data.name, { type: data.media_type }));
-        importState.seq += 1;
-        const item = { id: `cti${importState.seq}`, name: data.name, folderName: data.name, fromFolder: true, image, status: "pending", result: null, error: "" };
-        importState.queue.push(item);
-        if (!firstNew) firstNew = item;
-      } catch (err) { setImportStatus(`${entry.name}: ${err.message || err}`, "error"); }
-    }
-    if (firstNew) showImportItem(firstNew);
+        loaded[i] = { name: data.name, folderName: data.name, fromFolder: true, image, status: "pending", result: null, error: "" };
+      } catch (err) { failures.push(`${entry.name}: ${err.message || err}`); }
+      read += 1;
+      setImportStatus(`Leyendo ${read}/${entries.length}…`);
+    });
+    // Queued in folder order, whichever file was read first.
+    const added = loaded.filter(Boolean);
+    added.forEach((item) => {
+      importState.seq += 1;
+      item.id = `cti${importState.seq}`;
+      importState.queue.push(item);
+    });
+    if (added.length) showImportItem(added[0]);
     await analyzeAllImportItems();
+    if (failures.length) {
+      const analyzed = added.length ? `${$("cti-status").textContent} ` : "";
+      setImportStatus(`${analyzed}No se pudieron leer: ${failures.join(" · ")}`, "error");
+    }
   }
 
   function bindCustomImportUi() {
@@ -3721,7 +3809,20 @@
       : '<p class="muted">Cuando compares decisiones vas a ver acá en qué calles y acciones te alejás más del RTA.</p>';
   }
 
+  function renderStudyDetailHtml(r) {
+    return `
+            <div class="study-cols">
+              <div>
+                <div class="study-line"><span class="field-label">Pozo</span> ${Number(r.pot_bb || 0).toFixed(2)} bb · <span class="field-label">a pagar</span> ${Number(r.to_call_bb || 0).toFixed(2)} bb · <span class="field-label">efectivo</span> ${Number(r.effective_stack_bb || 0).toFixed(1)} bb · ${Number(r.players_in_hand || 0)} jugadores</div>
+                ${r.source_ref ? `<div class="study-line muted">Ref: <span class="mono">${esc(r.source_ref)}</span></div>` : ""}
+                ${r.notes ? `<div class="study-line">Nota: ${esc(r.notes)}</div>` : ""}
+              </div>
+              <div>${renderStrategyBarsHtml(r.strategy || {}, r.hero_key, r.best_key)}</div>
+            </div>`;
+  }
+
   function renderStudyRows(reviews) {
+    state.study.reviews = reviews;
     const body = $("std-body");
     if (!reviews.length) {
       body.innerHTML = '<tr><td colspan="11" class="empty-cell">Todavía no hay decisiones revisadas.</td></tr>';
@@ -3744,28 +3845,20 @@
             <td class="num mono">${r.ev_loss_bb === null || r.ev_loss_bb === undefined ? "—" : Number(r.ev_loss_bb).toFixed(2)}</td>
             <td class="num"><button type="button" class="btn btn-ghost btn-sm" data-std-delete="${r.id}" title="Borrar del diario">✕</button></td>
           </tr>
-          <tr class="std-detail hidden" data-std-detail="${r.id}"><td colspan="11">
-            <div class="study-cols">
-              <div>
-                <div class="study-line"><span class="field-label">Pozo</span> ${Number(r.pot_bb || 0).toFixed(2)} bb · <span class="field-label">a pagar</span> ${Number(r.to_call_bb || 0).toFixed(2)} bb · <span class="field-label">efectivo</span> ${Number(r.effective_stack_bb || 0).toFixed(1)} bb · ${Number(r.players_in_hand || 0)} jugadores</div>
-                ${r.source_ref ? `<div class="study-line muted">Ref: <span class="mono">${esc(r.source_ref)}</span></div>` : ""}
-                ${r.notes ? `<div class="study-line">Nota: ${esc(r.notes)}</div>` : ""}
-              </div>
-              <div>${renderStrategyBarsHtml(r.strategy || {}, r.hero_key, r.best_key)}</div>
-            </div>
-          </td></tr>`;
+          <tr class="std-detail hidden" data-std-detail="${r.id}"><td colspan="11"></td></tr>`;
       })
       .join("");
   }
 
   async function loadStudyJournal() {
     const src = $("std-source").value;
+    state.study.dirty = false; // before the request, so a change made meanwhile is not lost
     try {
       const res = await apiFetch(`/v1/study/reviews?limit=200${src ? `&source=${encodeURIComponent(src)}` : ""}`);
       renderStudySummary(res.summary || {});
       renderStudyRows(res.reviews || []);
-      state.study.dirty = false;
     } catch (_) {
+      state.study.dirty = true;
       // error banner already shown
     }
   }
@@ -3885,7 +3978,14 @@
       const row = e.target.closest("[data-std-id]");
       if (row) {
         const det = document.querySelector(`[data-std-detail="${row.dataset.stdId}"]`);
-        if (det) det.classList.toggle("hidden");
+        if (!det) return;
+        const cell = det.firstElementChild;
+        if (!cell.hasChildNodes()) {
+          // Built on first use: the journal shows up to 200 rows and few of them get opened.
+          const review = state.study.reviews.find((r) => String(r.id) === row.dataset.stdId);
+          if (review) cell.innerHTML = renderStudyDetailHtml(review);
+        }
+        det.classList.toggle("hidden");
       }
     });
   }
@@ -4089,16 +4189,17 @@
     if (s.pending_rules && Object.keys(s.pending_rules).length > 0) {
       pills.push('<span class="pill pill-amber mono">⏳ Reglas próx. mano</span>');
     }
-    $("ct-rules-pills").innerHTML = pills.join("");
+    patchHtml($("ct-rules-pills"), pills.join(""));
 
     // 5 Community Card Slots
     const slotLabels = ["FLOP", "FLOP", "FLOP", "TURN", "RIVER"];
     const board = Array.isArray(s.board) ? s.board : [];
-    $("ct-board").innerHTML = slotLabels
-      .map((lbl, idx) =>
+    patchList(
+      $("ct-board"),
+      slotLabels.map((lbl, idx) =>
         idx < board.length ? renderPlayingCardHtml(board[idx]) : `<div class="card-slot">${lbl}</div>`
       )
-      .join("");
+    );
 
     // Finished hand banner + Main Pot / Side Pots
     const resBanner = $("ct-result-banner");
@@ -4125,8 +4226,7 @@
     const coords = OVAL_SEAT_COORDS[n] || OVAL_SEAT_COORDS[6];
     const heroSeat = Number(s.hero_seat || 0);
 
-    $("ct-seats-layer").innerHTML = seats
-      .map((st) => {
+    const seatsHtml = seats.map((st) => {
         const rel = (st.seat - heroSeat + n) % n;
         const [xPct, yPct] = coords[rel] || [50, 50];
         const ctrl = CONTROLLER_META[st.controller] || { short: st.controller, cls: "" };
@@ -4249,8 +4349,8 @@
             </div>
           </div>
         `;
-      })
-      .join("");
+    });
+    patchList($("ct-seats-layer"), seatsHtml);
   }
 
   // --------------------------------------------------------------------------
@@ -4917,7 +5017,7 @@
     countEl.textContent = `${rawFeed.length} eventos`;
 
     if (!rawFeed.length) {
-      feedEl.innerHTML = '<div class="empty-state-compact">Los eventos en vivo de la mesa aparecerán aquí.</div>';
+      patchHtml(feedEl, '<div class="empty-state-compact">Los eventos en vivo de la mesa aparecerán aquí.</div>');
       return;
     }
 
@@ -4941,8 +5041,7 @@
     };
 
     const newestFirst = [...rawFeed].reverse();
-    feedEl.innerHTML = newestFirst
-      .map((ev, idx) => {
+    const rows = newestFirst.map((ev) => {
         const rawKind = String(ev.kind || "action").toLowerCase();
         const kind = Object.prototype.hasOwnProperty.call(kindLabels, rawKind) ? rawKind : "action";
         const tag =
@@ -4963,7 +5062,7 @@
             : "";
 
         return `
-          <div class="ct-feed-item ct-feed-${kind} ${idx === 0 ? "ct-feed-latest" : ""}">
+          <div class="ct-feed-item ct-feed-${kind}">
             <div class="ct-feed-top">
               <span class="ct-feed-tag">${esc(tag)}</span>
               <span class="ct-feed-meta">${deltaHtml}${potHtml}</span>
@@ -4971,8 +5070,13 @@
             <div class="ct-feed-text">${esc(ev.text || "")}</div>
           </div>
         `;
-      })
-      .join("");
+    });
+    patchList(feedEl, rows);
+    const newest = feedEl.firstElementChild;
+    if (!newest.classList.contains("ct-feed-latest")) {
+      feedEl.querySelectorAll(".ct-feed-latest").forEach((el) => el.classList.remove("ct-feed-latest"));
+      newest.classList.add("ct-feed-latest");
+    }
   }
 
   function renderCustomRivals(s) {
@@ -4983,14 +5087,13 @@
     countEl.textContent = `${activeCount} / ${rivals.length} activos`;
 
     if (!rivals.length) {
-      listEl.innerHTML = '<div class="empty-state-compact">Sin rivales en la mesa.</div>';
+      patchHtml(listEl, '<div class="empty-state-compact">Sin rivales en la mesa.</div>');
       return;
     }
 
     // Active opponents first
     const sorted = [...rivals].sort((a, b) => Number(b.in_hand) - Number(a.in_hand));
-    listEl.innerHTML = sorted
-      .map((st) => {
+    const rows = sorted.map((st) => {
         const prof = st.profile;
         const arch =
           prof && ARCHETYPE_STYLE[prof.dominant_archetype]
@@ -5031,8 +5134,8 @@
             </div>
           </div>
         `;
-      })
-      .join("");
+    });
+    patchList(listEl, rows);
   }
 
   function renderCustomHistory(s) {
@@ -5044,7 +5147,7 @@
     countEl.textContent = `${actions.length} eventos`;
 
     if (!actions.length) {
-      list.innerHTML = '<div class="empty-state-compact">Sin acciones registradas aún en esta mano.</div>';
+      patchHtml(list, '<div class="empty-state-compact">Sin acciones registradas aún en esta mano.</div>');
       return;
     }
 
@@ -5072,7 +5175,7 @@
       `);
     });
 
-    list.innerHTML = parts.join("");
+    patchList(list, parts);
     list.scrollTop = list.scrollHeight;
   }
 

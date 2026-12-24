@@ -6,7 +6,7 @@ mod quick_session;
 mod updater;
 
 use api::{ApiResponse, AppState};
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 use tauri::{
     http::{header, Method, Response},
     Manager,
@@ -21,6 +21,7 @@ fn json_response(reply: ApiResponse) -> Response<Vec<u8>> {
     Response::builder()
         .status(reply.status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type")
@@ -28,41 +29,31 @@ fn json_response(reply: ApiResponse) -> Response<Vec<u8>> {
         .expect("valid response")
 }
 
-fn static_response(path: &str) -> Response<Vec<u8>> {
+/// The UI is compiled into the binary, so it is served straight from memory without copying it.
+fn static_response(path: &str) -> Response<Cow<'static, [u8]>> {
     let file = if path.is_empty() || path == "/" || path == "/index.html" {
         Some("index.html")
     } else {
         path.strip_prefix("/static/")
             .filter(|p| !p.contains("..") && !p.contains('/') && !p.contains('\\'))
     };
-    let Some(file) = file else {
-        return Response::builder()
-            .status(404)
-            .body(b"Not found".to_vec())
-            .unwrap();
-    };
-    let data = match file {
-        "index.html" => include_bytes!("../ui/index.html").as_slice(),
-        "app.js" => include_bytes!("../ui/app.js").as_slice(),
-        "styles.css" => include_bytes!("../ui/styles.css").as_slice(),
+    let (mime, data) = match file {
+        Some("index.html") => ("text/html; charset=utf-8", include_bytes!("../ui/index.html").as_slice()),
+        Some("app.js") => ("application/javascript; charset=utf-8", include_bytes!("../ui/app.js").as_slice()),
+        Some("styles.css") => ("text/css; charset=utf-8", include_bytes!("../ui/styles.css").as_slice()),
         _ => {
             return Response::builder()
                 .status(404)
-                .body(b"Not found".to_vec())
+                .body(Cow::Borrowed(b"Not found".as_slice()))
                 .unwrap()
         }
-    };
-    let mime = if file.ends_with(".html") {
-        "text/html; charset=utf-8"
-    } else if file.ends_with(".js") {
-        "application/javascript; charset=utf-8"
-    } else {
-        "text/css; charset=utf-8"
     };
     Response::builder()
         .status(200)
         .header(header::CONTENT_TYPE, mime)
-        .body(data.to_vec())
+        // The same URL carries different content after an app update: never reuse a stored copy.
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Cow::Borrowed(data))
         .unwrap()
 }
 
@@ -79,10 +70,10 @@ fn main() {
         .manage(state)
         .register_asynchronous_uri_scheme_protocol("poketext", |context, request, responder| {
             let state: AppState = context.app_handle().state::<AppState>().inner().clone();
-            let method = request.method().clone();
-            let uri = request.uri().clone();
-            let bytes = request.body().to_vec();
+            // This callback runs on the UI thread. The request moves to the worker as it is, so
+            // not even its body (several MB for a screenshot) is copied here.
             tauri::async_runtime::spawn_blocking(move || {
+                let (method, uri) = (request.method(), request.uri());
                 let decoded_path = percent_encoding::percent_decode_str(uri.path())
                     .decode_utf8_lossy()
                     .into_owned();
@@ -91,7 +82,7 @@ fn main() {
                     responder.respond(static_response(path));
                     return;
                 }
-                if method == Method::OPTIONS {
+                if *method == Method::OPTIONS {
                     responder.respond(json_response(api::route(
                         &state,
                         "OPTIONS",
@@ -102,7 +93,7 @@ fn main() {
                     return;
                 }
                 let query = uri.query().unwrap_or("");
-                let reply = api::route_raw(&state, method.as_str(), path, query, &bytes);
+                let reply = api::route_raw(&state, method.as_str(), path, query, request.body());
                 responder.respond(json_response(reply));
             });
         })
@@ -113,4 +104,30 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Poketext");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_files_come_from_memory_with_type_and_cache_headers() {
+        for (path, mime, content) in [
+            ("/", "text/html; charset=utf-8", include_str!("../ui/index.html")),
+            ("/index.html", "text/html; charset=utf-8", include_str!("../ui/index.html")),
+            ("/static/app.js", "application/javascript; charset=utf-8", include_str!("../ui/app.js")),
+            ("/static/styles.css", "text/css; charset=utf-8", include_str!("../ui/styles.css")),
+        ] {
+            let r = static_response(path);
+            assert_eq!((r.status().as_u16(), &r.headers()[header::CONTENT_TYPE]), (200, &header::HeaderValue::from_static(mime)));
+            assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
+            assert!(matches!(r.body(), Cow::Borrowed(b) if *b == content.as_bytes()), "{path}");
+        }
+        for path in ["/static/", "/static/nope.js", "/static/../app.js", "/static/a/app.js", "/other"] {
+            assert_eq!(static_response(path).status(), 404, "{path}");
+        }
+        let api = json_response(ApiResponse { status: 200, body: serde_json::json!({"a": 1}) });
+        assert_eq!(api.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(api.body(), br#"{"a":1}"#);
+    }
 }

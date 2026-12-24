@@ -1106,6 +1106,68 @@ fn e2e_health_settings_db_switch_and_folder_listing_no_watch() {
     assert_eq!(players["players"], json!([]));
 }
 
+/// Services whose one route blocks until the test lets it finish.
+struct SlowServices {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl crate::api::Services for SlowServices {
+    fn dispatch(&self, _: &str, _: &str, _: &str, _: Value) -> Option<(u16, Value)> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        Some((200, json!({"from": "old services"})))
+    }
+    fn health(&self) -> Value {
+        json!({"status": "old"})
+    }
+}
+
+#[test]
+fn e2e_long_request_does_not_block_database_switch_or_other_requests() {
+    let env = TempEnv::new("slow_request");
+    let other_db = env.dir.join("other.db");
+    poketext_storage::PoketextDb::open(&other_db).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *env.state.services.write().unwrap() = Arc::new(SlowServices { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) });
+
+    let state = env.state.clone();
+    let slow = std::thread::spawn(move || route_raw(&state, "POST", "/v1/solve/spot", "", b"{}"));
+    entered.recv().unwrap();
+    // Off this thread, so that a regression fails the test instead of hanging it.
+    let (done_tx, done) = std::sync::mpsc::channel();
+    let state = env.state.clone();
+    std::thread::spawn(move || {
+        let body = json!({"path": other_db.to_string_lossy()}).to_string();
+        let switched = route_raw(&state, "POST", "/v1/settings/database", "", body.as_bytes());
+        done_tx.send((switched.status, route(&state, "GET", "/v1/health", "", Value::Null).body)).unwrap();
+    });
+    let outcome = done.recv_timeout(Duration::from_secs(20));
+    release.send(()).unwrap();
+    let (status, health) = outcome.expect("the switch waited for the running request");
+    assert_eq!((status, &health["status"]), (200, &json!("ok")));
+    assert_eq!(slow.join().unwrap().body, json!({"from": "old services"}), "the running request keeps its services");
+}
+
+#[test]
+fn e2e_player_roster_rows_match_the_full_profiles() {
+    let env = TempEnv::new("roster_rows");
+    for opponent in ["calling_station", "lag", "tilt_drift"] {
+        assert_eq!(env.post("/v1/benchmarks/run", json!({"opponent": opponent, "deals": 25, "seed": 5})).0, 200);
+    }
+    let (_, body) = env.get("/v1/players");
+    let players = body["players"].as_array().unwrap();
+    assert_eq!(players.len(), 4, "the hero and three opponents");
+    for row in players {
+        let (_, profile) = env.get(&format!("/v1/players/{}", row["player_id"].as_str().unwrap()));
+        let keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["player_id", "hands_played", "dominant_archetype", "archetype_probs", "hud_stats", "drift_alert", "session_net_bb", "table_format"]);
+        for key in keys {
+            assert_eq!(row[key], profile[key], "{key}");
+        }
+    }
+}
+
 // =========================================================================
 // 8. Transport: raw request bodies are decoded like server/api.py
 // =========================================================================
@@ -1265,6 +1327,21 @@ fn e2e_ui_has_no_automatic_folder_analysis() {
         }
     }
     assert!(!APP_JS.contains("watch("), "no filesystem watch in the UI");
+}
+
+#[test]
+fn e2e_ui_batch_analysis_is_bounded_and_runs_only_from_the_two_buttons() {
+    // The parallel batch is part of the explicit post-session import and nothing else.
+    assert!(APP_JS.contains("const IMPORT_WORKERS = 3;"));
+    let function_at = |i: usize| {
+        let decl = &APP_JS[APP_JS[..i].rfind("\n  async function ").unwrap()..];
+        decl["\n  async function ".len()..decl.find('(').unwrap()].to_string()
+    };
+    let callers = |what: &str| APP_JS.match_indices(what).map(|(i, _)| function_at(i)).collect::<Vec<_>>();
+    assert_eq!(callers("runBounded("), ["runBounded", "analyzeAllImportItems", "queueAndAnalyzeFolderImages"].map(String::from)[..].to_vec());
+    assert_eq!(APP_JS.matches("await runBounded(").count(), APP_JS.matches(", IMPORT_WORKERS, ").count(), "every batch is bounded");
+    let uses: Vec<&str> = APP_JS.lines().filter(|l| l.contains("analyzeAllImportItems") && !l.contains("async function")).map(str::trim).collect();
+    assert_eq!(uses, ["await analyzeAllImportItems();", r#"$("btn-cti-analyze-all").addEventListener("click", analyzeAllImportItems);"#]);
 }
 
 #[test]

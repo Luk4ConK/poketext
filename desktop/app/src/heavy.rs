@@ -11,7 +11,7 @@ use poketext_engine::ranges::HandRange;
 use poketext_engine::router::HybridDecisionRouter;
 use poketext_engine::subgame_cfr::{RiverDCFRSolver, RiverSolveResult, RiverSolverConfig};
 use poketext_storage::{OpponentModeler, PoketextDb};
-use poketext_tables::{make_opponent, run_duplicate_match, MatchConfig, RouterAgent};
+use poketext_tables::{make_opponent, run_duplicate_match, MatchConfig, PokerAgent, RouterAgent};
 use serde_json::{json, Value};
 
 fn num(v: &Value, k: &str, d: f64) -> Result<f64> {
@@ -60,6 +60,20 @@ fn text(v: &Value, k: &str) -> Result<String> {
         Some(other) => Ok(other.to_string()),
         None => bail!("'{k}'"),
     }
+}
+
+/// Run two independent jobs at the same time, `b` on its own thread.
+///
+/// Deliberately not `rayon::join`: the engine solves a turn on one core when it is called from a
+/// Rayon worker, which made the Arena slower than this and the Solver Lab turn comparison slower
+/// than no parallelism at all (see `reports/track_q4_app_max_perf.md`). A worker waiting inside one
+/// job could also pick up the whole other job and overrun the time budget of the solve it paused.
+fn in_parallel<A, B: Send>(a: impl FnOnce() -> A, b: impl FnOnce() -> B + Send) -> (A, B) {
+    std::thread::scope(|scope| {
+        let b = scope.spawn(b);
+        let a = a();
+        (a, b.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 pub fn parse_cards_compact(text: &str) -> Result<Vec<u8>> {
@@ -184,8 +198,19 @@ pub fn solve_spot(payload: &Value) -> Result<Value> {
         })
     };
 
-    let (street, res, iso, hit) = run_once(rnr_p, bias.as_ref())?;
-    let gto = if compare && rnr_p > 0.0 && bias.is_some() { Some(run_once(0.0, None)?.1) } else { None };
+    let primary = || run_once(rnr_p, bias.as_ref());
+    let baseline = || run_once(0.0, None);
+    let (primary, baseline) = if !compare || rnr_p <= 0.0 || bias.is_none() {
+        (primary(), None)
+    } else if board.len() == 5 {
+        // A river solve takes about a millisecond: starting a thread costs more than it saves.
+        (primary(), Some(baseline()))
+    } else {
+        let (primary, baseline) = in_parallel(primary, baseline);
+        (primary, Some(baseline))
+    };
+    let (street, res, iso, hit) = primary?;
+    let gto = baseline.transpose()?.map(|(_, gto, _, _)| gto);
     Ok(solve_spot_json(&res, street, &board, iso.as_deref(), hit, pot, stack, gto.as_ref()))
 }
 
@@ -206,6 +231,31 @@ fn bench_router(seed: u64) -> HybridDecisionRouter {
     )
 }
 
+/// Arena arm A: pure GTO, nothing persisted.
+fn gto_arm(villain: &mut dyn PokerAgent, cfg: &MatchConfig) -> Result<Value> {
+    let gto: Arc<dyn Decider> = Arc::new(bench_router(cfg.seed));
+    let mut hero = RouterAgent::new(gto, "Poketext_GTO_Pure");
+    let (summary, _) = run_duplicate_match(&mut hero, villain, cfg, None)?;
+    Ok(summary.to_value())
+}
+
+/// Arena arm B: adaptive RNR against the opponent model, which learns from every persisted hand.
+fn rnr_arm(villain: &mut dyn PokerAgent, cfg: &MatchConfig, db: &Arc<PoketextDb>, model: &Arc<OpponentModeler>) -> Result<Value> {
+    let mut router = bench_router(cfg.seed);
+    router.opponent_modeler = Some(model.clone() as Arc<dyn OpponentModel>);
+    router.enable_rnr = true;
+    let router = Arc::new(router);
+    let mut hero = RouterAgent::new(router.clone(), "Poketext_Adaptive_RNR");
+    let store: Arc<dyn HandStore> = db.clone();
+    let (summary, _) = run_duplicate_match(&mut hero, villain, cfg, Some(store))?;
+    let mut out = summary.to_value();
+    let activations = router.metrics().get("rnr_activations").cloned().unwrap_or(json!(0));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("rnr_activations".into(), activations);
+    }
+    Ok(out)
+}
+
 pub fn run_benchmark(payload: &Value, db: Option<&Arc<PoketextDb>>, model: Option<&Arc<OpponentModeler>>) -> Result<Value> {
     let kind = match payload.get("opponent") {
         Some(Value::String(s)) => s.clone(),
@@ -217,41 +267,41 @@ pub fn run_benchmark(payload: &Value, db: Option<&Arc<PoketextDb>>, model: Optio
     let rake_cap_bb = num(payload, "rake_cap_bb", 3.0)?;
     let seed = int_param(payload, "seed", 2026)? as u64;
     let ab_mode = truthy(payload.get("ab_compare_rnr"), true);
-    let cfg = |prefix: &str| MatchConfig {
+    // An unknown opponent fails here, before either arm plays a hand.
+    let mut villain_a = make_opponent(&kind, seed.wrapping_add(100))?;
+    let mut villain_b = make_opponent(&kind, seed.wrapping_add(100))?;
+    let cfg = |arm: &str| MatchConfig {
         num_deals: deals,
         duplicate: true,
         rake_pct,
         rake_cap_bb,
         seed,
         aivat_mc_samples: 120,
-        table_id: format!("bench_{prefix}_{kind}_{seed}"),
+        table_id: format!("bench_{arm}_{kind}_{seed}"),
         ..Default::default()
     };
+    // The arms share nothing: each has its own router, opponent and random streams, and only arm B
+    // reads or writes the opponent model. Hands inside an arm stay sequential, because the router's
+    // and the opponent's random streams and the flop cache carry over from one hand to the next.
+    let mut arm_a = || gto_arm(villain_a.as_mut(), &cfg("gto"));
+    let adaptive = db.zip(model).filter(|_| ab_mode);
+    let (a, b) = match adaptive {
+        None => (arm_a(), None),
+        Some((db, model)) => {
+            let (a, b) = in_parallel(arm_a, || rnr_arm(villain_b.as_mut(), &cfg("rnr"), db, model));
+            (a, Some(b))
+        }
+    };
 
-    let gto: Arc<dyn Decider> = Arc::new(bench_router(seed));
-    let mut hero_a = RouterAgent::new(gto, "Poketext_GTO_Pure");
-    let mut villain_a = make_opponent(&kind, seed.wrapping_add(100))?;
-    let (sum_a, _) = run_duplicate_match(&mut hero_a, villain_a.as_mut(), &cfg("gto"), None)?;
-    let a = sum_a.to_value();
-    let mut out = serde_json::Map::new();
-    out.insert("arm_a_gto".into(), a.clone());
+    // Saved in this order once both arms are done, so the history lists arm A first.
+    let a = a?;
     if let Some(db) = db {
         db.record_benchmark_run(&format!("GTO vs {kind} ({}h)", deals * 2), &a)?;
     }
-    if let (true, Some(db), Some(model)) = (ab_mode, db, model) {
-        let mut r = bench_router(seed);
-        r.opponent_modeler = Some(model.clone() as Arc<dyn OpponentModel>);
-        r.enable_rnr = true;
-        let rnr = Arc::new(r);
-        let mut hero_b = RouterAgent::new(rnr.clone(), "Poketext_Adaptive_RNR");
-        let mut villain_b = make_opponent(&kind, seed.wrapping_add(100))?;
-        let store: Arc<dyn HandStore> = db.clone();
-        let (sum_b, _) = run_duplicate_match(&mut hero_b, villain_b.as_mut(), &cfg("rnr"), Some(store))?;
-        let mut b = sum_b.to_value();
-        let activations = rnr.metrics().get("rnr_activations").cloned().unwrap_or(json!(0));
-        if let Some(o) = b.as_object_mut() {
-            o.insert("rnr_activations".into(), activations);
-        }
+    let mut out = serde_json::Map::new();
+    out.insert("arm_a_gto".into(), a);
+    if let (Some((db, model)), Some(b)) = (adaptive, b) {
+        let b = b?;
         out.insert("villain_profile_after_match".into(), model.get_profile(&villain_b.name()));
         db.record_benchmark_run(&format!("Adaptive RNR vs {kind} ({}h)", deals * 2), &b)?;
         out.insert("arm_b_rnr".into(), b);
@@ -277,6 +327,87 @@ mod tests {
             "rnr_p": 0.5, "villain_bias": {"fold": 0.8, "call": 0.15, "raise": 0.05}, "compare_gto_vs_rnr": true})).unwrap();
         assert_eq!(out["street"], "flop");
         assert!(out.get("gto_comparison").is_some(), "{out}");
+    }
+
+    /// Drop the fields that are measurements and not results.
+    fn without_timing(mut v: Value) -> Value {
+        match &mut v {
+            Value::Object(o) => {
+                o.retain(|k, _| !k.contains("latency") && k != "avg_decision_ms");
+                o.values_mut().for_each(|x| *x = without_timing(x.take()));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| *x = without_timing(x.take())),
+            _ => {}
+        }
+        v
+    }
+
+    fn fresh_model() -> (Arc<PoketextDb>, Arc<OpponentModeler>) {
+        let db = Arc::new(PoketextDb::open_memory().unwrap());
+        (db.clone(), Arc::new(OpponentModeler::new(db)))
+    }
+
+    #[test]
+    fn parallel_arena_arms_equal_sequential_arms() {
+        for (kind, seed) in [("calling_station", 2026u64), ("tilt_drift", 7), ("lag", 99)] {
+            let cfg = |arm: &str| MatchConfig {
+                num_deals: 24,
+                duplicate: true,
+                rake_pct: 0.05,
+                rake_cap_bb: 3.0,
+                seed,
+                aivat_mc_samples: 120,
+                table_id: format!("bench_{arm}_{kind}_{seed}"),
+                ..Default::default()
+            };
+            let villain = || make_opponent(kind, seed + 100).unwrap();
+            let (db, model) = fresh_model();
+            let a = gto_arm(villain().as_mut(), &cfg("gto")).unwrap();
+            let b = rnr_arm(villain().as_mut(), &cfg("rnr"), &db, &model).unwrap();
+            let profile = model.get_profile(&villain().name());
+
+            let (db, model) = fresh_model();
+            let payload = json!({"opponent": kind, "deals": 24, "seed": seed});
+            let both = run_benchmark(&payload, Some(&db), Some(&model)).unwrap();
+            assert_eq!(without_timing(both["arm_a_gto"].clone()), without_timing(a.clone()), "{kind}: arm A");
+            assert_eq!(without_timing(both["arm_b_rnr"].clone()), without_timing(b), "{kind}: arm B");
+            assert_eq!(without_timing(both["villain_profile_after_match"].clone()), without_timing(profile), "{kind}: profile");
+            let keys: Vec<&String> = both.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["arm_a_gto", "villain_profile_after_match", "arm_b_rnr"]);
+            // Newest first: arm A is saved before arm B, whichever finished first.
+            let runs = db.list_benchmark_runs(10).unwrap();
+            let names: Vec<&str> = runs.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+            assert_eq!(names, [format!("Adaptive RNR vs {kind} (48h)"), format!("GTO vs {kind} (48h)")]);
+
+            let alone = run_benchmark(&json!({"opponent": kind, "deals": 24, "seed": seed, "ab_compare_rnr": false}), Some(&db), Some(&model)).unwrap();
+            assert_eq!(without_timing(alone["arm_a_gto"].clone()), without_timing(a), "{kind}: arm A alone");
+            assert!(alone.get("arm_b_rnr").is_none());
+        }
+    }
+
+    #[test]
+    fn gto_comparison_equals_two_separate_solves() {
+        for board in ["Ks7d2c", "Ks7d2c9h", "Ks7d2c9h4s"] {
+            let mut spot = json!({"board": board, "oop_range": "AA,KQs,76s,T9s", "ip_range": "QQ,AJs,KJs,98s", "iterations": 60,
+                "rake_pct": 0.05, "rake_cap": 3.0, "rnr_p": 0.5, "villain_bias": {"fold": 0.8, "call": 0.15, "raise": 0.05},
+                "compare_gto_vs_rnr": true});
+            let mut both = without_timing(solve_spot(&spot).unwrap());
+            let cmp = both.as_object_mut().unwrap().remove("gto_comparison").unwrap();
+            spot["compare_gto_vs_rnr"] = json!(false);
+            assert_eq!(both, without_timing(solve_spot(&spot).unwrap()), "{board}: RNR solve");
+            spot["rnr_p"] = json!(0.0);
+            let gto = solve_spot(&spot).unwrap();
+            for (in_comparison, alone) in [("gto_oop_ev", "oop_ev"), ("gto_ip_ev", "ip_ev"),
+                ("gto_exploitability_pct_pot", "exploitability_pct_pot"), ("gto_aggregate_strategy", "aggregate_strategy")] {
+                assert_eq!(cmp[in_comparison], gto[alone], "{board}: {alone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_second_job_reaches_the_caller() {
+        assert_eq!(in_parallel(|| 1, || 2), (1, 2));
+        assert!(std::panic::catch_unwind(|| in_parallel(|| 1, || panic!("arm B"))).is_err());
     }
 
     #[test]
