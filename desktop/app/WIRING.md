@@ -39,6 +39,9 @@ Desktop-only routes:
 - `GET /v1/vision/status`: vision backend status (Python only exposes it inside `/v1/health`).
 - `GET /v1/vision/folder/list`, `POST /v1/vision/folder/select`, `POST /v1/vision/folder/read`:
   explicit post-session folder batch (no watcher, no polling, analysis only on "Analizar carpeta").
+- `GET /v1/app/update-check`, `POST /v1/app/update-install` (`src/updater.rs`): in-app update from
+  GitHub Releases, only on the "↻ Actualizar" / "Descargar e instalar" clicks (no startup check, no
+  timer). Upstream failures of the check are a 200 with `check_failed: true`.
 - `GET/POST /v1/settings/database`: choose the SQLite file (default `%APPDATA%\Poketext\poketext.db`).
   Switching reopens every service on the new file; the UI drops the old table sessions.
 

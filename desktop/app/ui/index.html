@@ -53,8 +53,12 @@
           <span class="metric-key">Exploit F/T/R</span>
           <span class="metric-val mono" id="hdr-exploit-val">—</span>
         </div>
-        <button type="button" class="btn-icon" id="btn-refresh-status" title="Actualizar telemetría del servidor">
-          ↻
+        <button type="button" class="btn-icon" id="btn-refresh-status" title="Refrescar telemetría del servidor" aria-label="Refrescar telemetría del servidor">
+          ⟲
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-check-update" title="Buscar una versión nueva en GitHub Releases">
+          ↻ Actualizar
+          <span class="version-pill" id="btn-update-version">v—</span>
         </button>
       </div>
     </header>
@@ -1812,6 +1816,24 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Actualización de la app (solo se abre con el botón "↻ Actualizar") -->
+  <div class="ct-modal-backdrop hidden" id="update-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
+    <div class="card ct-modal-dialog" id="update-dialog" tabindex="-1">
+      <div class="card-header">
+        <div>
+          <h2 id="update-title">Actualizar Poketext</h2>
+          <p class="card-sub">Versiones publicadas en GitHub Releases</p>
+        </div>
+        <button type="button" class="btn-icon" id="btn-update-close" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="ct-modal-body" id="update-body" aria-live="polite"></div>
+      <div class="ct-modal-footer">
+        <a class="btn-link" href="https://github.com/Luk4ConK/poketext/releases" target="_blank" rel="noopener noreferrer">Ver releases en GitHub</a>
+        <button type="button" class="btn btn-primary hidden" id="btn-update-install">⬇ Descargar e instalar</button>
+      </div>
+    </div>
   </div>
 
   <script src="/static/app.js" defer></script>

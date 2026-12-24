@@ -15,6 +15,7 @@ tauri-plugin-window-state = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 base64.workspace = true
 percent-encoding = "2"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 poketext-storage = { path = "../crates/poketext-storage" }
 poketext-vision = { path = "../crates/poketext-vision" }
 poketext-engine = { path = "../crates/poketext-engine" }

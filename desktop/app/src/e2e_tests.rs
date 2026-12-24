@@ -1222,6 +1222,7 @@ fn e2e_ui_contract_every_frontend_route_is_wired() {
         ("POST", "/v1/quick-session/end"),
         ("POST", "/v1/vision/screenshot"), ("GET", "/v1/vision/folder/list"), ("POST", "/v1/vision/folder/select"),
         ("POST", "/v1/vision/folder/read"), ("GET", "/v1/settings/database"), ("POST", "/v1/settings/database"),
+        ("GET", "/v1/app/update-check"), ("POST", "/v1/app/update-install"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
@@ -1264,6 +1265,41 @@ fn e2e_ui_has_no_automatic_folder_analysis() {
         }
     }
     assert!(!APP_JS.contains("watch("), "no filesystem watch in the UI");
+}
+
+#[test]
+fn e2e_updates_run_only_on_explicit_clicks() {
+    // Policy: no startup check, timer or polling. Each endpoint has one caller function and
+    // each of those functions is bound to exactly one button click.
+    for (endpoint, func, button) in [
+        ("/v1/app/update-check", "openUpdateModal", "btn-check-update"),
+        ("/v1/app/update-install", "installUpdate", "btn-update-install"),
+    ] {
+        assert_eq!(APP_JS.matches(endpoint).count(), 1, "{endpoint} must have a single call site");
+        let at = APP_JS.find(endpoint).unwrap();
+        let decl = APP_JS[..at].rfind("function ").unwrap();
+        assert!(APP_JS[decl..].starts_with(&format!("function {func}(")), "{endpoint} called outside {func}");
+        let uses: Vec<usize> = APP_JS.match_indices(func).map(|(i, _)| i).filter(|&i| i != decl + "function ".len()).collect();
+        assert_eq!(uses.len(), 1, "{func} must only be bound to its button");
+        let line = APP_JS[..uses[0] + func.len()].rsplit('\n').next().unwrap();
+        assert!(line.contains(button) && line.contains("addEventListener(\"click\""), "{line}");
+    }
+}
+
+#[test]
+fn e2e_update_routes_validate_and_stay_offline_safe() {
+    let env = TempEnv::new("updater");
+    let (st, check) = env.get("/v1/app/update-check");
+    assert_eq!(st, 200, "{check}");
+    assert_keys(&check, &["current_version", "latest_version", "update_available", "no_releases_yet", "check_failed", "offline", "error_detail", "download_url", "releases_url"], "update-check");
+    assert_eq!((&check["offline"], &check["update_available"]), (&json!(true), &json!(false)), "tests must not reach the network");
+    assert_eq!(check["current_version"], env.get("/v1/health").1["version"]);
+    for body in ["", "{}", "{bad", "[1]", r#"{"download_url":"http://github.com/Luk4ConK/poketext/releases/download/v1/a.exe"}"#,
+        r#"{"download_url":"https://evil.test/a.exe"}"#] {
+        let (st, err) = env.post_raw("/v1/app/update-install", body);
+        assert_eq!(st, 400, "{body}: {err}");
+        assert!(err["error"].is_string());
+    }
 }
 
 #[test]

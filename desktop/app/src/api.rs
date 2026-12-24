@@ -362,6 +362,18 @@ impl Services for NativeServices {
                 });
             }
             ("POST", "/v1/quick-session/end") => Some(self.quick_session.end()),
+            ("GET", "/v1/app/update-check") => {
+                return Some(match crate::updater::check_for_update() {
+                    Ok(v) => (200, v),
+                    Err((status, e)) => (status, json!({"error": e})),
+                });
+            }
+            ("POST", "/v1/app/update-install") => {
+                return Some(match crate::updater::download_and_launch_installer(&body) {
+                    Ok(v) => (200, v),
+                    Err((status, e)) => (status, json!({"error": e})),
+                });
+            }
             ("POST", "/v1/vision/screenshot") => match poketext_vision::read_screenshot_payload(&body) {
                 Ok(value) => return Some((200, value)), Err(error) => return Some((error.http_status(), json!({"error":error.to_string()}))),
             },
@@ -655,6 +667,7 @@ fn is_known_route(method: &str, path: &str) -> bool {
                 | "/v1/pool"
                 | "/v1/study/reviews"
                 | "/v1/quick-session/status"
+                | "/v1/app/update-check"
                 | "/v1/benchmarks"
                 | "/v1/custom-table/presets"
                 | "/v1/custom-table/sessions"
@@ -680,6 +693,7 @@ fn is_known_route(method: &str, path: &str) -> bool {
             | "/v1/quick-session/analyze-draft"
             | "/v1/quick-session/outcome"
             | "/v1/quick-session/end"
+            | "/v1/app/update-install"
             | "/v1/history/import"
             | "/v1/custom-table/create"
             | "/v1/custom-table/next-hand"

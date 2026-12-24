@@ -3,6 +3,7 @@ mod api;
 mod e2e_tests;
 mod heavy;
 mod quick_session;
+mod updater;
 
 use api::{ApiResponse, AppState};
 use std::path::PathBuf;

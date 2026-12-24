@@ -17,6 +17,9 @@ mod heavy;
 #[allow(dead_code)]
 #[path = "../src/quick_session.rs"]
 mod quick_session;
+#[allow(dead_code)]
+#[path = "../src/updater.rs"]
+mod updater;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;

@@ -665,6 +665,7 @@
 
       const verEl = $("hdr-version");
       if (verEl && health.version) verEl.textContent = `v${health.version}`;
+      if (health.version) $("btn-update-version").textContent = `v${health.version}`;
 
       const kernelBadge = $("badge-kernel");
       if (kernelBadge) {
@@ -5330,12 +5331,115 @@
   }
 
   // --------------------------------------------------------------------------
+  // App update from GitHub Releases (only on explicit clicks: no startup check, no timers)
+  // --------------------------------------------------------------------------
+  const appUpdate = { info: null, installing: false, seq: 0 };
+
+  function updateStatusHtml(cls, text) {
+    return `<span class="status-pill update-status ${cls}"><span class="status-dot"></span><span>${esc(text)}</span></span>`;
+  }
+
+  function renderUpdateInfo(info) {
+    const latest = info.latest_version ? `v${info.latest_version}` : info.no_releases_yet ? "Sin publicar" : "—";
+    let html = `
+      <div class="update-versions">
+        <div><span class="field-label">Instalada</span><span class="mono">v${esc(info.current_version)}</span></div>
+        <div><span class="field-label">Última en GitHub</span><span class="mono">${esc(latest)}</span></div>
+      </div>`;
+    if (info.check_failed) {
+      html += updateStatusHtml("status-warn", info.offline ? "No se pudo consultar GitHub. Revisá la conexión y probá de nuevo." : "No se pudo completar la consulta");
+      if (info.error_detail) html += `<div class="muted">${esc(info.error_detail)}</div>`;
+    } else if (!info.update_available) {
+      html += updateStatusHtml("status-ok", "Ya tenés la última versión instalada");
+      if (info.no_releases_yet) html += '<div class="muted">Todavía no hay ninguna release publicada en GitHub.</div>';
+    } else {
+      const size = Number(info.asset_size) > 0 ? ` · ${(info.asset_size / 1048576).toFixed(1)} MB` : "";
+      const date = String(info.published_at || "").slice(0, 10).split("-").reverse().join("/");
+      html += `
+        <div>
+          <strong>${esc(info.release_name || latest)}</strong>
+          <div class="muted">${esc(date)}${size}</div>
+        </div>
+        <pre class="update-notes" tabindex="0" aria-label="Notas de la versión">${esc(info.release_notes || "Esta versión no tiene notas.")}</pre>`;
+      if (!info.download_url) {
+        html += updateStatusHtml("status-warn", "Esta release no incluye el instalador de Windows. Revisala en GitHub.");
+      }
+    }
+    html += '<div id="update-progress"></div>';
+    $("update-body").innerHTML = html;
+    const btn = $("btn-update-install");
+    btn.textContent = `⬇ Descargar e instalar ${latest}`;
+    btn.classList.toggle("hidden", !(info.update_available && info.download_url));
+  }
+
+  function closeUpdateModal() {
+    $("update-modal").classList.add("hidden");
+    $("btn-check-update").focus();
+  }
+
+  async function openUpdateModal() {
+    $("update-modal").classList.remove("hidden");
+    $("update-dialog").focus();
+    if (appUpdate.installing) return; // reopened mid-download: keep showing its progress
+    const seq = ++appUpdate.seq;
+    appUpdate.info = null;
+    $("btn-update-install").classList.add("hidden");
+    $("update-body").innerHTML = '<div class="muted">Consultando GitHub Releases…</div>';
+    let info;
+    try {
+      info = await apiFetch("/v1/app/update-check");
+    } catch (err) {
+      clearError(); // shown inside the modal instead of the global banner
+      info = { current_version: "—", check_failed: true, error_detail: err.message };
+    }
+    if (seq !== appUpdate.seq) return;
+    appUpdate.info = info;
+    renderUpdateInfo(info);
+  }
+
+  async function installUpdate() {
+    const info = appUpdate.info;
+    if (appUpdate.installing || !info?.download_url) return;
+    appUpdate.installing = true;
+    const btn = $("btn-update-install");
+    btn.disabled = true;
+    btn.innerHTML = '<span class="btn-spinner"></span> Descargando…';
+    $("update-progress").innerHTML = '<div class="muted">Descargando el instalador. Puede tardar unos minutos según tu conexión.</div>';
+    try {
+      const res = await apiFetch("/v1/app/update-install", {
+        method: "POST",
+        body: { download_url: info.download_url, version: info.latest_version, silent: false },
+      });
+      btn.classList.add("hidden");
+      $("update-progress").innerHTML = `
+        ${updateStatusHtml("status-ok", "Se abrió el instalador")}
+        <p>Seguí los pasos del instalador. Si te pide cerrar Poketext, aceptá: al terminar vas a tener la v${esc(info.latest_version)}.</p>
+        <div class="muted">Si no lo ves, abrilo a mano: <span class="mono">${esc(res.installer_path)}</span></div>`;
+    } catch (err) {
+      clearError();
+      $("update-progress").innerHTML = `${updateStatusHtml("status-warn", "No se pudo actualizar")}<div class="muted">${esc(err.message)}</div>`;
+      btn.textContent = "Reintentar descarga";
+    } finally {
+      btn.disabled = false;
+      appUpdate.installing = false;
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // Event Binding & Bootstrapping
   // --------------------------------------------------------------------------
   function bindEvents() {
     // Global error dismiss & status refresh
     $("global-error-close").addEventListener("click", clearError);
     $("btn-refresh-status").addEventListener("click", refreshServerStatus);
+
+    // App update (manual only)
+    $("btn-check-update").addEventListener("click", openUpdateModal);
+    $("btn-update-install").addEventListener("click", installUpdate);
+    $("btn-update-close").addEventListener("click", closeUpdateModal);
+    $("update-modal").addEventListener("click", (e) => {
+      if (e.target === $("update-modal")) closeUpdateModal();
+    });
 
     // Tab navigation
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -5399,6 +5503,10 @@
 
     // Keyboard shortcuts for Tab 1 & Tab Custom + ESC modal dismiss
     document.addEventListener("keydown", (e) => {
+      if (!$("update-modal").classList.contains("hidden")) {
+        if (e.key === "Escape") closeUpdateModal();
+        return; // no table shortcuts behind the modal
+      }
       if (e.key === "Escape") {
         if (state.custom.pickerModal.open) {
           closeCardPickerModal();
