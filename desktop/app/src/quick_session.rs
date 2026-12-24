@@ -34,6 +34,99 @@ use serde_json::{json, Value};
 
 static QS_SEQ: AtomicU64 = AtomicU64::new(1);
 
+const CANONICAL_NODES: [&str; 9] = [
+    "preflop_rfi",
+    "preflop_vs_open",
+    "preflop_vs_3bet",
+    "flop_cbet",
+    "flop_vs_cbet",
+    "turn_barrel",
+    "turn_vs_bet",
+    "river_bet",
+    "river_vs_bet",
+];
+
+fn round4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+fn table_format_from_game_type(game_type: &str) -> &'static str {
+    match game_type {
+        "nlhe_hu" => "heads_up",
+        "nlhe_9max" => "full_ring",
+        _ => "6max",
+    }
+}
+
+fn node_key_for_spot(street: &str, to_call_bb: f64) -> &'static str {
+    let facing_bet = to_call_bb > 1e-6;
+    match street {
+        "preflop" => {
+            if facing_bet {
+                "preflop_vs_open"
+            } else {
+                "preflop_rfi"
+            }
+        }
+        "flop" => {
+            if facing_bet {
+                "flop_vs_cbet"
+            } else {
+                "flop_cbet"
+            }
+        }
+        "turn" => {
+            if facing_bet {
+                "turn_vs_bet"
+            } else {
+                "turn_barrel"
+            }
+        }
+        _ => {
+            if facing_bet {
+                "river_vs_bet"
+            } else {
+                "river_bet"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CaptureHistoryEntry {
+    capture_index: usize,
+    hand_number: usize,
+    continued_same_hand: bool,
+    street: String,
+    hero_cards: Vec<String>,
+    board: Vec<String>,
+    pot_bb: f64,
+    effective_stack_bb: f64,
+    recommended_action: String,
+    recommended_amount_bb: f64,
+    engine_tier: String,
+    villain_id: String,
+}
+
+impl CaptureHistoryEntry {
+    fn to_value(&self) -> Value {
+        json!({
+            "capture_index": self.capture_index,
+            "hand_number": self.hand_number,
+            "continued_same_hand": self.continued_same_hand,
+            "street": self.street,
+            "hero_cards": self.hero_cards,
+            "board": self.board,
+            "pot_bb": round4(self.pot_bb),
+            "effective_stack_bb": round4(self.effective_stack_bb),
+            "recommended_action": self.recommended_action,
+            "recommended_amount_bb": round4(self.recommended_amount_bb),
+            "engine_tier": self.engine_tier,
+            "villain_id": self.villain_id,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RecordedHand {
     hand_id: String,
@@ -61,6 +154,7 @@ struct ActiveQuickSession {
     rake_cap_bb: f64,
     captures_count: usize,
     hands: Vec<RecordedHand>,
+    history: Vec<CaptureHistoryEntry>,
     db: Arc<PoketextDb>,
     model: Arc<OpponentModeler>,
     study: StudyService,
@@ -72,7 +166,7 @@ impl ActiveQuickSession {
         let session_id = format!("qs_{seq}");
         let table_id = format!("quick_session_{seq}");
         let (db, model, study) = Self::build_runtime()?;
-        Ok(Self {
+        let sess = Self {
             session_id,
             name,
             table_id,
@@ -83,10 +177,13 @@ impl ActiveQuickSession {
             rake_cap_bb: rake_cap_bb.max(0.0),
             captures_count: 0,
             hands: Vec::new(),
+            history: Vec::new(),
             db,
             model,
             study,
-        })
+        };
+        sess.db.upsert_table(&sess.table_record())?;
+        Ok(sess)
     }
 
     fn build_runtime() -> Result<(Arc<PoketextDb>, Arc<OpponentModeler>, StudyService), StudyError> {
@@ -162,6 +259,18 @@ impl ActiveQuickSession {
         Ok(())
     }
 
+    fn max_rnr_p(&self, pid: &str) -> f64 {
+        let mut best = 0.0_f64;
+        for nk in CANONICAL_NODES {
+            if let Ok(g) = self.model.rnr_guidance(pid, nk, None) {
+                if g.rnr_p.is_finite() && g.rnr_p > best {
+                    best = g.rnr_p;
+                }
+            }
+        }
+        round4(best)
+    }
+
     fn players_summary(&self) -> Value {
         let players = self.db.list_players().unwrap_or_else(|_| json!([]));
         let enriched = players
@@ -178,10 +287,33 @@ impl ActiveQuickSession {
                     "hud_stats": prof.get("hud_stats").cloned().unwrap_or(json!({})),
                     "drift_alert": prof.get("drift_alert").cloned().unwrap_or(Value::Null),
                     "table_format": prof.get("table_format").cloned().unwrap_or(json!("6max")),
+                    "rnr_p": self.max_rnr_p(pid),
                 })
             })
             .collect::<Vec<_>>();
         Value::Array(enriched)
+    }
+
+    fn table_summary(&self) -> Value {
+        json!({
+            "table_id": self.table_id,
+            "game_type": self.game_type,
+            "table_format": table_format_from_game_type(&self.game_type),
+            "small_blind": self.small_blind,
+            "big_blind": self.big_blind,
+            "rake_pct": self.rake_pct,
+            "rake_cap_bb": self.rake_cap_bb,
+            "no_flop_no_drop": true,
+        })
+    }
+
+    fn recent_history_values(&self) -> Vec<Value> {
+        self.history
+            .iter()
+            .rev()
+            .take(10)
+            .map(CaptureHistoryEntry::to_value)
+            .collect()
     }
 
     fn status_value(&self) -> Value {
@@ -190,11 +322,14 @@ impl ActiveQuickSession {
             "session_id": self.session_id,
             "name": self.name,
             "game_type": self.game_type,
+            "table_format": table_format_from_game_type(&self.game_type),
             "rake_pct": self.rake_pct,
             "rake_cap_bb": self.rake_cap_bb,
+            "table": self.table_summary(),
             "captures_count": self.captures_count,
             "hands_count": self.hands.len(),
             "players": self.players_summary(),
+            "history": self.recent_history_values(),
         })
     }
 }
@@ -226,16 +361,8 @@ impl QuickSessionManager {
             .chars()
             .take(80)
             .collect::<String>();
-        let rake_pct = body
-            .get("rake_pct")
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite())
-            .unwrap_or(0.0);
-        let rake_cap_bb = body
-            .get("rake_cap_bb")
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite())
-            .unwrap_or(0.0);
+        let rake_pct = val_f64(body.get("rake_pct"), 0.0);
+        let rake_cap_bb = val_f64(body.get("rake_cap_bb"), 0.0);
         let sess = ActiveQuickSession::new(name, rake_pct, rake_cap_bb)?;
         let out = sess.status_value();
         if let Ok(mut guard) = self.active.lock() {
@@ -252,9 +379,13 @@ impl QuickSessionManager {
                 "active": false,
                 "session_id": Value::Null,
                 "name": Value::Null,
+                "rake_pct": 0.0,
+                "rake_cap_bb": 0.0,
+                "table": Value::Null,
                 "captures_count": 0,
                 "hands_count": 0,
                 "players": [],
+                "history": [],
             }),
         }
     }
@@ -266,6 +397,7 @@ impl QuickSessionManager {
             "ended_session_id": prev.as_ref().map(|s| s.session_id.clone()),
             "captures_count": prev.as_ref().map(|s| s.captures_count).unwrap_or(0),
             "hands_count": prev.as_ref().map(|s| s.hands.len()).unwrap_or(0),
+            "history": [],
         })
     }
 
@@ -291,7 +423,8 @@ impl QuickSessionManager {
             }
         }
 
-        // Sync table metadata from the draft so TableFormat (HU / 6-max / 9-max) & rake match.
+        // Sync table metadata from the draft so TableFormat (HU / 6-max / 9-max) & rake match,
+        // while preserving the session's configured rake whenever the draft omits explicit rake.
         let empty = Vec::new();
         let seats_in = draft.get("seats").and_then(Value::as_array).unwrap_or(&empty);
         let n_seats = seats_in.len();
@@ -307,11 +440,26 @@ impl QuickSessionManager {
         let sb = val_f64(draft.get("small_blind"), 0.5 * bb).max(0.0);
         sess.big_blind = bb;
         sess.small_blind = sb;
-        if let Some(r) = draft.get("rake_pct").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0) {
-            sess.rake_pct = r.min(0.25);
-        }
-        if let Some(c) = draft.get("rake_cap_bb").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0) {
-            sess.rake_cap_bb = c;
+        let mut draft_for_replay = draft.clone();
+        if let Some(obj) = draft_for_replay.as_object_mut() {
+            if let Some(r) = obj
+                .get("rake_pct")
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+            {
+                sess.rake_pct = r.min(0.25);
+            } else {
+                obj.insert("rake_pct".into(), json!(sess.rake_pct));
+            }
+            if let Some(c) = obj
+                .get("rake_cap_bb")
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+            {
+                sess.rake_cap_bb = c;
+            } else {
+                obj.insert("rake_cap_bb".into(), json!(sess.rake_cap_bb));
+            }
         }
         sess.db.upsert_table(&sess.table_record())?;
 
@@ -319,7 +467,7 @@ impl QuickSessionManager {
         // session's RNR-enabled HybridDecisionRouter backed by accumulated session profiles).
         let (replayed_sess, replayed_actions) = {
             let _lock = sess.study.lock.lock();
-            let (s, acts) = sess.study.replay_to_decision(draft)?;
+            let (s, acts) = sess.study.replay_to_decision(&draft_for_replay)?;
             if let Some(sid) = s.get("session_id").and_then(Value::as_str) {
                 sess.study.manager.remove_session(sid);
             }
@@ -364,6 +512,8 @@ impl QuickSessionManager {
         let hero_cards = string_vec(spot.get("hero_cards"));
         let board = string_vec(spot.get("board"));
         let pot_bb = val_f64(spot.get("pot_bb"), 0.0);
+        let to_call_bb = val_f64(spot.get("to_call_bb"), 0.0);
+        let effective_stack_bb = val_f64(spot.get("effective_stack_bb"), 0.0);
 
         let (hero_id, villain_id, street_actions, flop_players) =
             extract_observed_actions(&replayed_sess, &street, bb);
@@ -381,7 +531,7 @@ impl QuickSessionManager {
 
         if continued_same_hand {
             if let Some(last) = sess.hands.last_mut() {
-                last.board = board;
+                last.board = board.clone();
                 last.street_rank = s_rank;
                 last.final_street = street.clone();
                 last.pot_bb = pot_bb.max(last.pot_bb);
@@ -416,13 +566,13 @@ impl QuickSessionManager {
             let rec = RecordedHand {
                 hand_id,
                 deal_id,
-                hero_cards,
-                board,
+                hero_cards: hero_cards.clone(),
+                board: board.clone(),
                 street_rank: s_rank,
-                final_street: street,
+                final_street: street.clone(),
                 pot_bb,
                 hero_id,
-                villain_id,
+                villain_id: villain_id.clone(),
                 seen_streets,
                 actions: street_actions,
                 saw_flop_players,
@@ -434,9 +584,89 @@ impl QuickSessionManager {
 
         sess.captures_count += 1;
 
+        let active_villain_id = advisor
+            .get("metadata")
+            .and_then(|m| m.get("villain_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| villain_id.clone());
+
+        let node_key = node_key_for_spot(&street, to_call_bb);
+        let villain_prof = sess.model.get_profile(&active_villain_id);
+        let guidance = sess.model.rnr_guidance(&active_villain_id, node_key, None).ok();
+        let meta = advisor.get("metadata");
+        let rnr_active = meta
+            .and_then(|m| m.get("rnr_active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rnr_p = meta
+            .and_then(|m| m.get("rnr_p"))
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite())
+            .or_else(|| guidance.as_ref().map(|g| g.rnr_p))
+            .unwrap_or(0.0);
+        let rnr_reason = meta
+            .and_then(|m| m.get("rnr_reason"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| guidance.as_ref().map(|g| g.reason.clone()))
+            .unwrap_or_default();
+
+        let active_villain = json!({
+            "player_id": active_villain_id,
+            "hands_played": villain_prof.get("hands_played").cloned().unwrap_or(json!(0)),
+            "dominant_archetype": villain_prof.get("dominant_archetype").cloned().unwrap_or(Value::Null),
+            "hud_stats": villain_prof.get("hud_stats").cloned().unwrap_or(json!({})),
+            "drift_alert": villain_prof.get("drift_alert").cloned().unwrap_or(Value::Null),
+            "table_format": villain_prof
+                .get("table_format")
+                .cloned()
+                .unwrap_or_else(|| json!(table_format_from_game_type(&sess.game_type))),
+            "rnr_active": rnr_active,
+            "rnr_p": round4(rnr_p),
+            "rnr_reason": rnr_reason,
+            "node_key": node_key,
+        });
+
+        let rec_action = advisor
+            .get("recommended_action")
+            .and_then(Value::as_str)
+            .unwrap_or("check")
+            .to_string();
+        let rec_amount_bb = val_f64(advisor.get("amount"), 0.0);
+        let engine_tier = advisor
+            .get("engine_tier")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let history_entry = CaptureHistoryEntry {
+            capture_index: sess.captures_count,
+            hand_number: sess.hands.len(),
+            continued_same_hand,
+            street,
+            hero_cards,
+            board,
+            pot_bb,
+            effective_stack_bb,
+            recommended_action: rec_action,
+            recommended_amount_bb: rec_amount_bb,
+            engine_tier,
+            villain_id: active_villain_id,
+        };
+        let history_entry_val = history_entry.to_value();
+        sess.history.push(history_entry);
+        if sess.history.len() > 20 {
+            let excess = sess.history.len() - 20;
+            sess.history.drain(0..excess);
+        }
+
         Ok(json!({
             "advisor": advisor,
             "spot": spot,
+            "active_villain": active_villain,
+            "history_entry": history_entry_val,
             "replayed_actions": replayed_actions,
             "warnings": warnings,
             "continued_same_hand": continued_same_hand,

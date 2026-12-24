@@ -1273,17 +1273,31 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     let (st, s0) = env.get("/v1/quick-session/status");
     assert_eq!(st, 200);
     assert_eq!(s0["active"], false);
+    assert_eq!(s0["history"], json!([]));
+    assert!(s0["table"].is_null());
     let (st, err) = env.post("/v1/quick-session/analyze-draft", json!({"draft": {}}));
     assert_eq!(st, 400, "should require active session: {err}");
 
-    // 2. Start a manual session.
+    // 2. Start a manual session with Standard rake (5% / 2bb) and verify propagation to status & table.
     let (st, started) = env.post(
         "/v1/quick-session/start",
         json!({"name": "Stream Review HU", "rake_pct": 0.05, "rake_cap_bb": 2.0}),
     );
     assert_eq!(st, 200, "start failed: {started}");
     assert_eq!(started["active"], true);
+    assert!((f64_of(&started["rake_pct"], "started.rake_pct") - 0.05).abs() < 1e-9);
+    assert!((f64_of(&started["rake_cap_bb"], "started.rake_cap_bb") - 2.0).abs() < 1e-9);
+    assert_keys(&started["table"], &["table_id", "game_type", "table_format", "small_blind", "big_blind", "rake_pct", "rake_cap_bb", "no_flop_no_drop"], "started.table");
+    assert!((f64_of(&started["table"]["rake_pct"], "table.rake_pct") - 0.05).abs() < 1e-9);
+    assert!((f64_of(&started["table"]["rake_cap_bb"], "table.rake_cap_bb") - 2.0).abs() < 1e-9);
+    assert_eq!(started["history"], json!([]));
     let sid = started["session_id"].as_str().unwrap().to_string();
+
+    // GET /v1/quick-session/status mirrors started rake & table config.
+    let (st, st_mid) = env.get("/v1/quick-session/status");
+    assert_eq!(st, 200);
+    assert!((f64_of(&st_mid["table"]["rake_pct"], "status.table.rake_pct") - 0.05).abs() < 1e-9);
+    assert!((f64_of(&st_mid["table"]["rake_cap_bb"], "status.table.rake_cap_bb") - 2.0).abs() < 1e-9);
 
     // 3. Capture 1 (Hand 1 preflop: Villain opens 2.5bb, Hero in BB with AhKs).
     let draft_h1_pre = json!({
@@ -1307,8 +1321,26 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_eq!(r1["continued_same_hand"], false);
     assert_eq!(r1["session"]["captures_count"], 1);
     assert_eq!(r1["session"]["hands_count"], 1);
+    assert_eq!(r1["session"]["table"]["table_format"], "heads_up");
+    assert!((f64_of(&r1["session"]["table"]["rake_pct"], "r1.table.rake_pct") - 0.05).abs() < 1e-9);
+    assert!((f64_of(&r1["session"]["table"]["rake_cap_bb"], "r1.table.rake_cap_bb") - 2.0).abs() < 1e-9);
     assert_finite_strategy(&r1["advisor"]["strategy"], "quick_session capture 1");
     assert_tier_labeled(&r1["advisor"]["engine_tier"], "quick_session capture 1");
+    assert_keys(
+        &r1["active_villain"],
+        &["player_id", "hands_played", "dominant_archetype", "hud_stats", "drift_alert", "table_format", "rnr_active", "rnr_p", "rnr_reason", "node_key"],
+        "r1.active_villain",
+    );
+    assert_eq!(r1["active_villain"]["player_id"], "Villain_Reg");
+    assert_eq!(r1["active_villain"]["table_format"], "heads_up");
+    assert_keys(
+        &r1["history_entry"],
+        &["capture_index", "hand_number", "continued_same_hand", "street", "hero_cards", "board", "pot_bb", "effective_stack_bb", "recommended_action", "recommended_amount_bb", "engine_tier", "villain_id"],
+        "r1.history_entry",
+    );
+    assert_eq!(r1["session"]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["session"]["history"][0]["hand_number"], 1);
+    assert_eq!(r1["session"]["history"][0]["street"], "preflop");
 
     // 4. Capture 2 (Hand 1 flop: same hero cards + flop board -> continues SAME hand, hands_count stays 1).
     let draft_h1_flop = json!({
@@ -1333,6 +1365,12 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_eq!(r2["session"]["captures_count"], 2);
     assert_eq!(r2["session"]["hands_count"], 1);
     assert_finite_strategy(&r2["advisor"]["strategy"], "quick_session capture 2");
+    let h2 = r2["session"]["history"].as_array().unwrap();
+    assert_eq!(h2.len(), 2);
+    assert_eq!(h2[0]["street"], "flop");
+    assert_eq!(h2[0]["continued_same_hand"], true);
+    assert_eq!(h2[0]["board"], json!(["Ac", "7d", "2s"]));
+    assert_eq!(h2[1]["street"], "preflop");
 
     // 5. Capture 3 (Hand 2 preflop with a new player joining and shifted seat rotation:
     //    Villain_Reg moves to seat 2, New_Fish joins seat 0, Hero at seat 1 -> hands_count becomes 2,
@@ -1360,12 +1398,19 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_eq!(r3["session"]["captures_count"], 3);
     assert_eq!(r3["session"]["hands_count"], 2);
     assert_eq!(r3["session"]["game_type"], "nlhe_6max");
+    assert_eq!(r3["session"]["table"]["table_format"], "6max");
+    let h3 = r3["session"]["history"].as_array().unwrap();
+    assert_eq!(h3.len(), 3);
+    assert_eq!(h3[0]["hand_number"], 2);
+    assert_eq!(h3[0]["hero_cards"], json!(["Qd", "Qc"]));
     let players = r3["session"]["players"].as_array().unwrap();
     let villain_row = players
         .iter()
         .find(|p| p["player_id"] == "Villain_Reg")
         .expect("Villain_Reg should keep accumulated profile across rotation/join");
     assert_eq!(villain_row["hands_played"], 2);
+    assert!(villain_row.get("rnr_p").and_then(Value::as_f64).is_some());
+    assert!(villain_row.get("table_format").and_then(Value::as_str).is_some());
     let fish_row = players
         .iter()
         .find(|p| p["player_id"] == "New_Fish")
@@ -1380,13 +1425,39 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_eq!(st, 200);
     assert_eq!(live_tables["sessions"].as_array().unwrap().len(), 0);
 
-    // 6. End session -> resets cleanly to zero.
+    // 6. End session -> resets cleanly to zero (including history & table).
     let (st, ended) = env.post("/v1/quick-session/end", json!({}));
     assert_eq!(st, 200);
     assert_eq!(ended["active"], false);
     assert_eq!(ended["hands_count"], 2);
+    assert_eq!(ended["history"], json!([]));
     let (st, s_after) = env.get("/v1/quick-session/status");
     assert_eq!(st, 200);
     assert_eq!(s_after["active"], false);
     assert_eq!(s_after["players"].as_array().unwrap().len(), 0);
+    assert_eq!(s_after["history"].as_array().unwrap().len(), 0);
+    assert!(s_after["table"].is_null());
+
+    // 7. Start a zero-rake session ("Sin rake (0%)") and confirm rake stays 0.0 / 0.0 through analyze-draft.
+    let (st, z_start) = env.post(
+        "/v1/quick-session/start",
+        json!({"name": "Home Game 0%", "rake_pct": 0.0, "rake_cap_bb": 0.0}),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(z_start["rake_pct"], 0.0);
+    assert_eq!(z_start["rake_cap_bb"], 0.0);
+    assert_eq!(z_start["table"]["rake_pct"], 0.0);
+    assert_eq!(z_start["table"]["rake_cap_bb"], 0.0);
+    let z_sid = z_start["session_id"].as_str().unwrap().to_string();
+    let (st, z_r1) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": z_sid, "draft": draft_h1_pre}),
+    );
+    assert_eq!(st, 200, "zero-rake capture failed: {z_r1}");
+    assert_eq!(z_r1["session"]["rake_pct"], 0.0);
+    assert_eq!(z_r1["session"]["rake_cap_bb"], 0.0);
+    assert_eq!(z_r1["session"]["table"]["rake_pct"], 0.0);
+    assert_eq!(z_r1["session"]["table"]["rake_cap_bb"], 0.0);
+    let (st, _) = env.post("/v1/quick-session/end", json!({}));
+    assert_eq!(st, 200);
 }

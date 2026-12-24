@@ -49,6 +49,10 @@
           <span class="metric-key">p50 / p95</span>
           <span class="metric-val mono" id="hdr-latency-val">0.0 / 0.0 ms</span>
         </div>
+        <div class="status-pill status-metric hidden" id="badge-exploit" title="Exploitability media por calle postflop (% del pozo): Flop / Turn / River">
+          <span class="metric-key">Exploit F/T/R</span>
+          <span class="metric-val mono" id="hdr-exploit-val">—</span>
+        </div>
         <button type="button" class="btn-icon" id="btn-refresh-status" title="Actualizar telemetría del servidor">
           ↻
         </button>
@@ -1572,18 +1576,28 @@
               <span class="field-label">Sesión</span>
               <input type="text" id="qc-session-name" value="Sesión de mesa" maxlength="80" placeholder="Ej: Mesa NL50 #1">
             </label>
-            <label class="field-inline">
-              <span class="field-label">Rake %</span>
-              <input type="number" id="qc-rake-pct" value="5" min="0" max="20" step="0.5" style="width:70px">
-            </label>
-            <label class="field-inline">
-              <span class="field-label">Tope (bb)</span>
-              <input type="number" id="qc-rake-cap" value="2" min="0" max="20" step="0.5" style="width:70px">
-            </label>
+            <div class="qc-rake-group" aria-label="Presets de rake de la sesión">
+              <span class="field-label">Rake</span>
+              <div class="qc-rake-presets" id="qc-rake-presets">
+                <button type="button" class="qc-rake-chip" data-qc-rake-pct="0" data-qc-rake-cap="0">Sin rake (0%)</button>
+                <button type="button" class="qc-rake-chip active" data-qc-rake-pct="5" data-qc-rake-cap="2">Estándar (5% / 2bb)</button>
+                <button type="button" class="qc-rake-chip" data-qc-rake-pct="5" data-qc-rake-cap="3">Micro (5% / 3bb)</button>
+              </div>
+              <label class="field-inline qc-rake-custom">
+                <input type="number" id="qc-rake-pct" class="mono" value="5" min="0" max="25" step="0.5" aria-label="Rake porcentaje" title="Rake %" style="width:62px">
+                <span class="muted mono">%</span>
+              </label>
+              <label class="field-inline qc-rake-custom">
+                <span class="muted" style="font-size:11px">Tope</span>
+                <input type="number" id="qc-rake-cap" class="mono" value="2" min="0" max="20" step="0.5" aria-label="Tope de rake en bb" title="Tope de rake (bb)" style="width:58px">
+                <span class="muted mono">bb</span>
+              </label>
+            </div>
             <button type="button" class="btn btn-primary" id="btn-qc-start">▶ Iniciar sesión</button>
             <button type="button" class="btn btn-ghost hidden" id="btn-qc-end">■ Finalizar sesión</button>
           </div>
           <div class="qc-toolbar-right">
+            <span class="pill pill-neutral mono hidden" id="qc-active-rake-pill" title="Configuración de rake propagada al modelador y solver de la sesión">—</span>
             <span class="status-pill status-neutral" id="qc-session-badge">
               <span class="status-dot"></span>
               <span class="status-label" id="qc-session-badge-text">Sin sesión activa</span>
@@ -1599,14 +1613,15 @@
                 <h3>Subir captura</h3>
                 <p class="card-sub">100% manual · Cada captura continúa la sesión activa y actualiza el perfil de los rivales</p>
               </div>
+              <span class="pill pill-neutral mono"><kbd class="qc-kbd">Ctrl+V</kbd> Pegar</span>
             </div>
 
-            <div class="qc-dropzone" id="qc-dropzone" tabindex="0" role="button" aria-label="Subir o pegar captura">
+            <div class="qc-dropzone" id="qc-dropzone" tabindex="0" role="button" aria-label="Arrastrá, elegí un archivo o pegá con Ctrl+V">
               <input type="file" id="qc-file-input" accept="image/png,image/jpeg,image/webp" class="hidden">
               <div id="qc-drop-empty" class="qc-drop-empty">
                 <div class="qc-drop-icon">▣</div>
-                <div class="qc-drop-title">Elegí, arrastrá o pegá (Ctrl+V) una captura</div>
-                <div class="qc-drop-sub">PNG, JPG o WebP · Se analiza solo cuando tocás el botón</div>
+                <div class="qc-drop-title">Arrastrá, elegí un archivo o pegá con Ctrl+V</div>
+                <div class="qc-drop-sub">PNG, JPG o WebP · 100% manual: se analiza solo cuando tocás <strong>Analizar captura</strong></div>
               </div>
               <img id="qc-preview-img" class="qc-preview-img hidden" alt="Vista previa de captura">
             </div>
@@ -1634,43 +1649,129 @@
               <button type="button" class="btn btn-primary" id="btn-qc-analyze" disabled>✦ Analizar captura</button>
               <button type="button" class="btn btn-ghost btn-sm" id="btn-qc-clear-img" disabled>Limpiar imagen</button>
             </div>
-            <div class="qc-status-msg muted" id="qc-status-msg">Iniciá una sesión y subí la primera captura de la mesa.</div>
+            <div class="qc-status-msg muted" id="qc-status-msg">Iniciá una sesión y subí o pegá (Ctrl+V) la primera captura de la mesa.</div>
           </div>
 
-          <!-- Columna derecha: únicamente la decisión del RTA -->
-          <div class="card qc-decision-card">
-            <div class="card-header">
-              <div>
-                <h3>Decisión RTA</h3>
-                <p class="card-sub" id="qc-spot-subtitle">Esperando captura…</p>
+          <!-- Columna derecha: panel RTA de alta claridad + historial de sesión -->
+          <div class="qc-right-col">
+            <div class="card qc-decision-card">
+              <div class="card-header">
+                <div>
+                  <h3>Decisión RTA</h3>
+                  <p class="card-sub" id="qc-spot-subtitle">Esperando captura…</p>
+                </div>
+                <div class="qc-header-pills">
+                  <span class="pill pill-cyan mono hidden" id="qc-tier-pill">—</span>
+                  <span class="pill pill-neutral mono hidden" id="qc-latency-pill">—</span>
+                </div>
               </div>
-              <span class="pill mono hidden" id="qc-tier-pill">—</span>
+
+              <div id="qc-decision-empty" class="qc-decision-empty">
+                <p class="muted">Iniciá una sesión, subí o pegá una captura con <kbd class="qc-kbd">Ctrl+V</kbd> y tocá <strong>Analizar captura</strong> para ver aquí la recomendación del RTA.</p>
+              </div>
+
+              <div id="qc-decision-body" class="qc-decision-body hidden">
+                <!-- Banner principal de recomendación -->
+                <div class="qc-hero-decision" id="qc-hero-decision">
+                  <div class="qc-hero-decision-main">
+                    <div class="qc-hero-kicker">Acción recomendada</div>
+                    <div class="qc-action-label" id="qc-rec-action">—</div>
+                    <div class="qc-action-sizing mono hidden" id="qc-rec-sizing"></div>
+                  </div>
+                  <div class="qc-hero-kpis">
+                    <div class="qc-kpi-chip">
+                      <span class="qc-kpi-label">Frecuencia</span>
+                      <span class="qc-kpi-val mono" id="qc-rec-freq">—</span>
+                    </div>
+                    <div class="qc-kpi-chip" id="qc-rec-ev-chip">
+                      <span class="qc-kpi-label">EV</span>
+                      <span class="qc-kpi-val mono" id="qc-rec-ev">—</span>
+                    </div>
+                  </div>
+                  <div class="qc-action-meta mono" id="qc-rec-meta">—</div>
+                </div>
+
+                <!-- Banda de contexto (Cartas, Board, Calle, Pozo, Stack efectivo) -->
+                <div class="qc-context-strip" id="qc-context-strip">
+                  <div class="qc-ctx-item">
+                    <span class="qc-ctx-label">Hero</span>
+                    <div class="qc-ctx-cards" id="qc-ctx-hero-cards">—</div>
+                  </div>
+                  <div class="qc-ctx-item">
+                    <span class="qc-ctx-label">Board</span>
+                    <div class="qc-ctx-cards" id="qc-ctx-board-cards">—</div>
+                  </div>
+                  <div class="qc-ctx-item">
+                    <span class="qc-ctx-label">Calle / Pos.</span>
+                    <span class="qc-ctx-val mono" id="qc-ctx-street">—</span>
+                  </div>
+                  <div class="qc-ctx-item">
+                    <span class="qc-ctx-label">Pozo</span>
+                    <span class="qc-ctx-val mono" id="qc-ctx-pot">—</span>
+                  </div>
+                  <div class="qc-ctx-item">
+                    <span class="qc-ctx-label">Stack Ef.</span>
+                    <span class="qc-ctx-val mono" id="qc-ctx-stack">—</span>
+                  </div>
+                  <div class="qc-ctx-item hidden" id="qc-ctx-tocall-wrap">
+                    <span class="qc-ctx-label">A pagar</span>
+                    <span class="qc-ctx-val mono" id="qc-ctx-tocall">—</span>
+                  </div>
+                </div>
+
+                <!-- Rival activo + píldora HUD completa -->
+                <div class="qc-villain-card hidden" id="qc-villain-card"></div>
+
+                <!-- Distribución completa de probabilidades y EV -->
+                <div class="qc-strategy-section">
+                  <div class="qc-section-head">
+                    <div class="qc-section-title">Distribución de acciones del solver</div>
+                    <span class="muted mono" style="font-size:11px">Frec. % · EV (bb)</span>
+                  </div>
+                  <div class="stacked-bar-sm qc-stacked-bar" id="qc-stacked-bar"></div>
+                  <div id="qc-strategy-bars" class="qc-strategy-bars"></div>
+                </div>
+
+                <div id="qc-warnings-box" class="qc-warnings-box hidden"></div>
+              </div>
             </div>
 
-            <div id="qc-decision-empty" class="qc-decision-empty">
-              <p class="muted">Subí una captura y tocá <strong>Analizar captura</strong> para ver aquí la jugada recomendada por el RTA.</p>
+            <!-- Historial compacto de capturas de la sesión manual -->
+            <div class="card qc-history-card hidden" id="qc-history-card">
+              <div class="card-header">
+                <div>
+                  <h3>Historial de la sesión</h3>
+                  <p class="card-sub">Últimas 10 capturas analizadas manualmente (se limpia al finalizar la sesión)</p>
+                </div>
+                <span class="pill pill-neutral mono" id="qc-history-count">0 capturas</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table qc-history-table">
+                  <thead>
+                    <tr>
+                      <th>Mano</th>
+                      <th>Calle</th>
+                      <th>Hero</th>
+                      <th>Board</th>
+                      <th>Acción RTA</th>
+                    </tr>
+                  </thead>
+                  <tbody id="qc-history-body"></tbody>
+                </table>
+              </div>
             </div>
 
-            <div id="qc-decision-body" class="qc-decision-body hidden">
-              <div class="qc-hero-decision">
-                <div class="qc-action-label" id="qc-rec-action">—</div>
-                <div class="qc-action-meta mono" id="qc-rec-meta">—</div>
+            <!-- Rivales acumulados en la sesión -->
+            <div class="card qc-players-card" id="qc-players-section">
+              <div class="card-header">
+                <div>
+                  <h3>Rivales observados en esta sesión</h3>
+                  <p class="card-sub">Perfil Bayesiano aislado de la sesión activa (sin modificar la DB principal)</p>
+                </div>
+                <span class="pill pill-neutral mono" id="qc-players-count">0 rivales</span>
               </div>
-
-              <div class="qc-rnr-row hidden" id="qc-rnr-row"></div>
-
-              <div class="qc-spot-chips mono" id="qc-spot-chips"></div>
-
-              <div class="qc-strategy-section">
-                <div class="qc-section-title">Estrategia mixta del solver</div>
-                <div id="qc-strategy-bars" class="qc-strategy-bars"></div>
-              </div>
-
-              <div id="qc-warnings-box" class="qc-warnings-box hidden"></div>
-
-              <div class="qc-players-section" id="qc-players-section">
-                <div class="qc-section-title">Rivales observados en esta sesión</div>
-                <div id="qc-players-list" class="qc-players-list"></div>
+              <div id="qc-players-list" class="qc-players-list">
+                <div class="muted" style="font-size:12px">Todavía no hay acciones registradas en esta sesión.</div>
               </div>
             </div>
           </div>

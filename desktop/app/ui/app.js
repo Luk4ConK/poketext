@@ -28,6 +28,18 @@
     Maniac: { label: "Maniac", color: "#ef4444", pill: "pill-crimson" },
   };
 
+  const TABLE_FORMAT_META = {
+    heads_up: { label: "HU", cls: "pill-cyan", title: "Formato de mesa: Heads-Up (2J)" },
+    hu: { label: "HU", cls: "pill-cyan", title: "Formato de mesa: Heads-Up (2J)" },
+    nlhe_hu: { label: "HU", cls: "pill-cyan", title: "Formato de mesa: Heads-Up (2J)" },
+    "6max": { label: "6-Max", cls: "pill-emerald", title: "Formato de mesa: 6-Max (3–6J)" },
+    "6-max": { label: "6-Max", cls: "pill-emerald", title: "Formato de mesa: 6-Max (3–6J)" },
+    nlhe_6max: { label: "6-Max", cls: "pill-emerald", title: "Formato de mesa: 6-Max (3–6J)" },
+    full_ring: { label: "Full Ring", cls: "pill-amber", title: "Formato de mesa: Full Ring (7–9J)" },
+    "9max": { label: "Full Ring", cls: "pill-amber", title: "Formato de mesa: Full Ring (7–9J)" },
+    nlhe_9max: { label: "Full Ring", cls: "pill-amber", title: "Formato de mesa: Full Ring (7–9J)" },
+  };
+
   const CANONICAL_NODE_LABELS = {
     preflop_rfi: "Preflop RFI",
     preflop_vs_open: "Preflop vs Open",
@@ -284,6 +296,7 @@
   // --------------------------------------------------------------------------
   const state = {
     activeTab: "table",
+    metrics: null,
     study: {
       dirty: true,
       source: "",
@@ -578,6 +591,68 @@
     return ENGINE_TIER_LABELS[tier] || tier || "—";
   }
 
+  function renderTableFormatBadge(tableFormat, compact = false) {
+    if (!tableFormat) return "";
+    const key = String(tableFormat).trim().toLowerCase();
+    const meta = TABLE_FORMAT_META[key];
+    if (!meta) return "";
+    const extra = compact ? " pill-compact" : "";
+    return `<span class="pill ${meta.cls}${extra} mono" title="${escapeHtml(meta.title)}">${escapeHtml(meta.label)}</span>`;
+  }
+
+  function formatSpanishActionLabel(label) {
+    const l = String(label || "").toLowerCase();
+    if (l === "fold") return "Retirarse";
+    if (l === "check") return "Pasar";
+    if (l === "call") return "Pagar";
+    if (l === "all_in" || l === "allin") return "All-In";
+    if (l.startsWith("bet_")) {
+      const suffix = l.slice(4).replace(/p$/i, "%");
+      return `Apostar ${suffix}`;
+    }
+    if (l.startsWith("raise_")) {
+      const suffix = l.slice(6).replace(/p$/i, "%");
+      return `Subir ${suffix}`;
+    }
+    if (l === "bet") return "Apostar";
+    if (l === "raise") return "Subir";
+    return formatActionLabel(label);
+  }
+
+  function formatStreetEs(street) {
+    const s = String(street || "").toLowerCase();
+    if (s === "preflop") return "Preflop";
+    if (s === "flop") return "Flop";
+    if (s === "turn") return "Turn";
+    if (s === "river") return "River";
+    return street || "—";
+  }
+
+  function formatExploitabilitySummary(metrics) {
+    if (!metrics) return null;
+    const flop = metrics.avg_flop_exploitability_pct_pot;
+    const turn = metrics.avg_turn_exploitability_pct_pot;
+    const river = metrics.avg_river_exploitability_pct_pot;
+    const post = metrics.avg_postflop_exploitability_pct_pot;
+    const hasFlop = flop != null && Number.isFinite(Number(flop));
+    const hasTurn = turn != null && Number.isFinite(Number(turn));
+    const hasRiver = river != null && Number.isFinite(Number(river));
+    if (!hasFlop && !hasTurn && !hasRiver) return null;
+    const parts = [];
+    if (hasFlop) parts.push(`F ${fmt(flop, 2)}%`);
+    if (hasTurn) parts.push(`T ${fmt(turn, 2)}%`);
+    if (hasRiver) parts.push(`R ${fmt(river, 2)}%`);
+    const tipParts = [
+      hasFlop ? `Flop: ${fmt(flop, 3)}% pot` : "Flop: sin muestras",
+      hasTurn ? `Turn: ${fmt(turn, 3)}% pot` : "Turn: sin muestras",
+      hasRiver ? `River: ${fmt(river, 3)}% pot` : "River: sin muestras",
+    ];
+    if (post != null && Number.isFinite(Number(post))) {
+      tipParts.push(`Postflop global: ${fmt(post, 3)}% pot`);
+    }
+    return { text: parts.join(" · "), tooltip: `Exploitability media (% pozo) — ${tipParts.join(" · ")}` };
+  }
+
   // --------------------------------------------------------------------------
   // Header Telemetry (/v1/health & /v1/metrics)
   // --------------------------------------------------------------------------
@@ -625,6 +700,23 @@
       const latVal = $("hdr-latency-val");
       if (latVal) {
         latVal.textContent = `${fmt(metrics.latency_p50_ms, 1)} / ${fmt(metrics.latency_p95_ms, 1)} ms`;
+      }
+
+      state.metrics = metrics;
+      const explBadge = $("badge-exploit");
+      const explVal = $("hdr-exploit-val");
+      if (explBadge && explVal) {
+        const summary = formatExploitabilitySummary(metrics);
+        if (summary) {
+          explVal.textContent = summary.text;
+          explBadge.title = summary.tooltip;
+          explBadge.classList.remove("hidden");
+        } else {
+          explBadge.classList.add("hidden");
+        }
+      }
+      if (state.table.session) {
+        renderTableRnrMeta(state.table.session);
       }
     } catch (_) {
       // Error already surfaced via global banner
@@ -1133,6 +1225,14 @@
       }
     }
 
+    const explSummary = formatExploitabilitySummary(state.metrics);
+    if (explSummary) {
+      items.push({
+        k: "Exploit. Media (F / T / R)",
+        v: `<span class="mono text-emerald" title="${escapeHtml(explSummary.tooltip)}">${escapeHtml(explSummary.text)}</span>`,
+      });
+    }
+
     if (!items.length) {
       el.innerHTML = '<div class="empty-state-compact" style="grid-column:1/-1">Juega una acción para inspeccionar el perfilado RNR en vivo.</div>';
       return;
@@ -1612,9 +1712,10 @@
         const driftBadge = p.drift_alert
           ? `<span class="pill pill-crimson" style="margin-left:4px;padding:1px 5px;font-size:9.5px" title="${escapeHtml(p.drift_alert)}">DRIFT</span>`
           : "";
+        const fmtBadge = renderTableFormatBadge(p.table_format, true);
         return `
           <tr class="${selected}" data-player-id="${escapeHtml(p.player_id)}">
-            <td><strong>${escapeHtml(p.player_id)}</strong>${driftBadge}</td>
+            <td><strong>${escapeHtml(p.player_id)}</strong> ${fmtBadge}${driftBadge}</td>
             <td class="num mono">${hands}</td>
             <td><span class="pill ${arch.pill}">${escapeHtml(arch.label)}</span></td>
             <td class="num mono">${vpip}/${pfr}</td>
@@ -1867,6 +1968,7 @@
             <div class="profile-id-title">
               <h2>${escapeHtml(prof.player_id)}</h2>
               <span class="pill ${arch.pill}">${escapeHtml(arch.label)} · ${fmtPct(prof.archetype_confidence, 1)}</span>
+              ${renderTableFormatBadge(prof.table_format)}
               <span class="pill pill-neutral mono">${hands} manos</span>
             </div>
             <div class="profile-sub-stats mono">
@@ -2185,6 +2287,7 @@
             <div style="display:flex;align-items:center;gap:10px;margin-top:5px;flex-wrap:wrap">
               <strong>${escapeHtml(villainProfileAfter.player_id)}</strong>
               <span class="pill ${arch.pill}">${escapeHtml(arch.label)} · ${fmtPct(villainProfileAfter.archetype_confidence, 1)}</span>
+              ${renderTableFormatBadge(villainProfileAfter.table_format)}
               <span class="pill pill-neutral mono">${villainProfileAfter.hands_played} manos en DB</span>
               ${villainProfileAfter.drift_alert ? `<span class="pill pill-crimson">Alerta: ${escapeHtml(villainProfileAfter.drift_alert)}</span>` : '<span class="pill pill-emerald">Sin deriva</span>'}
             </div>
@@ -3415,7 +3518,7 @@
       addImportFiles(e.dataTransfer && e.dataTransfer.files);
     });
     document.addEventListener("paste", (e) => {
-      if ($("ct-import-drawer").classList.contains("hidden")) return;
+      if (state.activeTab !== "custom" || $("ct-import-drawer").classList.contains("hidden")) return;
       const items = (e.clipboardData && e.clipboardData.items) || [];
       const files = [];
       for (const it of items) {
@@ -4900,6 +5003,11 @@
           prof && prof.drift_alert
             ? `<span class="pill pill-crimson" title="${esc(prof.drift_alert)}">⚡ DRIFT</span>`
             : "";
+        const knownPlayer = state.custom.knownPlayers.find((kp) => kp.player_id === st.player_id);
+        const fmtBadge = renderTableFormatBadge(
+          (prof && prof.table_format) || (knownPlayer && knownPlayer.table_format),
+          true
+        );
 
         return `
           <div class="ct-rival-row ${st.in_hand ? "" : "is-folded"}">
@@ -4907,6 +5015,7 @@
               <div class="ct-rival-id-line">
                 <span class="pos-badge">${esc(st.position)}</span>
                 <strong>${esc(st.player_id)}</strong>
+                ${fmtBadge}
                 ${st.all_in ? '<span class="pill pill-violet">ALL-IN</span>' : ""}
                 ${!st.in_hand ? '<span class="muted" style="font-size:10.5px">(Fold)</span>' : ""}
               </div>
@@ -5852,6 +5961,7 @@
     sessionId: null,
     image: null,
     busy: false,
+    history: [],
   };
 
   function setQcStatus(msg, kind = "") {
@@ -5859,6 +5969,26 @@
     if (!el) return;
     el.textContent = msg;
     el.className = kind === "error" ? "qc-status-msg error" : "qc-status-msg muted";
+  }
+
+  function syncQcRakePresetHighlight() {
+    const pctVal = Number($("qc-rake-pct")?.value ?? 0);
+    const capVal = Number($("qc-rake-cap")?.value ?? 0);
+    document.querySelectorAll("#qc-rake-presets .qc-rake-chip").forEach((btn) => {
+      const bp = Number(btn.dataset.qcRakePct);
+      const bc = Number(btn.dataset.qcRakeCap);
+      const match = Math.abs(pctVal - bp) < 1e-6 && Math.abs(capVal - bc) < 1e-6;
+      btn.classList.toggle("active", match);
+    });
+  }
+
+  function formatQcRakeSummary(rakePctFrac, rakeCapBb) {
+    const pct = Number(rakePctFrac || 0) * 100;
+    const cap = Number(rakeCapBb || 0);
+    if (pct <= 1e-6) return "Sin rake (0%)";
+    const pctStr = Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+    const capStr = Number.isInteger(cap) ? String(cap) : cap.toFixed(1);
+    return cap > 0 ? `Rake ${pctStr}% / ${capStr}bb` : `Rake ${pctStr}%`;
   }
 
   function updateQcControls() {
@@ -5871,46 +6001,237 @@
     endBtn.classList.toggle("hidden", !quickCapture.active);
     analyzeBtn.disabled = !quickCapture.active || !quickCapture.image || quickCapture.busy;
     clearBtn.disabled = !quickCapture.image || quickCapture.busy;
+
+    const lockStartFields = quickCapture.active || quickCapture.busy;
+    const nameEl = $("qc-session-name");
+    const pctEl = $("qc-rake-pct");
+    const capEl = $("qc-rake-cap");
+    if (nameEl) nameEl.disabled = lockStartFields;
+    if (pctEl) pctEl.disabled = lockStartFields;
+    if (capEl) capEl.disabled = lockStartFields;
+    document.querySelectorAll("#qc-rake-presets .qc-rake-chip").forEach((btn) => {
+      btn.disabled = lockStartFields;
+    });
   }
 
   function renderQcSessionBadge(sess) {
     const badge = $("qc-session-badge");
     const text = $("qc-session-badge-text");
+    const rakePill = $("qc-active-rake-pill");
     if (!badge || !text) return;
     if (sess && sess.active) {
       quickCapture.active = true;
       quickCapture.sessionId = sess.session_id;
       badge.className = "status-pill status-ok";
       const nPlayers = (sess.players || []).length;
-      text.textContent = `${sess.name || "Sesión"} · ${sess.captures_count || 0} capturas · ${sess.hands_count || 0} manos · ${nPlayers} jugadores`;
+      const fmtCode = sess.table_format || (sess.table && sess.table.table_format) || "";
+      const fmtMeta = TABLE_FORMAT_META[String(fmtCode).toLowerCase()];
+      const fmtTag = fmtMeta ? ` · ${fmtMeta.label}` : "";
+      text.textContent = `${sess.name || "Sesión"}${fmtTag} · ${sess.captures_count || 0} capturas · ${sess.hands_count || 0} manos · ${nPlayers} jugadores`;
+      if (rakePill) {
+        const rPct = sess.rake_pct != null ? sess.rake_pct : (sess.table && sess.table.rake_pct) || 0;
+        const rCap = sess.rake_cap_bb != null ? sess.rake_cap_bb : (sess.table && sess.table.rake_cap_bb) || 0;
+        rakePill.textContent = formatQcRakeSummary(rPct, rCap);
+        rakePill.classList.remove("hidden");
+      }
+      if ($("qc-rake-pct") && sess.rake_pct != null) {
+        $("qc-rake-pct").value = String(Number((Number(sess.rake_pct) * 100).toFixed(2)));
+      }
+      if ($("qc-rake-cap") && sess.rake_cap_bb != null) {
+        $("qc-rake-cap").value = String(Number(Number(sess.rake_cap_bb).toFixed(2)));
+      }
+      syncQcRakePresetHighlight();
     } else {
       quickCapture.active = false;
       quickCapture.sessionId = null;
       badge.className = "status-pill status-neutral";
       text.textContent = "Sin sesión activa";
+      if (rakePill) rakePill.classList.add("hidden");
     }
     updateQcControls();
   }
 
+  function renderQcHistory(entries) {
+    const card = $("qc-history-card");
+    const body = $("qc-history-body");
+    const countEl = $("qc-history-count");
+    quickCapture.history = Array.isArray(entries) ? entries.slice(0, 10) : [];
+    if (!card || !body) return;
+    if (!quickCapture.history.length) {
+      card.classList.add("hidden");
+      body.innerHTML = "";
+      if (countEl) countEl.textContent = "0 capturas";
+      return;
+    }
+    card.classList.remove("hidden");
+    if (countEl) {
+      const n = quickCapture.history.length;
+      countEl.textContent = `${n} ${n === 1 ? "captura" : "capturas"}`;
+    }
+    body.innerHTML = quickCapture.history
+      .map((entry) => {
+        const handTag = entry.continued_same_hand
+          ? `#${entry.hand_number} <span class="muted" title="Continuación de la misma mano">↳</span>`
+          : `#${entry.hand_number}`;
+        const heroHtml = renderMiniCardsHtml(entry.hero_cards || []);
+        const boardHtml = Array.isArray(entry.board) && entry.board.length
+          ? renderMiniCardsHtml(entry.board)
+          : '<span class="muted">Preflop</span>';
+        const recKey = String(entry.recommended_action || "check").toLowerCase();
+        const amt = Number(entry.recommended_amount_bb || 0);
+        const recEs = formatSpanishActionLabel(recKey);
+        const recLabel = (recKey === "bet" || recKey === "raise" || recKey === "all_in" || recKey === "call") && amt > 0
+          ? `${recEs} ${fmt(amt, 1)}bb`
+          : recEs;
+        const actColor = getActionColor(recKey);
+        return `
+          <tr>
+            <td class="mono">${handTag}</td>
+            <td class="mono">${esc(formatStreetEs(entry.street))}</td>
+            <td>${heroHtml}</td>
+            <td>${boardHtml}</td>
+            <td>
+              <span class="pill pill-compact mono" style="border-color:${actColor};color:${actColor};background:rgba(15,23,42,0.75)">${esc(recLabel)}</span>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
   function renderQcPlayers(players) {
     const box = $("qc-players-list");
+    const countEl = $("qc-players-count");
+    const list = Array.isArray(players) ? players : [];
+    if (countEl) {
+      countEl.textContent = `${list.length} ${list.length === 1 ? "rival" : "rivales"}`;
+    }
     if (!box) return;
-    if (!players || !players.length) {
+    if (!list.length) {
       box.innerHTML = `<div class="muted" style="font-size:12px">Todavía no hay acciones registradas en esta sesión.</div>`;
       return;
     }
-    box.innerHTML = players
+    box.innerHTML = list
       .map((p) => {
         const hud = p.hud_stats || {};
         const vpip = hud.vpip != null ? `${Math.round(hud.vpip * 100)}%` : "—";
         const pfr = hud.pfr != null ? `${Math.round(hud.pfr * 100)}%` : "—";
-        const arch = p.dominant_archetype || "GTO_Reg";
+        const threeBet = hud.three_bet != null ? `${Math.round(hud.three_bet * 100)}%` : "—";
+        const arch = ARCHETYPE_STYLE[p.dominant_archetype] || {
+          label: p.dominant_archetype || "GTO Reg",
+          pill: "pill-neutral",
+        };
+        const fmtBadge = renderTableFormatBadge(p.table_format, true);
+        const rnrVal = Number(p.rnr_p || 0);
+        const rnrBadge = rnrVal > 1e-4
+          ? `<span class="pill pill-violet pill-compact mono">RNR p=${fmt(rnrVal, 2)}</span>`
+          : `<span class="pill pill-neutral pill-compact mono">RNR 0.00</span>`;
+        const driftBadge = p.drift_alert
+          ? `<span class="pill pill-crimson pill-compact" title="${esc(p.drift_alert)}">⚡ DRIFT</span>`
+          : "";
         return `<div class="qc-player-row">
-          <span><strong>${esc(p.player_id)}</strong> <span class="muted">(${p.hands_played || 0}m)</span></span>
-          <span class="mono">${esc(arch)} · VPIP ${vpip} · PFR ${pfr}</span>
+          <div class="qc-player-left">
+            <strong>${esc(p.player_id)}</strong>
+            <span class="muted mono">(${p.hands_played || 0}m)</span>
+            <span class="pill ${arch.pill} pill-compact">${esc(arch.label)}</span>
+            ${fmtBadge}
+            ${driftBadge}
+          </div>
+          <div class="qc-player-right mono">
+            <span>VPIP ${vpip} · PFR ${pfr} · 3B ${threeBet}</span>
+            ${rnrBadge}
+          </div>
         </div>`;
       })
       .join("");
+  }
+
+  function renderQcActiveVillain(villain, meta, sess) {
+    const card = $("qc-villain-card");
+    if (!card) return;
+    const v = villain && villain.player_id ? villain : null;
+    if (!v) {
+      card.classList.add("hidden");
+      card.innerHTML = "";
+      return;
+    }
+    const hud = v.hud_stats || {};
+    const vpip = hud.vpip != null ? `${Math.round(hud.vpip * 100)}%` : "—";
+    const pfr = hud.pfr != null ? `${Math.round(hud.pfr * 100)}%` : "—";
+    const threeBet = hud.three_bet != null ? `${Math.round(hud.three_bet * 100)}%` : "—";
+    const archKey = v.dominant_archetype || (meta && meta.villain_archetype) || "GTO_Reg";
+    const arch = ARCHETYPE_STYLE[archKey] || { label: archKey, pill: "pill-neutral" };
+    const fmtBadge = renderTableFormatBadge(v.table_format || (sess && sess.table_format));
+    const rnrActive = Boolean(v.rnr_active || (meta && meta.rnr_active));
+    const rnrP = Number(v.rnr_p != null ? v.rnr_p : (meta && meta.rnr_p) || 0);
+    const rnrPill = rnrActive || rnrP > 1e-4
+      ? `<span class="pill pill-violet mono" title="${esc(v.rnr_reason || (meta && meta.rnr_reason) || "RNR activo")}">RNR p=${fmt(rnrP, 2)}</span>`
+      : `<span class="pill pill-neutral mono" title="${esc(v.rnr_reason || "GTO puro hasta certificar separación estadística")}">RNR p=0.00 · GTO</span>`;
+    const driftBadge = v.drift_alert
+      ? `<span class="pill pill-crimson" title="${esc(v.drift_alert)}">⚡ ${esc(v.drift_alert === "tilt_aggression_spike" ? "TILT" : "DRIFT")}</span>`
+      : "";
+
+    card.className = `qc-villain-card${rnrActive ? " is-rnr-active" : ""}`;
+    card.innerHTML = `
+      <div class="qc-villain-top">
+        <div class="qc-villain-identity">
+          <span class="qc-ctx-label">Rival activo</span>
+          <strong>${esc(v.player_id)}</strong>
+          <span class="pill ${arch.pill}">${esc(arch.label)}</span>
+          <span class="pill pill-neutral mono">${v.hands_played || 0} manos</span>
+          ${fmtBadge}
+          ${driftBadge}
+        </div>
+        <div class="qc-villain-pills">
+          ${rnrPill}
+        </div>
+      </div>
+      <div class="qc-villain-hud-row mono">
+        <span>HUD · VPIP <strong>${vpip}</strong> · PFR <strong>${pfr}</strong> · 3B <strong>${threeBet}</strong></span>
+        ${v.rnr_reason ? `<span class="muted">${esc(v.rnr_reason)}</span>` : ""}
+      </div>
+    `;
+    card.classList.remove("hidden");
+  }
+
+  function findRecommendedStrategyKey(adv, spot) {
+    const strat = (adv && adv.strategy) || {};
+    const entries = Object.entries(strat);
+    if (!entries.length) return null;
+    const rec = String((adv && adv.recommended_action) || "").toLowerCase();
+    const amt = Number((adv && adv.amount) || 0);
+    const pot = Math.max(0.01, Number((spot && spot.pot_bb) || 0));
+
+    if (Object.prototype.hasOwnProperty.call(strat, rec)) return rec;
+
+    const matching = entries.filter(([k]) => {
+      const kl = k.toLowerCase();
+      if (rec === "all_in") return kl === "all_in" || kl === "allin" || kl === "shove" || kl === "jam";
+      return kl === rec || kl.startsWith(`${rec}_`);
+    });
+    if (matching.length === 1) return matching[0][0];
+    if (matching.length > 1 && amt > 0 && pot > 0) {
+      const targetPct = (amt / pot) * 100;
+      let bestKey = matching[0][0];
+      let bestScore = Infinity;
+      for (const [k] of matching) {
+        const m = k.match(/(\d+(?:\.\d+)?)/);
+        if (m) {
+          const diff = Math.abs(Number(m[1]) - targetPct);
+          if (diff < bestScore) {
+            bestScore = diff;
+            bestKey = k;
+          }
+        }
+      }
+      return bestKey;
+    }
+    if (matching.length > 1) {
+      matching.sort((a, b) => Number(b[1]) - Number(a[1]));
+      return matching[0][0];
+    }
+    entries.sort((a, b) => Number(b[1]) - Number(a[1]));
+    return entries[0][0];
   }
 
   function clearQcImage() {
@@ -5952,8 +6273,10 @@
       const data = await apiFetch("/v1/quick-session/status");
       renderQcSessionBadge(data);
       renderQcPlayers(data.players || []);
+      renderQcHistory(data.history || []);
     } catch (_) {
       renderQcSessionBadge(null);
+      renderQcHistory([]);
     }
   }
 
@@ -5968,11 +6291,13 @@
       });
       renderQcSessionBadge(sess);
       renderQcPlayers([]);
+      renderQcHistory([]);
       $("qc-decision-empty")?.classList.remove("hidden");
       $("qc-decision-body")?.classList.add("hidden");
       $("qc-tier-pill")?.classList.add("hidden");
+      $("qc-latency-pill")?.classList.add("hidden");
       if ($("qc-spot-subtitle")) $("qc-spot-subtitle").textContent = "Sesión iniciada · Esperando captura…";
-      setQcStatus("Sesión iniciada desde cero. Subí una captura y tocá Analizar captura.");
+      setQcStatus("Sesión iniciada desde cero. Arrastrá, elegí o pegá (Ctrl+V) una captura y tocá Analizar captura.");
     } catch (err) {
       setQcStatus(err.message || String(err), "error");
     }
@@ -5983,10 +6308,16 @@
       await apiFetch("/v1/quick-session/end", { method: "POST", body: {} });
       renderQcSessionBadge(null);
       renderQcPlayers([]);
+      renderQcHistory([]);
       clearQcImage();
       $("qc-decision-empty")?.classList.remove("hidden");
       $("qc-decision-body")?.classList.add("hidden");
       $("qc-tier-pill")?.classList.add("hidden");
+      $("qc-latency-pill")?.classList.add("hidden");
+      if ($("qc-villain-card")) {
+        $("qc-villain-card").classList.add("hidden");
+        $("qc-villain-card").innerHTML = "";
+      }
       if ($("qc-spot-subtitle")) $("qc-spot-subtitle").textContent = "Sesión finalizada.";
       setQcStatus("Sesión finalizada y reiniciada. Podés iniciar una nueva desde cero.");
     } catch (err) {
@@ -6005,63 +6336,159 @@
 
     const rec = String(adv.recommended_action || "check").toLowerCase();
     const amt = Number(adv.amount || 0);
-    const labelMap = { fold: "FOLD", check: "CHECK", call: "CALL", bet: "BET", raise: "RAISE", all_in: "ALL-IN" };
-    const recText = (rec === "bet" || rec === "raise" || rec === "all_in" || rec === "call") && amt > 0
-      ? `${labelMap[rec] || rec.toUpperCase()} ${amt.toFixed(2)} bb`
-      : (labelMap[rec] || rec.toUpperCase());
+    const potBb = Number(spot.pot_bb || 0);
+    const toCallBb = Number(spot.to_call_bb || 0);
+    const effStackBb = Number(spot.effective_stack_bb ?? spot.hero_stack_bb ?? 0);
 
-    const heroBox = document.querySelector(".qc-hero-decision");
+    const spanishActionMap = {
+      fold: "RETIRARSE",
+      check: "PASAR",
+      call: "PAGAR",
+      bet: "APOSTAR",
+      raise: "SUBIR",
+      all_in: "ALL-IN",
+    };
+    const actionHead = spanishActionMap[rec] || rec.toUpperCase();
+    const hasSizing = (rec === "bet" || rec === "raise" || rec === "all_in" || rec === "call") && amt > 0;
+    const recText = hasSizing ? `${actionHead} ${fmt(amt, 2)} bb` : actionHead;
+
+    const heroBox = $("qc-hero-decision");
     if (heroBox) {
-      heroBox.className = "qc-hero-decision " + (rec === "fold" ? "act-fold" : rec === "call" || rec === "check" ? "act-call" : "act-raise");
+      const toneCls =
+        rec === "fold"
+          ? "act-fold"
+          : rec === "all_in"
+            ? "act-allin"
+            : rec === "call" || rec === "check"
+              ? "act-call"
+              : "act-raise";
+      heroBox.className = `qc-hero-decision ${toneCls}`;
     }
-    $("qc-rec-action").textContent = recText;
-    const expl = adv.exploitability_pct_pot != null ? `Exploit ${Number(adv.exploitability_pct_pot).toFixed(2)}%` : "Preflop lookup";
-    const lat = adv.latency_ms != null ? `${Number(adv.latency_ms).toFixed(1)} ms` : "";
-    $("qc-rec-meta").textContent = [expl, lat].filter(Boolean).join(" · ");
+    const recActionEl = $("qc-rec-action");
+    if (recActionEl) {
+      recActionEl.textContent = recText;
+      recActionEl.style.color = getActionColor(rec);
+    }
+
+    const sizingEl = $("qc-rec-sizing");
+    if (sizingEl) {
+      if (hasSizing) {
+        const pctPotStr = potBb > 0 ? ` · ${Math.round((amt / potBb) * 100)}% del pozo` : "";
+        sizingEl.textContent = `Tamaño: ${fmt(amt, 2)} bb${pctPotStr}`;
+        sizingEl.classList.remove("hidden");
+      } else {
+        sizingEl.textContent = "";
+        sizingEl.classList.add("hidden");
+      }
+    }
+
+    const stratObj = adv.strategy || {};
+    const evObj = adv.action_evs || {};
+    const recStratKey = findRecommendedStrategyKey(adv, spot);
+    const recProb = recStratKey != null && stratObj[recStratKey] != null ? Number(stratObj[recStratKey]) : null;
+    const recEv = recStratKey != null && evObj[recStratKey] != null ? Number(evObj[recStratKey]) : null;
+
+    const freqEl = $("qc-rec-freq");
+    if (freqEl) freqEl.textContent = recProb != null ? fmtPct(recProb, 1) : "—";
+    const evEl = $("qc-rec-ev");
+    const evChip = $("qc-rec-ev-chip");
+    if (evEl && evChip) {
+      if (recEv != null && Number.isFinite(recEv)) {
+        evEl.textContent = `${fmtSigned(recEv, 2)} bb`;
+        evEl.className = `qc-kpi-val mono ${signClass(recEv)}`;
+        evChip.classList.remove("hidden");
+      } else {
+        evEl.textContent = "—";
+        evEl.className = "qc-kpi-val mono muted";
+        evChip.classList.remove("hidden");
+      }
+    }
+
+    const expl = adv.exploitability_pct_pot != null
+      ? `Exploitability ${fmt(adv.exploitability_pct_pot, 3)}% pot`
+      : "Tabla Preflop GTO";
+    const lat = adv.latency_ms != null ? `${fmt(adv.latency_ms, 1)} ms` : "";
+    const iters = adv.iterations ? `${adv.iterations} iters` : "";
+    const rPct = sess.rake_pct != null ? sess.rake_pct : (sess.table && sess.table.rake_pct) || 0;
+    const rCap = sess.rake_cap_bb != null ? sess.rake_cap_bb : (sess.table && sess.table.rake_cap_bb) || 0;
+    $("qc-rec-meta").textContent = [expl, iters, lat, formatQcRakeSummary(rPct, rCap)].filter(Boolean).join(" · ");
 
     const tier = adv.engine_tier || "";
     const tierPill = $("qc-tier-pill");
     if (tierPill) {
-      tierPill.textContent = ENGINE_TIER_LABELS[tier] || tier || "RTA";
+      tierPill.textContent = formatTier(tier);
       tierPill.classList.remove("hidden");
     }
+    const latPill = $("qc-latency-pill");
+    if (latPill && lat) {
+      latPill.textContent = lat;
+      latPill.classList.remove("hidden");
+    }
 
-    const contTag = adviseRes.continued_same_hand ? "Misma mano (calle siguiente)" : `Mano #${sess.hands_count || 1} de la sesión`;
-    $("qc-spot-subtitle").textContent = `${contTag} · ${(spot.street || "").toUpperCase()} · ${spot.hero_position || ""}`;
+    const heroPos = spot.position || spot.hero_position || "";
+    const contTag = adviseRes.continued_same_hand
+      ? `Mano #${sess.hands_count || 1} (calle siguiente)`
+      : `Mano #${sess.hands_count || 1} de la sesión`;
+    $("qc-spot-subtitle").textContent = [contTag, formatStreetEs(spot.street), heroPos].filter(Boolean).join(" · ");
 
-    const rnrRow = $("qc-rnr-row");
-    if (rnrRow) {
-      if (meta.rnr_active) {
-        const pPct = Math.round(Number(meta.rnr_p || 0) * 100);
-        rnrRow.textContent = `RNR adaptativo activo (p=${pPct}%) vs ${meta.villain_id || "rival"} (${meta.villain_archetype || "perfil sesión"})`;
-        rnrRow.classList.remove("hidden");
+    // Context strip with 4-color mini-cards
+    const heroCardsEl = $("qc-ctx-hero-cards");
+    if (heroCardsEl) heroCardsEl.innerHTML = renderMiniCardsHtml(spot.hero_cards || []);
+    const boardCardsEl = $("qc-ctx-board-cards");
+    if (boardCardsEl) {
+      const board = Array.isArray(spot.board) ? spot.board : [];
+      boardCardsEl.innerHTML = board.length
+        ? renderMiniCardsHtml(board)
+        : '<span class="pill pill-neutral pill-compact">Preflop</span>';
+    }
+    if ($("qc-ctx-street")) {
+      $("qc-ctx-street").textContent = [formatStreetEs(spot.street), heroPos].filter(Boolean).join(" · ");
+    }
+    if ($("qc-ctx-pot")) $("qc-ctx-pot").textContent = `${fmt(potBb, 2)} bb`;
+    if ($("qc-ctx-stack")) $("qc-ctx-stack").textContent = `${fmt(effStackBb, 1)} bb`;
+    const toCallWrap = $("qc-ctx-tocall-wrap");
+    if (toCallWrap && $("qc-ctx-tocall")) {
+      if (toCallBb > 1e-4) {
+        $("qc-ctx-tocall").textContent = `${fmt(toCallBb, 2)} bb`;
+        toCallWrap.classList.remove("hidden");
       } else {
-        rnrRow.classList.add("hidden");
+        toCallWrap.classList.add("hidden");
       }
     }
 
-    const chips = [
-      `Hero: ${(spot.hero_cards || []).join(" ") || "—"}`,
-      (spot.board || []).length ? `Board: ${spot.board.join(" ")}` : "Board: Preflop",
-      `Pozo: ${Number(spot.pot_bb || 0).toFixed(2)} bb`,
-      `A pagar: ${Number(spot.to_call_bb || 0).toFixed(2)} bb`,
-      `Stack: ${Number(spot.hero_stack_bb || 0).toFixed(1)} bb`,
-    ];
-    $("qc-spot-chips").innerHTML = chips.map((c) => `<span class="qc-chip">${esc(c)}</span>`).join("");
+    // Active villain HUD card
+    renderQcActiveVillain(adviseRes.active_villain, meta, sess);
 
-    const stratObj = adv.strategy || {};
-    const evObj = adv.action_evs || {};
+    // Stacked bar + full action distribution rows
     const entries = Object.entries(stratObj).sort((a, b) => Number(b[1]) - Number(a[1]));
+    const stackedEl = $("qc-stacked-bar");
+    if (stackedEl) {
+      const segs = entries
+        .filter(([, p]) => Number(p) > 0.001)
+        .map(
+          ([k, p]) =>
+            `<div class="stacked-seg" style="width:${(Number(p) * 100).toFixed(2)}%;background:${getActionColor(k)}" title="${esc(formatSpanishActionLabel(k))}: ${fmtPct(p, 1)}"></div>`
+        )
+        .join("");
+      stackedEl.innerHTML = segs || '<div class="stacked-placeholder">—</div>';
+    }
+
     $("qc-strategy-bars").innerHTML = entries
       .map(([k, prob]) => {
         const pct = Math.max(0, Math.min(100, Number(prob) * 100));
-        const ev = evObj[k] != null ? `${Number(evObj[k]) >= 0 ? "+" : ""}${Number(evObj[k]).toFixed(2)} bb` : "";
-        const cls = k.startsWith("fold") ? "fold" : k.startsWith("call") ? "call" : k.startsWith("check") ? "check" : "";
-        return `<div class="qc-bar-row">
-          <span class="mono">${esc(k)}</span>
-          <div class="qc-bar-track"><div class="qc-bar-fill ${cls}" style="width:${pct.toFixed(1)}%"></div></div>
-          <span class="mono" style="text-align:right">${pct.toFixed(1)}%</span>
-          <span class="mono muted" style="text-align:right">${esc(ev)}</span>
+        const ev = evObj[k];
+        const hasEv = ev != null && Number.isFinite(Number(ev));
+        const evStr = hasEv ? `${fmtSigned(ev, 2)} bb` : "—";
+        const color = getActionColor(k);
+        const isRec = k === recStratKey;
+        return `<div class="qc-bar-row${isRec ? " is-recommended" : ""}">
+          <span class="qc-bar-label" title="${esc(k)}">
+            <span class="legend-swatch" style="background:${color}"></span>
+            <span>${esc(formatSpanishActionLabel(k))}</span>
+          </span>
+          <div class="qc-bar-track"><div class="qc-bar-fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>
+          <span class="mono" style="text-align:right;font-weight:${isRec ? 700 : 500}">${pct.toFixed(1)}%</span>
+          <span class="mono ${hasEv ? signClass(ev) : "muted"}" style="text-align:right">${esc(evStr)}</span>
         </div>`;
       })
       .join("");
@@ -6079,6 +6506,7 @@
 
     renderQcSessionBadge(sess);
     renderQcPlayers(sess.players || []);
+    renderQcHistory(sess.history || []);
   }
 
   async function analyzeQuickCapture() {
@@ -6103,7 +6531,7 @@
         body: { session_id: quickCapture.sessionId, draft: visionRes.draft || {} },
       });
       renderQcDecision(adviseRes, visionRes);
-      setQcStatus("Listo. Subí la próxima captura de la sesión cuando quieras.");
+      setQcStatus("Listo. Subí o pegá (Ctrl+V) la próxima captura de la sesión cuando quieras.");
     } catch (err) {
       setQcStatus(err.message || String(err), "error");
     } finally {
@@ -6112,14 +6540,45 @@
     }
   }
 
+  function extractPastedImageFile(clipboardData) {
+    if (!clipboardData) return null;
+    const items = clipboardData.items || [];
+    for (const it of items) {
+      if (it.type && it.type.startsWith("image/")) {
+        const f = it.getAsFile();
+        if (f) return f;
+      }
+    }
+    const files = clipboardData.files || [];
+    for (const f of files) {
+      if (f && f.type && f.type.startsWith("image/")) return f;
+    }
+    return null;
+  }
+
   function bindQuickCaptureUi() {
     const drop = $("qc-dropzone");
     const fileInput = $("qc-file-input");
     if (!drop || !fileInput) return;
+
     $("btn-qc-start")?.addEventListener("click", startQuickSession);
     $("btn-qc-end")?.addEventListener("click", endQuickSession);
     $("btn-qc-analyze")?.addEventListener("click", analyzeQuickCapture);
     $("btn-qc-clear-img")?.addEventListener("click", () => { clearQcImage(); setQcStatus("Imagen limpiada."); });
+
+    // Rake quick presets synced with custom numeric inputs
+    document.querySelectorAll("#qc-rake-presets .qc-rake-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (quickCapture.active) return;
+        if ($("qc-rake-pct")) $("qc-rake-pct").value = btn.dataset.qcRakePct || "0";
+        if ($("qc-rake-cap")) $("qc-rake-cap").value = btn.dataset.qcRakeCap || "0";
+        syncQcRakePresetHighlight();
+      });
+    });
+    $("qc-rake-pct")?.addEventListener("input", syncQcRakePresetHighlight);
+    $("qc-rake-cap")?.addEventListener("input", syncQcRakePresetHighlight);
+    syncQcRakePresetHighlight();
+
     drop.addEventListener("click", () => fileInput.click());
     drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
     fileInput.addEventListener("change", () => { if (fileInput.files?.[0]) setQcImageFile(fileInput.files[0]); });
@@ -6130,16 +6589,20 @@
       drop.classList.remove("drag-over");
       if (e.dataTransfer?.files?.[0]) setQcImageFile(e.dataTransfer.files[0]);
     });
+
+    // Strict manual clipboard paste (Ctrl+V): loads into preview box ONLY when user presses Ctrl+V
+    // while Captura -> RTA tab is active and a session is running; never auto-analyzes.
     document.addEventListener("paste", (e) => {
       if (state.activeTab !== "quick-capture") return;
-      const items = e.clipboardData?.items || [];
-      for (const it of items) {
-        if (it.type && it.type.startsWith("image/")) {
-          const f = it.getAsFile();
-          if (f) { e.preventDefault(); setQcImageFile(f); }
-          break;
-        }
+      const imgFile = extractPastedImageFile(e.clipboardData);
+      if (!imgFile) return;
+      e.preventDefault();
+      if (!quickCapture.active) {
+        setQcStatus("Iniciá una sesión primero para pegar una captura con Ctrl+V.", "error");
+        return;
       }
+      if (quickCapture.busy) return;
+      setQcImageFile(imgFile);
     });
   }
 
