@@ -15,7 +15,7 @@ use poketext_vision::{
     build_builder_draft, filtered_claude_code_env, normalize_card, normalize_card_value,
     read_screenshot_with_backend, AnthropicApiBackend, ClaudeCodeBackend, CommandRunner,
     ScreenshotReader, ScreenshotReaderError, SubprocessResult, VisionBackend, VisionReadOutput,
-    VisionReadRequest, EXTRACTION_SCHEMA, MAX_IMAGE_BYTES,
+    VisionReadRequest, DEFAULT_EFFORT, DEFAULT_MODEL, EXTRACTION_SCHEMA, MAX_IMAGE_BYTES,
 };
 use serde_json::{json, Map, Value};
 
@@ -616,7 +616,7 @@ impl CommandRunner for FakeCommandRunner {
 #[test]
 fn test_structured_output_and_subscription_env() {
     let lines = [
-        serde_json::to_string(&json!({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}))
+        serde_json::to_string(&json!({"type": "system", "subtype": "init", "model": DEFAULT_MODEL}))
             .unwrap(),
         serde_json::to_string(&json!({
             "type": "result",
@@ -657,6 +657,16 @@ fn test_structured_output_and_subscription_env() {
     assert!(cap.args.contains(&"--json-schema".to_string()));
     let tools_idx = cap.args.iter().position(|a| a == "--tools").unwrap();
     assert_eq!(cap.args[tools_idx + 1], "");
+    assert_eq!(DEFAULT_MODEL, "claude-sonnet-5-6");
+    assert_eq!(DEFAULT_EFFORT, "medium");
+    if std::env::var("POKETEXT_VISION_MODEL").is_err() {
+        let model_idx = cap.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(cap.args[model_idx + 1], "claude-sonnet-5-6");
+    }
+    if std::env::var("POKETEXT_VISION_EFFORT").is_err() {
+        let effort_idx = cap.args.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(cap.args[effort_idx + 1], "medium");
+    }
 
     let msg: Value = serde_json::from_str(cap.stdin_data.trim()).unwrap();
     assert_eq!(msg["message"]["content"][0]["type"], "image");

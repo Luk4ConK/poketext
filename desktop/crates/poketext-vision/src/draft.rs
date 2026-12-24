@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 
 use crate::{Result, ScreenshotReaderError};
 
-pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-pub const DEFAULT_EFFORT: &str = "high";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
+pub const DEFAULT_EFFORT: &str = "medium";
 pub const DEFAULT_BACKEND: &str = "auto";
 pub const CLAUDE_CODE_TIMEOUT_S: u64 = 300;
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;

@@ -136,15 +136,9 @@ fn vision_backend_status() -> Value {
 
 /// One row of `GET /v1/players`: the roster fields of `get_profile`, without building the JSON of
 /// the per-node posteriors and sizing tells that the roster does not show.
-fn roster_row(model: &OpponentModeler, player_id: &str) -> Value {
-    let Ok(p) = model.profile(player_id) else {
-        return json!({
-            "player_id": player_id, "hands_played": 0, "dominant_archetype": null, "archetype_probs": {},
-            "hud_stats": {}, "drift_alert": null, "session_net_bb": 0.0, "table_format": "6max",
-        });
-    };
+fn roster_row_from_profile(p: &poketext_storage::opponent::OpponentProfile) -> Value {
     json!({
-        "player_id": player_id,
+        "player_id": p.player_id,
         "hands_played": p.hands_played,
         "dominant_archetype": p.dominant_archetype,
         "archetype_probs": p.archetype_probs.to_value(6),
@@ -153,6 +147,16 @@ fn roster_row(model: &OpponentModeler, player_id: &str) -> Value {
         "session_net_bb": poketext_storage::db::py_round(p.session_net_bb, 4),
         "table_format": p.table_format.as_str(),
     })
+}
+
+fn roster_row(model: &OpponentModeler, player_id: &str) -> Value {
+    match model.profile(player_id) {
+        Ok(p) => roster_row_from_profile(&p),
+        Err(_) => json!({
+            "player_id": player_id, "hands_played": 0, "dominant_archetype": null, "archetype_probs": {},
+            "hud_stats": {}, "drift_alert": null, "session_net_bb": 0.0, "table_format": "6max",
+        }),
+    }
 }
 
 fn vision_status_value() -> Value {
@@ -249,13 +253,17 @@ impl Services for NativeServices {
                 let (Some(db), Some(model)) = (self.db.as_ref(), self.model.as_ref()) else {
                     return Some((200, json!({"players": []})));
                 };
-                let players = db.list_players().unwrap_or_else(|_| json!([]));
-                let enriched = players
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|row| roster_row(model, row.get("player_id").and_then(Value::as_str).unwrap_or("")))
-                    .collect::<Vec<_>>();
+                let enriched = match model.bulk_player_profiles() {
+                    Ok(profiles) => profiles.iter().map(roster_row_from_profile).collect::<Vec<_>>(),
+                    Err(_) => db
+                        .list_players()
+                        .unwrap_or_else(|_| json!([]))
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|row| roster_row(model, row.get("player_id").and_then(Value::as_str).unwrap_or("")))
+                        .collect::<Vec<_>>(),
+                };
                 Some(json!({"players": enriched}))
             }
             ("GET", "/v1/pool") => {
