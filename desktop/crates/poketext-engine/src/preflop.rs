@@ -1,8 +1,9 @@
 //! Rake, stack, and position aware preflop lookup engine.
-use crate::ranges::HandRange;
+use crate::{native::BoardScorer, ranges::HandRange};
 use once_cell::sync::Lazy;
-use poketext_core::cards::{canonical_combo, canonical_hand_name, card_from_str, Combo, ALL_COMBOS};
+use poketext_core::cards::{canonical_combo, canonical_hand_index, card_from_str, Combo, ALL_COMBOS};
 use poketext_core::schema::{ActionType, GameState, Street};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -76,10 +77,175 @@ pub struct OpponentRangeProfile {
     pub three_bet: Option<f64>,
     pub rnr_p: f64,
 }
+/// At most three `(action, value)` pairs in alphabetical order (the order of the map in
+/// [`PreflopDecision`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionValues {
+    items: [(&'static str, f64); 3],
+    len: usize,
+}
+impl ActionValues {
+    fn new<const N: usize>(items: [(&'static str, f64); N]) -> Self {
+        let mut all = [("", 0.0); 3];
+        all[..N].copy_from_slice(&items);
+        all[..N].sort_unstable_by_key(|x| x.0);
+        Self { items: all, len: N }
+    }
+    pub fn as_slice(&self) -> &[(&'static str, f64)] {
+        &self.items[..self.len]
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut (&'static str, f64)> {
+        self.items[..self.len].iter_mut()
+    }
+    fn retain(&mut self, keep: impl Fn(f64) -> bool) {
+        let mut n = 0;
+        for i in 0..self.len {
+            if keep(self.items[i].1) {
+                self.items[n] = self.items[i];
+                n += 1;
+            }
+        }
+        self.len = n;
+    }
+    fn to_map(self) -> BTreeMap<String, f64> {
+        let items = self.as_slice().iter();
+        items.map(|&(k, v)| (k.to_owned(), v)).collect()
+    }
+}
+
+/// [`PreflopDecision`] without its heap-allocated containers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreflopLookup {
+    pub strategy: ActionValues,
+    pub action_evs: ActionValues,
+    pub position: Cow<'static, str>,
+    /// Node type; the spot label is `{position}_{spot}`.
+    pub spot: &'static str,
+    pub bet_target_bb: f64,
+    pub stack_bucket: &'static str,
+    pub rake_call_penalty: f64,
+    pub bunching_tighten: f64,
+    pub rnr_p: f64,
+}
+impl PreflopLookup {
+    pub fn spot_label(&self) -> String {
+        [&self.position, "_", self.spot].concat()
+    }
+    pub fn adjustments(&self) -> serde_json::Map<String, serde_json::Value> {
+        let round4 = |x: f64| serde_json::Value::from((x * 10000.0).round() / 10000.0);
+        let mut m = serde_json::Map::with_capacity(4);
+        m.insert("stack_bucket".into(), self.stack_bucket.into());
+        m.insert("rake_call_penalty".into(), round4(self.rake_call_penalty));
+        m.insert("bunching_tighten".into(), round4(self.bunching_tighten));
+        m.insert("rnr_p".into(), round4(self.rnr_p));
+        m
+    }
+}
+impl From<PreflopLookup> for PreflopDecision {
+    fn from(l: PreflopLookup) -> Self {
+        Self {
+            strategy: l.strategy.to_map(),
+            action_evs: l.action_evs.to_map(),
+            spot_label: l.spot_label(),
+            bet_target_bb: l.bet_target_bb,
+            adjustments: l.adjustments().into(),
+        }
+    }
+}
+
+/// Table groups, by number of seats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    HeadsUp,
+    SixMax,
+}
+impl Group {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HeadsUp => "nlhe_hu",
+            Self::SixMax => "nlhe_6max",
+        }
+    }
+}
+
+macro_rules! table_keys {
+    ($($variant:ident = $name:literal),* $(,)?) => {
+        /// Every table the engine knows by name.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Key { $($variant),* }
+        impl Key {
+            const COUNT: usize = [$($name),*].len();
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name),* }
+            }
+        }
+    };
+}
+table_keys! {
+    UtgOpen = "UTG_open",
+    Utg1Open = "UTG+1_open",
+    MpOpen = "MP_open",
+    LjOpen = "LJ_open",
+    HjOpen = "HJ_open",
+    CoOpen = "CO_open",
+    BtnOpen = "BTN_open",
+    SbOpen = "SB_open",
+    BbOpen = "BB_open",
+    Bb3Bet = "BB_3bet",
+    BbCallOpen = "BB_call_open",
+    Btn4Bet = "BTN_4bet",
+    BtnCall3Bet = "BTN_call_3bet",
+    Bb5Bet = "BB_5bet",
+    BbCall4Bet = "BB_call_4bet",
+    Default4Bet = "default_4bet",
+    DefaultCall3Bet = "default_call_3bet",
+    Default5Bet = "default_5bet",
+    DefaultCall4Bet = "default_call_4bet",
+}
+impl Key {
+    /// Opening table of a position; `None` for the unnamed seats of very large tables.
+    fn open(position: &str) -> Option<Self> {
+        Some(match position {
+            "UTG" => Self::UtgOpen,
+            "UTG+1" => Self::Utg1Open,
+            "MP" => Self::MpOpen,
+            "LJ" => Self::LjOpen,
+            "HJ" => Self::HjOpen,
+            "CO" => Self::CoOpen,
+            "BTN" => Self::BtnOpen,
+            "SB" => Self::SbOpen,
+            "BB" => Self::BbOpen,
+            _ => return None,
+        })
+    }
+    /// The opening table one step tighter (earlier position = more players behind).
+    fn tighter_open(self) -> Option<Self> {
+        Some(match self {
+            Self::Utg1Open => Self::UtgOpen,
+            Self::MpOpen => Self::Utg1Open,
+            Self::LjOpen => Self::MpOpen,
+            Self::HjOpen => Self::LjOpen,
+            Self::CoOpen => Self::HjOpen,
+            Self::BtnOpen | Self::SbOpen => Self::CoOpen,
+            _ => return None,
+        })
+    }
+}
+
+/// One range table by canonical hand index.
+#[derive(Debug, Clone)]
+struct Compiled {
+    /// Whether the group itself has this table (a group missing altogether borrows heads-up's).
+    present: bool,
+    weight: [f64; 169],
+}
+
 #[derive(Debug, Clone)]
 pub struct PreflopEngine {
+    /// Range notation per group and table. Each table is compiled when it is first used, so edits
+    /// must happen before the first decision.
     pub tables: RangeTables,
-    cache: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>>,
+    compiled: [[Option<Box<Compiled>>; Key::COUNT]; 2],
 }
 pub fn default_range_tables() -> RangeTables {
     let mut d = RangeTables::new();
@@ -189,7 +355,7 @@ pub fn effective_preflop_rake(rake_pct: f64, rake_cap_bb: f64) -> f64 {
 /// the money in, so their full-weight (value) raise mass becomes a call, and premiums always
 /// call; mixed-weight raises are the bluff part of the table and fold, since there is no fold
 /// equity left. Before this, AA folded 97-100% to any preflop shove.
-fn facing_all_in_call(h: &str, table_raise: f64, raise_mass: f64, call: f64, cancall: bool) -> f64 {
+fn facing_all_in_call(h: usize, table_raise: f64, raise_mass: f64, call: f64, cancall: bool) -> f64 {
     if !cancall {
         return 0.0;
     }
@@ -199,30 +365,27 @@ fn facing_all_in_call(h: &str, table_raise: f64, raise_mass: f64, call: f64, can
     let value = if table_raise >= 1.0 { raise_mass } else { 0.0 };
     (call + value).clamp(0.0, 1.0)
 }
-fn speculative(h: &str) -> bool {
-    [
-        "22", "33", "44", "55", "54s", "65s", "76s", "87s", "98s", "T9s", "A2s", "A3s", "A4s",
-        "A5s",
-    ]
-    .contains(&h)
+/// `(row, column)` of a canonical hand index: suited above, offsuit below the pair diagonal, i.e.
+/// the row is the higher rank exactly for suited hands.
+fn grid(h: usize) -> (usize, usize) {
+    (h / 13, h % 13)
+}
+fn suited(h: usize) -> bool {
+    let (r, c) = grid(h);
+    r > c
+}
+/// 22-55, 54s-T9s and A2s-A5s.
+fn speculative(h: usize) -> bool {
+    let (r, c) = grid(h);
+    (r == c && r <= 3) || (r == c + 1 && (2..=7).contains(&c)) || (r == 12 && c <= 3)
 }
 /// Hands that never fold preflop to a single raise, a 3-bet, a 4-bet or an all-in at the stack
 /// depths this engine models (<= 200bb). Deliberately small and uncontroversial.
 pub const PREMIUM_HANDS: [&str; 6] = ["AA", "KK", "QQ", "JJ", "AKs", "AKo"];
-fn premium(h: &str) -> bool {
-    PREMIUM_HANDS.contains(&h)
-}
-/// The opening table one step tighter than `key` (earlier position = more players behind).
-fn tighter_open_key(key: &str) -> Option<&'static str> {
-    match key {
-        "UTG+1_open" => Some("UTG_open"),
-        "MP_open" => Some("UTG+1_open"),
-        "LJ_open" => Some("MP_open"),
-        "HJ_open" => Some("LJ_open"),
-        "CO_open" => Some("HJ_open"),
-        "BTN_open" | "SB_open" => Some("CO_open"),
-        _ => None,
-    }
+/// [`PREMIUM_HANDS`] by canonical hand index.
+fn premium(h: usize) -> bool {
+    let (r, c) = grid(h);
+    (r == c && r >= 9) || (r.max(c) == 12 && r.min(c) == 11)
 }
 impl Default for PreflopEngine {
     fn default() -> Self {
@@ -233,51 +396,44 @@ impl PreflopEngine {
     pub fn new(tables: Option<RangeTables>) -> Self {
         Self {
             tables: tables.unwrap_or_else(default_range_tables),
-            cache: BTreeMap::new(),
+            compiled: Default::default(),
         }
     }
     pub fn from_json(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let d: RangeTables = serde_json::from_slice(&std::fs::read(path)?)?;
         Ok(Self::new(Some(d)))
     }
-    /// Canonical-hand weight of `h` in table `key` (parsed once, then served from the cache
-    /// without allocating: this runs several times per preflop decision).
-    fn weight(&mut self, gt: &str, key: &str, h: &str) -> f64 {
-        if let Some(w) = self.cache.get(gt).and_then(|t| t.get(key)) {
-            return w.get(h).copied().unwrap_or(0.0);
+    fn compile(&self, group: &str, key: &str) -> Compiled {
+        let own = self.tables.get(group);
+        let table = own.or_else(|| self.tables.get("nlhe_hu"));
+        let expr = table.and_then(|t| t.get(key)).map_or("", String::as_str);
+        Compiled {
+            present: own.is_some_and(|t| t.contains_key(key)),
+            weight: HandRange::from_notation(expr, []).map_or([0.0; 169], |r| r.canonical_means().0),
         }
-        let g = if self.tables.contains_key(gt) {
-            gt
-        } else {
-            "nlhe_hu"
-        };
-        let expr = self
-            .tables
-            .get(g)
-            .and_then(|x| x.get(key))
-            .cloned()
-            .unwrap_or_default();
-        let summary = HandRange::from_notation(&expr, [])
-            .map(|r| r.summary_canonical())
-            .unwrap_or_default();
-        let w = summary.get(h).copied().unwrap_or(0.0);
-        self.cache
-            .entry(gt.to_string())
-            .or_default()
-            .insert(key.to_string(), summary);
-        w
+    }
+    fn table(&mut self, group: Group, key: Key) -> &Compiled {
+        let at = (group as usize, key as usize);
+        if self.compiled[at.0][at.1].is_none() {
+            let compiled = self.compile(group.name(), key.name());
+            self.compiled[at.0][at.1] = Some(Box::new(compiled));
+        }
+        self.compiled[at.0][at.1].as_ref().expect("compiled above")
+    }
+    fn weight(&mut self, group: Group, key: Key, h: usize) -> f64 {
+        self.table(group, key).weight[h]
     }
     /// True when `h` belongs to the value core of an opening range: full weight in the 3-bet
     /// table, or opened at full weight from the next-tighter position. The bunching, rake and
     /// RNR tightening terms only trim the marginal bottom of a range, never these hands
     /// (otherwise e.g. AA would fold 7.5% on a 6-max button after three folds).
-    fn open_core(&mut self, gt: &str, key: &str, h: &str) -> bool {
-        if premium(h) || self.weight(gt, "BB_3bet", h) >= 1.0 {
+    fn open_core(&mut self, gt: Group, key: Option<Key>, h: usize) -> bool {
+        if premium(h) || self.weight(gt, Key::Bb3Bet, h) >= 1.0 {
             return true;
         }
-        tighter_open_key(key).is_some_and(|prev| {
-            self.tables.get(gt).is_some_and(|t| t.contains_key(prev))
-                && self.weight(gt, prev, h) >= 1.0
+        key.and_then(Key::tighter_open).is_some_and(|prev| {
+            let table = self.table(gt, prev);
+            table.present && table.weight[h] >= 1.0
         })
     }
     pub fn evaluate(
@@ -286,15 +442,25 @@ impl PreflopEngine {
         rnr_p: f64,
         villain_bias: Option<&BTreeMap<String, f64>>,
     ) -> anyhow::Result<PreflopDecision> {
+        self.lookup(s, rnr_p, villain_bias).map(Into::into)
+    }
+    /// [`Self::evaluate`] without heap allocations.
+    pub fn lookup(
+        &mut self,
+        s: &GameState,
+        rnr_p: f64,
+        villain_bias: Option<&BTreeMap<String, f64>>,
+    ) -> anyhow::Result<PreflopLookup> {
         let c1 = card_from_str(&s.hole_cards[0])?;
         let c2 = card_from_str(&s.hole_cards[1])?;
-        let h = canonical_hand_name(c1, c2);
+        let h = canonical_hand_index(c1, c2);
         let gt = if s.seats.len() == 2 {
-            "nlhe_hu"
+            Group::HeadsUp
         } else {
-            "nlhe_6max"
+            Group::SixMax
         };
-        let pos = s.position_name(s.hero_seat);
+        let hu = gt == Group::HeadsUp;
+        let pos = s.position_label(s.hero_seat);
         let raises = s
             .actions
             .iter()
@@ -315,7 +481,7 @@ impl PreflopEngine {
         };
         let r_eff = effective_preflop_rake(s.rake_pct, rake_cap_bb);
         let rake = (r_eff * 3.0).clamp(0.0, 0.25);
-        let bunch = if gt == "nlhe_6max" {
+        let bunch = if !hu {
             0.025 * folds as f64
         } else {
             0.0
@@ -328,12 +494,12 @@ impl PreflopEngine {
             "std_100bb"
         };
         let spec = if eff < 55.0 {
-            if speculative(&h) {
+            if speculative(h) {
                 -0.15
             } else {
                 0.03
             }
-        } else if eff > 150.0 && speculative(&h) {
+        } else if eff > 150.0 && speculative(h) {
             0.12
         } else {
             0.0
@@ -352,7 +518,6 @@ impl PreflopEngine {
         } else {
             0.0
         };
-        let adj = serde_json::json!({"stack_bucket":bucket,"rake_call_penalty":(rake*10000.0).round()/10000.0,"bunching_tighten":(bunch*10000.0).round()/10000.0,"rnr_p":(rnr_p*10000.0).round()/10000.0});
         let has = |a| s.legal_actions.iter().any(|x| x.action == a);
         let cancheck = has(ActionType::Check);
         let cancall = has(ActionType::Call);
@@ -362,9 +527,9 @@ impl PreflopEngine {
                 ActionType::Bet | ActionType::Raise | ActionType::AllIn
             )
         });
-        let (raw, ev, label, target) = if raises == 0 {
+        let (mut strategy, mut action_evs, spot, bet_target_bb) = if raises == 0 {
             if call == 0.0 && cancheck {
-                let mut p = self.weight(gt, "BB_3bet", &h);
+                let mut p = self.weight(gt, Key::Bb3Bet, h);
                 if p > 0.0 {
                     p = (p + spec + ro).clamp(0.0, 1.0)
                 }
@@ -373,25 +538,18 @@ impl PreflopEngine {
                 }
                 let target = if eff >= 80.0 { 3.5 } else { 3.0 };
                 (
-                    vec![("raise", p), ("check", 1.0 - p)],
-                    vec![("raise", (p - 0.35) * 1.2 * bb), ("check", 0.1 * bb)],
-                    format!("{pos}_vs_limp",),
+                    ActionValues::new([("raise", p), ("check", 1.0 - p)]),
+                    ActionValues::new([("raise", (p - 0.35) * 1.2 * bb), ("check", 0.1 * bb)]),
+                    "vs_limp",
                     target,
                 )
             } else {
-                let key = format!("{pos}_open");
-                let k = if self.tables.get(gt).is_some_and(|t| t.contains_key(&key)) {
-                    key.as_str()
-                } else {
-                    "BTN_open"
-                };
-                let base = self.weight(gt, k, &h);
+                let (key, base) = self.open_weight(gt, &pos, h);
                 let mut p = base;
-                if base > 0.0 || (ro > 0.05 && h.ends_with('s')) {
+                if base > 0.0 || (ro > 0.05 && suited(h)) {
                     p = (base + spec - bunch - 0.4 * rake + ro).clamp(0.0, 1.0)
                 }
-                let k = k.to_string();
-                if self.open_core(gt, &k, &h) {
+                if self.open_core(gt, key, h) {
                     p = p.max(base)
                 }
                 // Only a call (a short all-in, or a limp) is possible: an opening hand plays it.
@@ -400,46 +558,46 @@ impl PreflopEngine {
                 if !canraise {
                     p = 0.0
                 }
-                let target = if gt == "nlhe_hu" {
+                let target = if hu {
                     2.5
                 } else if pos == "SB" {
                     3.0
                 } else {
                     2.5
                 };
-                let (r, e) = if gt == "nlhe_hu"
+                let (r, e) = if hu
                     && pos == "BTN"
                     && base == 0.0
                     && p == 0.0
                     && cancall
                     && r_eff < 0.03
                 {
-                    let lim = if h.ends_with('s') { 0.15 } else { 0.0 };
+                    let lim = if suited(h) { 0.15 } else { 0.0 };
                     (
-                        vec![
+                        ActionValues::new([
                             ("raise", p),
                             ("call", lim),
                             ("fold", (1.0 - p - lim).max(0.0)),
-                        ],
-                        vec![("raise", (p - 0.4) * 1.5 * bb), ("fold", 0.0)],
+                        ]),
+                        ActionValues::new([("raise", (p - 0.4) * 1.5 * bb), ("fold", 0.0)]),
                     )
                 } else if open_as_call {
                     (
-                        vec![("call", open_mass), ("fold", 1.0 - open_mass)],
-                        vec![("call", (open_mass - 0.4) * 1.5 * bb), ("fold", 0.0)],
+                        ActionValues::new([("call", open_mass), ("fold", 1.0 - open_mass)]),
+                        ActionValues::new([("call", (open_mass - 0.4) * 1.5 * bb), ("fold", 0.0)]),
                     )
                 } else {
                     (
-                        vec![("raise", p), ("fold", 1.0 - p)],
-                        vec![("raise", (p - 0.4) * 1.5 * bb), ("fold", 0.0)],
+                        ActionValues::new([("raise", p), ("fold", 1.0 - p)]),
+                        ActionValues::new([("raise", (p - 0.4) * 1.5 * bb), ("fold", 0.0)]),
                     )
                 };
-                (r, e, format!("{pos}_rfi"), target)
+                (r, e, "rfi", target)
             }
         } else if raises == 1 {
-            let b3 = self.weight(gt, "BB_3bet", &h);
+            let b3 = self.weight(gt, Key::Bb3Bet, h);
             let bc = if cancall {
-                self.weight(gt, "BB_call_open", &h)
+                self.weight(gt, Key::BbCallOpen, h)
             } else {
                 0.0
             };
@@ -456,7 +614,7 @@ impl PreflopEngine {
                 let flat = if cancall { (b3 - p3_free).max(0.0) } else { 0.0 };
                 (p3_free, (pcall + flat).min(1.0))
             } else {
-                (0.0, facing_all_in_call(&h, b3, p3_free, pcall, cancall))
+                (0.0, facing_all_in_call(h, b3, p3_free, pcall, cancall))
             };
             let pc = if p3 + pcall > 1.0 {
                 (1.0 - p3).max(0.0)
@@ -465,36 +623,31 @@ impl PreflopEngine {
             };
             let pf = (1.0 - p3 - pc).max(0.0);
             (
-                vec![("raise", p3), ("call", pc), ("fold", pf)],
-                vec![
+                ActionValues::new([("raise", p3), ("call", pc), ("fold", pf)]),
+                ActionValues::new([
                     ("raise", (p3 - 0.3) * 2.5 * bb),
                     ("call", (pc - 0.35) * 1.2 * bb),
                     ("fold", 0.0),
-                ],
-                format!("{pos}_vs_open"),
+                ]),
+                "vs_open",
                 (3.2 * s.current_bet() / bb).max(if eff >= 80.0 { 8.5 } else { 7.0 }),
             )
         } else if raises == 2 {
-            let k4 = if gt == "nlhe_hu" {
-                "BTN_4bet"
+            let (k4, kc) = if hu {
+                (Key::Btn4Bet, Key::BtnCall3Bet)
             } else {
-                "default_4bet"
+                (Key::Default4Bet, Key::DefaultCall3Bet)
             };
-            let kc = if gt == "nlhe_hu" {
-                "BTN_call_3bet"
-            } else {
-                "default_call_3bet"
-            };
-            let w4 = self.weight(gt, k4, &h);
+            let w4 = self.weight(gt, k4, h);
             let pc = if cancall {
-                self.weight(gt, kc, &h) * (1.0 - 0.6 * rake)
+                self.weight(gt, kc, h) * (1.0 - 0.6 * rake)
             } else {
                 0.0
             };
             let (p4, pc) = if canraise {
                 (w4, pc)
             } else {
-                (0.0, facing_all_in_call(&h, w4, w4, pc, cancall))
+                (0.0, facing_all_in_call(h, w4, w4, pc, cancall))
             };
             let pc = if p4 + pc > 1.0 {
                 (1.0 - p4).max(0.0)
@@ -503,36 +656,34 @@ impl PreflopEngine {
             };
             let pf = (1.0 - p4 - pc).max(0.0);
             (
-                vec![("raise", p4), ("call", pc), ("fold", pf)],
-                vec![
+                ActionValues::new([("raise", p4), ("call", pc), ("fold", pf)]),
+                ActionValues::new([
                     ("raise", (p4 - 0.25) * 4.0 * bb),
                     ("call", (pc - 0.3) * 2.0 * bb),
                     ("fold", 0.0),
-                ],
-                format!("{pos}_vs_3bet"),
+                ]),
+                "vs_3bet",
                 (2.4 * s.current_bet() / bb).max(22.0),
             )
         } else {
-            let (table_gt, r5_key, c4_key) = if gt != "nlhe_hu"
-                && self
-                    .tables
-                    .get(gt)
-                    .is_some_and(|t| t.contains_key("default_5bet") && t.contains_key("default_call_4bet"))
-            {
-                (gt, "default_5bet", "default_call_4bet")
+            let own = !hu
+                && self.table(gt, Key::Default5Bet).present
+                && self.table(gt, Key::DefaultCall4Bet).present;
+            let (table_gt, r5_key, c4_key) = if own {
+                (gt, Key::Default5Bet, Key::DefaultCall4Bet)
             } else {
-                ("nlhe_hu", "BB_5bet", "BB_call_4bet")
+                (Group::HeadsUp, Key::Bb5Bet, Key::BbCall4Bet)
             };
-            let w5 = self.weight(table_gt, r5_key, &h);
+            let w5 = self.weight(table_gt, r5_key, h);
             let pc = if cancall {
-                self.weight(table_gt, c4_key, &h)
+                self.weight(table_gt, c4_key, h)
             } else {
                 0.0
             };
             let (p5, pc) = if canraise {
                 (w5, pc)
             } else {
-                (0.0, facing_all_in_call(&h, w5, w5, pc, cancall))
+                (0.0, facing_all_in_call(h, w5, w5, pc, cancall))
             };
             let pc = if p5 + pc > 1.0 {
                 (1.0 - p5).max(0.0)
@@ -541,56 +692,66 @@ impl PreflopEngine {
             };
             let pf = (1.0 - p5 - pc).max(0.0);
             (
-                vec![("raise", p5), ("call", pc), ("fold", pf)],
-                vec![
+                ActionValues::new([("raise", p5), ("call", pc), ("fold", pf)]),
+                ActionValues::new([
                     ("raise", (p5 - 0.2) * 8.0 * bb),
                     ("call", (pc - 0.25) * 4.0 * bb),
                     ("fold", 0.0),
-                ],
-                format!("{pos}_vs_4bet_plus"),
+                ]),
+                "vs_4bet_plus",
                 eff + s.hero().committed_street / bb,
             )
         };
-        let mut raw = raw;
-        if raises >= 1 && cancall && premium(&h) {
+        if raises >= 1 && cancall && premium(h) {
             // Premiums never fold to a raise: the rake call penalty and the table mixes trim
             // calls of marginal hands, but e.g. JJ folding 15% to a 3-bet with 10% rake is a leak.
-            let fold: f64 = raw.iter().filter(|(k, _)| *k == "fold").map(|(_, v)| v.max(0.0)).sum();
-            if fold > 0.0 {
-                for (k, v) in raw.iter_mut() {
-                    if *k == "fold" {
-                        *v = 0.0
-                    } else if *k == "call" {
-                        *v += fold
-                    }
-                }
+            let is = |k: &'static str| move |x: &&mut (&'static str, f64)| x.0 == k;
+            let fold = strategy
+                .values_mut()
+                .find(is("fold"))
+                .map_or(0.0, |x| std::mem::take(&mut x.1).max(0.0));
+            if let Some(call) = strategy.values_mut().find(is("call")) {
+                call.1 += fold;
             }
         }
-        let mut strat = BTreeMap::new();
-        for (k, v) in raw {
-            if v > 1e-9 {
-                strat.insert(k.into(), v.max(0.0));
-            }
-        }
-        let sum: f64 = strat.values().sum();
+        strategy.retain(|v| v > 1e-9);
+        let sum: f64 = strategy.as_slice().iter().map(|x| x.1).sum();
         if sum <= 0.0 {
-            strat.insert(if cancheck { "check" } else { "fold" }.into(), 1.0);
+            strategy = ActionValues::new([(if cancheck { "check" } else { "fold" }, 1.0)]);
         } else {
-            for v in strat.values_mut() {
-                *v /= sum
+            for (_, v) in strategy.values_mut() {
+                *v /= sum;
             }
         }
-        let action_evs = ev
-            .into_iter()
-            .map(|(k, v)| (k.into(), (v * 10000.0).round() / 10000.0))
-            .collect();
-        Ok(PreflopDecision {
-            strategy: strat,
+        for (_, v) in action_evs.values_mut() {
+            *v = (*v * 10000.0).round() / 10000.0;
+        }
+        Ok(PreflopLookup {
+            strategy,
             action_evs,
-            spot_label: label,
-            bet_target_bb: target,
-            adjustments: adj,
+            position: pos,
+            spot,
+            bet_target_bb,
+            stack_bucket: bucket,
+            rake_call_penalty: rake,
+            bunching_tighten: bunch,
+            rnr_p,
         })
+    }
+    /// Weight of `h` in the opening table of `position` (the button's if it has none of its own)
+    /// and the key of that table if it is a named one.
+    fn open_weight(&mut self, gt: Group, position: &str, h: usize) -> (Option<Key>, f64) {
+        match Key::open(position) {
+            Some(key) if self.table(gt, key).present => (Some(key), self.weight(gt, key, h)),
+            None => {
+                let table = self.compile(gt.name(), &format!("{position}_open"));
+                if table.present {
+                    return (None, table.weight[h]);
+                }
+                (Some(Key::BtnOpen), self.weight(gt, Key::BtnOpen, h))
+            }
+            _ => (Some(Key::BtnOpen), self.weight(gt, Key::BtnOpen, h)),
+        }
     }
     pub fn estimate_postflop_hu_ranges(
         &self,
@@ -757,7 +918,7 @@ impl PreflopEngine {
         Ok((o, i, tag, conditioned))
     }
 
-    fn narrow_range(range: HandRange, state: &GameState, seat: i64) -> anyhow::Result<HandRange> {
+    fn narrow_range(mut range: HandRange, state: &GameState, seat: i64) -> anyhow::Result<HandRange> {
         let (mut calls, mut aggressive) = (0usize, 0usize);
         for action in &state.actions {
             if action.street == Street::Preflop || action.seat != seat {
@@ -777,26 +938,20 @@ impl PreflopEngine {
             .iter()
             .map(|c| card_from_str(c))
             .collect::<std::result::Result<_, _>>()?;
-        let b_len = board.len().min(5);
-        let mut cards = [0u8; 7];
-        cards[2..2 + b_len].copy_from_slice(&board[..b_len]);
-        // `(strength, position)`: positions follow combo order, so ties rank by combo.
-        let mut scored: Vec<(u32, u32)> = range
+        let board = BoardScorer::new(&board[..board.len().min(5)]);
+        // `strength << 32 | position`: positions follow combo order, so ties rank by combo.
+        let mut scored: Vec<u64> = range
             .weights
             .keys()
             .enumerate()
-            .map(|(pos, &combo)| {
-                (cards[0], cards[1]) = combo;
-                let strength = poketext_core::cards::evaluate_hand(&cards[..2 + b_len]);
-                (strength, pos as u32)
-            })
+            .map(|(pos, &combo)| u64::from(board.score(combo)) << 32 | pos as u64)
             .collect();
         scored.sort_unstable();
         let denom = scored.len().saturating_sub(1).max(1) as f64;
         let mut likelihoods = vec![1.0; scored.len()];
-        for (idx, (_, pos)) in scored.into_iter().enumerate() {
+        for (idx, key) in scored.into_iter().enumerate() {
             let pct = idx as f64 / denom;
-            let likelihood: &mut f64 = &mut likelihoods[pos as usize];
+            let likelihood: &mut f64 = &mut likelihoods[key as u32 as usize];
             if calls > 0 {
                 *likelihood *= (0.14 + 0.86 * pct.powf(1.35)).powi(calls as i32);
             }
@@ -804,18 +959,15 @@ impl PreflopEngine {
                 *likelihood *= (0.16 + 0.84 * pct.powf(2.1)).powi(aggressive as i32);
             }
         }
-        let updated: BTreeMap<Combo, f64> = range
-            .weights
-            .iter()
-            .zip(likelihoods)
-            .map(|((combo, weight), likelihood)| (*combo, weight * likelihood))
-            .filter(|(_, next)| *next > 1e-9)
-            .collect();
-        if updated.is_empty() {
-            Ok(range)
-        } else {
-            Ok(HandRange { weights: updated })
+        let weights = range.weights.values().zip(&likelihoods);
+        if !weights.into_iter().any(|(weight, likelihood)| weight * likelihood > 1e-9) {
+            return Ok(range);
         }
+        for (weight, likelihood) in range.weights.values_mut().zip(likelihoods) {
+            *weight *= likelihood;
+        }
+        range.weights.retain(|_, weight| *weight > 1e-9);
+        Ok(range)
     }
 }
 
@@ -1051,6 +1203,35 @@ fn condition_villain_preflop_range(
 mod tests {
     use super::*;
     use poketext_core::schema::{ActionEvent, LegalAction, SeatState};
+    #[test]
+    fn index_predicates_match_the_hand_lists() {
+        const SPECULATIVE: [&str; 14] = [
+            "22", "33", "44", "55", "54s", "65s", "76s", "87s", "98s", "T9s", "A2s", "A3s", "A4s",
+            "A5s",
+        ];
+        for (h, label) in poketext_core::cards::HAND_LABELS.iter().enumerate() {
+            assert_eq!(speculative(h), SPECULATIVE.contains(label), "{label}");
+            assert_eq!(premium(h), PREMIUM_HANDS.contains(label), "{label}");
+            assert_eq!(suited(h), label.ends_with('s'), "{label}");
+        }
+    }
+
+    #[test]
+    fn compiled_tables_match_the_range_notation() {
+        let mut pf = PreflopEngine::default();
+        for (group, name) in [(Group::HeadsUp, "nlhe_hu"), (Group::SixMax, "nlhe_6max")] {
+            for (key, expr) in pf.tables[name].clone() {
+                let compiled = pf.compile(name, &key);
+                let summary = HandRange::from_notation(&expr, []).unwrap().summary_canonical();
+                assert!(compiled.present);
+                for (label, w) in poketext_core::cards::HAND_LABELS.iter().zip(compiled.weight) {
+                    assert_eq!(w, summary.get(*label).copied().unwrap_or(0.0), "{key} {label}");
+                }
+            }
+            assert!(!pf.table(group, Key::BbOpen).present);
+        }
+    }
+
     #[test]
     fn rake_penalizes_call() {
         let seats = vec![

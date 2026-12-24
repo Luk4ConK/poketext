@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use poketext_core::cards::{
-    canonical_combo, canonical_hand_name, combos_for_canonical, Card, Combo, RANKS,
+    canonical_combo, canonical_hand_index, combos_for_canonical, Card, Combo, HAND_LABELS, RANKS,
 };
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -113,15 +113,27 @@ impl HandRange {
             .unwrap_or(0.0)
     }
     pub fn summary_canonical(&self) -> BTreeMap<String, f64> {
-        let mut sums = BTreeMap::<String, (f64, usize)>::new();
-        for (c, w) in &self.weights {
-            let e = sums.entry(canonical_hand_name(c.0, c.1)).or_default();
-            e.0 += w;
-            e.1 += 1;
-        }
-        sums.into_iter()
-            .map(|(k, (s, n))| (k, s / n as f64))
+        let (mean, combos) = self.canonical_means();
+        (0..169)
+            .filter(|&i| combos[i] > 0)
+            .map(|i| (HAND_LABELS[i].to_owned(), mean[i]))
             .collect()
+    }
+    /// Mean weight and number of listed combos per canonical hand, by [`canonical_hand_index`].
+    pub(crate) fn canonical_means(&self) -> ([f64; 169], [u32; 169]) {
+        let mut mean = [0.0; 169];
+        let mut combos = [0u32; 169];
+        for (c, w) in &self.weights {
+            let i = canonical_hand_index(c.0, c.1);
+            mean[i] += w;
+            combos[i] += 1;
+        }
+        for (m, &n) in mean.iter_mut().zip(&combos) {
+            if n > 0 {
+                *m /= f64::from(n);
+            }
+        }
+        (mean, combos)
     }
 }
 

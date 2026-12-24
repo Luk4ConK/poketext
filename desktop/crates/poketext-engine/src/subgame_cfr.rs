@@ -3,7 +3,8 @@ use crate::{
     native::{self, Matrix},
     ranges::HandRange,
 };
-use poketext_core::cards::{canonical_combo, combo_index, evaluate_hand, Card, Combo};
+use poketext_core::cards::{canonical_combo, combo_index, Card, Combo};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) mod flat;
@@ -274,12 +275,7 @@ enum CompatKernel {
     AllOnes,
     /// Exact Hold'em card removal: `compat[i, j] = 1` iff `oc[i]` and `ic[j]` share no cards.
     /// Evaluates `compat * opp` in `O(n0 + n1)` via 52-card inclusion-exclusion.
-    CardBlocker {
-        oop_cards: Vec<(u8, u8)>,
-        ip_cards: Vec<(u8, u8)>,
-        same_in_ip: Vec<u16>,
-        same_in_oop: Vec<u16>,
-    },
+    CardBlocker(Arc<BlockerMaps>),
     /// Arbitrary caller-supplied compatibility matrix.
     Dense { mat: Matrix, mat_t: Matrix },
 }
@@ -680,14 +676,16 @@ impl Scratch {
     }
 }
 
-struct BlockerMaps {
+/// Hole cards of both ranges and, per hand, the index of the identical combo in the other range
+/// (`u16::MAX` if there is none). Shared by all rivers of a turn solve.
+pub(crate) struct BlockerMaps {
     oop_cards: Vec<(u8, u8)>,
     ip_cards: Vec<(u8, u8)>,
     same_in_ip: Vec<u16>,
     same_in_oop: Vec<u16>,
 }
 
-fn build_blocker_maps(oc: &[Combo], ic: &[Combo]) -> Option<BlockerMaps> {
+pub(crate) fn build_blocker_maps(oc: &[Combo], ic: &[Combo]) -> Option<BlockerMaps> {
     if oc.len() >= u16::MAX as usize || ic.len() >= u16::MAX as usize {
         return None;
     }
@@ -740,54 +738,51 @@ impl PayoffEngine {
         s0: &[u32],
         s1: &[u32],
     ) -> Option<Self> {
-        Self::from_river_ranks_masked(oc, ic, s0, s1, None)
+        let maps = Arc::new(build_blocker_maps(oc, ic)?);
+        Some(Self::from_river_ranks_masked(maps, s0, s1, None))
     }
 
+    /// Hands holding `dead_card` take no part in the river; their scores are ignored.
     pub(crate) fn from_river_ranks_masked(
-        oc: &[Combo],
-        ic: &[Combo],
+        maps: Arc<BlockerMaps>,
         s0: &[u32],
         s1: &[u32],
         dead_card: Option<Card>,
-    ) -> Option<Self> {
-        let maps = build_blocker_maps(oc, ic)?;
+    ) -> Self {
+        let (n0, n1) = (maps.oop_cards.len(), maps.ip_cards.len());
         let mut oop_blocked = Vec::new();
         let mut ip_blocked = Vec::new();
-        let mut o_order: Vec<(u32, usize)> = Vec::with_capacity(oc.len());
-        for (i, (&s, &(c0, c1))) in s0.iter().zip(&maps.oop_cards).enumerate() {
-            if dead_card.is_some_and(|d| c0 == d || c1 == d) {
-                oop_blocked.push(i as u16);
-            } else {
-                o_order.push((s, i));
+        // `score << 16 | hand` sorts like `(score, hand)`.
+        let order = |scores: &[u32], cards: &[(u8, u8)], blocked: &mut Vec<u16>| {
+            let mut order: Vec<u64> = Vec::with_capacity(cards.len());
+            for (i, (&s, &(c0, c1))) in scores.iter().zip(cards).enumerate() {
+                if dead_card.is_some_and(|d| c0 == d || c1 == d) {
+                    blocked.push(i as u16);
+                } else {
+                    order.push((u64::from(s) << 16) | i as u64);
+                }
             }
-        }
-        let mut i_order: Vec<(u32, usize)> = Vec::with_capacity(ic.len());
-        for (j, (&s, &(c0, c1))) in s1.iter().zip(&maps.ip_cards).enumerate() {
-            if dead_card.is_some_and(|d| c0 == d || c1 == d) {
-                ip_blocked.push(j as u16);
-            } else {
-                i_order.push((s, j));
-            }
-        }
-        o_order.sort_unstable();
-        i_order.sort_unstable();
+            order.sort_unstable();
+            order
+        };
+        let o_order = order(s0, &maps.oop_cards, &mut oop_blocked);
+        let i_order = order(s1, &maps.ip_cards, &mut ip_blocked);
 
         let mut groups = Vec::with_capacity(o_order.len().min(i_order.len()) + 1);
         let mut oop_entries = Vec::with_capacity(o_order.len());
         let mut ip_entries = Vec::with_capacity(i_order.len());
-        let mut oop_pos = vec![u16::MAX; oc.len()];
-        let mut ip_pos = vec![u16::MAX; ic.len()];
+        let mut oop_pos = vec![u16::MAX; n0];
+        let mut ip_pos = vec![u16::MAX; n1];
         let (mut oi, mut ii) = (0usize, 0usize);
         while oi < o_order.len() || ii < i_order.len() {
             let next_rank = match (o_order.get(oi), i_order.get(ii)) {
-                (Some(&(a, _)), Some(&(b, _))) => a.min(b),
-                (Some(&(a, _)), None) => a,
-                (None, Some(&(b, _))) => b,
+                (Some(&a), Some(&b)) => a.min(b),
+                (Some(&a), None) | (None, Some(&a)) => a,
                 (None, None) => break,
-            };
+            } >> 16;
             let oop_start = oop_entries.len() as u32;
-            while oi < o_order.len() && o_order[oi].0 == next_rank {
-                let idx = o_order[oi].1;
+            while oi < o_order.len() && o_order[oi] >> 16 == next_rank {
+                let idx = (o_order[oi] & 0xffff) as usize;
                 let (c0, c1) = maps.oop_cards[idx];
                 oop_pos[idx] = oop_entries.len() as u16;
                 oop_entries.push(RankEntry {
@@ -800,8 +795,8 @@ impl PayoffEngine {
             }
             let oop_end = oop_entries.len() as u32;
             let ip_start = ip_entries.len() as u32;
-            while ii < i_order.len() && i_order[ii].0 == next_rank {
-                let idx = i_order[ii].1;
+            while ii < i_order.len() && i_order[ii] >> 16 == next_rank {
+                let idx = (i_order[ii] & 0xffff) as usize;
                 let (c0, c1) = maps.ip_cards[idx];
                 ip_pos[idx] = ip_entries.len() as u16;
                 ip_entries.push(RankEntry {
@@ -848,15 +843,10 @@ impl PayoffEngine {
         }
         let oop_segs = build_collapsed_segments(&groups, true);
         let ip_segs = build_collapsed_segments(&groups, false);
-        Some(Self {
-            n0: oc.len(),
-            n1: ic.len(),
-            compat: CompatKernel::CardBlocker {
-                oop_cards: maps.oop_cards,
-                ip_cards: maps.ip_cards,
-                same_in_ip: maps.same_in_ip,
-                same_in_oop: maps.same_in_oop,
-            },
+        Self {
+            n0,
+            n1,
+            compat: CompatKernel::CardBlocker(maps),
             win: WinKernel::RiverSweep {
                 groups,
                 oop_segs,
@@ -866,7 +856,7 @@ impl PayoffEngine {
             },
             oop_blocked,
             ip_blocked,
-        })
+        }
     }
 
     pub(crate) fn from_matrices(oc: &[Combo], ic: &[Combo], compat: Matrix, win: Matrix) -> Self {
@@ -897,12 +887,7 @@ impl PayoffEngine {
                 }
             }
             if exact {
-                CompatKernel::CardBlocker {
-                    oop_cards: maps.oop_cards,
-                    ip_cards: maps.ip_cards,
-                    same_in_ip: maps.same_in_ip,
-                    same_in_oop: maps.same_in_oop,
-                }
+                CompatKernel::CardBlocker(Arc::new(maps))
             } else {
                 let mat_t = compat.transpose();
                 CompatKernel::Dense { mat: compat, mat_t }
@@ -945,12 +930,13 @@ impl PayoffEngine {
                 let total: f64 = opp.iter().sum();
                 out.fill(total);
             }
-            CompatKernel::CardBlocker {
-                oop_cards,
-                ip_cards,
-                same_in_ip,
-                same_in_oop,
-            } => {
+            CompatKernel::CardBlocker(maps) => {
+                let BlockerMaps {
+                    oop_cards,
+                    ip_cards,
+                    same_in_ip,
+                    same_in_oop,
+                } = &**maps;
                 let (my_cards, their_cards, same_in_their) = if target == 0 {
                     (
                         oop_cards.as_slice(),
@@ -1249,14 +1235,10 @@ impl RiverDCFRSolver {
         let ic: Vec<_> = p.iter().map(|x| x.0).collect();
         let w0: Vec<_> = o.iter().map(|x| x.1).collect();
         let w1: Vec<_> = p.iter().map(|x| x.1).collect();
-        let s0: Vec<u32> = oc
-            .iter()
-            .map(|c| evaluate_hand(&[c.0, c.1, board[0], board[1], board[2], board[3], board[4]]))
-            .collect();
-        let s1: Vec<u32> = ic
-            .iter()
-            .map(|c| evaluate_hand(&[c.0, c.1, board[0], board[1], board[2], board[3], board[4]]))
-            .collect();
+        let (s0, s1) = (
+            native::river_scores(board, &oc),
+            native::river_scores(board, &ic),
+        );
         if let Some(payoff) = PayoffEngine::from_river_ranks(&oc, &ic, &s0, &s1) {
             return self
                 .solve_with_payoff(
@@ -1458,9 +1440,11 @@ impl RiverDCFRSolver {
         let mut exploit = f64::INFINITY;
         let mut pct = f64::INFINITY;
         let mut iters = 0;
+        let c = &self.config;
+        let mut schedule = flat::Schedule::new(c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma);
         for t in 1..=self.config.iterations {
             iters = t;
-            flat.iterate(self.discount(t));
+            flat.iterate(schedule.at(t));
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             if t % self.config.check_every.max(1) == 0
                 || t == self.config.iterations
@@ -1557,6 +1541,7 @@ impl RiverDCFRSolver {
         Ok((result, tree))
     }
     /// DCFR discount factors of iteration `t` (1-based).
+    #[cfg(test)]
     fn discount(&self, t: usize) -> flat::Discount {
         let c = &self.config;
         flat::Discount::at(t, c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma)
@@ -2319,16 +2304,14 @@ pub(crate) fn purify_dominated_root(
                 (payoff.n1, payoff.n0, win_t, -1.0)
             };
             let blocker_masks: Option<(Vec<u64>, Vec<u64>)> = match &payoff.compat {
-                CompatKernel::CardBlocker {
-                    oop_cards,
-                    ip_cards,
-                    ..
-                } => {
-                    let om: Vec<u64> = oop_cards
+                CompatKernel::CardBlocker(maps) => {
+                    let om: Vec<u64> = maps
+                        .oop_cards
                         .iter()
                         .map(|&(a, b)| (1u64 << a) | (1u64 << b))
                         .collect();
-                    let im: Vec<u64> = ip_cards
+                    let im: Vec<u64> = maps
+                        .ip_cards
                         .iter()
                         .map(|&(a, b)| (1u64 << a) | (1u64 << b))
                         .collect();
@@ -2351,7 +2334,7 @@ pub(crate) fn purify_dominated_root(
                             }
                         }
                     }
-                    (CompatKernel::CardBlocker { .. }, Some((my_m, th_m))) => {
+                    (CompatKernel::CardBlocker(_), Some((my_m, th_m))) => {
                         let mm = my_m[i];
                         for (&tm, &wv) in th_m.iter().zip(wrow).take(m) {
                             if mm & tm != 0 {
@@ -2488,20 +2471,14 @@ pub(crate) fn prepare_range_items(
     }
     // Ascending (strength, second rank, first rank, combo), packed into one integer key with the
     // item index in the low bits.
-    let mut cards = [0u8; 7];
-    let len = 2 + board.map_or(0, |b| b.len().min(5));
-    if let Some(b) = board {
-        cards[2..len].copy_from_slice(&b[..len - 2]);
-    }
+    let board = board.map(|b| native::BoardScorer::new(&b[..b.len().min(5)]));
     let mut order: Vec<u64> = items
         .iter()
         .enumerate()
         .map(|(i, &(c, _))| {
-            let strength = if board.is_some() {
-                (cards[0], cards[1]) = c;
-                evaluate_hand(&cards[..len])
-            } else {
-                u32::from(c.0 >> 2 == c.1 >> 2)
+            let strength = match &board {
+                Some(b) => b.score(c),
+                None => u32::from(c.0 >> 2 == c.1 >> 2),
             };
             let tie = (u64::from(c.1 >> 2) << 16)
                 | (u64::from(c.0 >> 2) << 12)
@@ -2534,7 +2511,7 @@ pub(crate) fn prepare_range_items(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poketext_core::cards::card_from_str;
+    use poketext_core::cards::{card_from_str, evaluate_hand};
     fn setup() -> ([Card; 5], Combo, Combo, Combo, RiverDCFRSolver) {
         let b = ["2c", "3d", "7h", "9s", "Js"].map(|x| card_from_str(x).unwrap());
         let n = canonical_combo(card_from_str("Ah").unwrap(), card_from_str("Ad").unwrap());

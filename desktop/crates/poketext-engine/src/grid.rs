@@ -1,6 +1,6 @@
 //! 13x13 strategy grid aggregation.
 use crate::subgame_cfr::RiverSolveResult;
-use poketext_core::cards::{canonical_hand_name, card_to_str, Card, RANKS};
+use poketext_core::cards::{canonical_hand_index, card_to_str, Card, HAND_LABELS};
 use serde_json::{json, Value};
 pub const RANKS_DESC: [u8; 13] = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 pub fn build_strategy_grid_13x13(res: &RiverSolveResult) -> Vec<Vec<Value>> {
@@ -9,19 +9,44 @@ pub fn build_strategy_grid_13x13(res: &RiverSolveResult) -> Vec<Vec<Value>> {
     } else {
         &res.ip_combos
     };
-    let mut sums = std::collections::BTreeMap::<String, (Vec<f64>, f64, usize)>::new();
+    let actions = &res.root_actions;
+    // Per canonical hand index: summed frequency per action, summed EV, number of combos.
+    let mut freqs = vec![0.0; 169 * actions.len()];
+    let mut evs = [0.0; 169];
+    let mut counts = [0usize; 169];
     for (i, c) in combos.iter().enumerate() {
-        let h = canonical_hand_name(c.0, c.1);
-        let e = sums
-            .entry(h)
-            .or_insert((vec![0.0; res.root_actions.len()], 0.0, 0));
-        for a in 0..res.root_actions.len() {
-            e.0[a] += res.root_strategy[i][a];
-            e.1 += res.root_strategy[i][a] * res.root_action_evs[i][a]
+        let h = canonical_hand_index(c.0, c.1);
+        let sums = &mut freqs[h * actions.len()..][..actions.len()];
+        let row = res.root_strategy[i].iter().zip(&res.root_action_evs[i]);
+        for (sum, (p, ev)) in sums.iter_mut().zip(row) {
+            *sum += p;
+            evs[h] += p * ev;
         }
-        e.2 += 1
+        counts[h] += 1;
     }
-    RANKS_DESC.iter().enumerate().map(|(ri,hi)|RANKS_DESC.iter().enumerate().map(|(ci,lo)|{let hand=if ri==ci{format!("{}{}",RANKS[*hi as usize] as char,RANKS[*lo as usize] as char)}else if ri<ci{format!("{}{}s",RANKS[*hi as usize] as char,RANKS[*lo as usize] as char)}else{format!("{}{}o",RANKS[*lo as usize] as char,RANKS[*hi as usize] as char)};if let Some((s,e,n))=sums.get(&hand){let mut strat=serde_json::Map::new();let mut best=(String::new(),f64::NEG_INFINITY);for (i,(lbl,_)) in res.root_actions.iter().enumerate(){let v=(s[i]/ *n as f64*10000.0).round()/10000.0;if v>best.1{best=(lbl.clone(),v)}strat.insert(lbl.clone(),json!(v));}json!({"hand":hand,"in_range":true,"combos":n,"strategy":strat,"ev":((e/ *n as f64*1000.0).round()/1000.0),"best_action":best.0})}else{json!({"hand":hand,"in_range":false,"combos":0,"strategy":{},"ev":Value::Null,"best_action":Value::Null})}}).collect()).collect()
+    // Row = first rank of the suited hands, column = first rank of the offsuit ones, which is
+    // exactly how `canonical_hand_index` lays the hands out.
+    let cell = |h: usize| {
+        let hand = HAND_LABELS[h];
+        if counts[h] == 0 {
+            return json!({"hand": hand, "in_range": false, "combos": 0, "strategy": {},
+                "ev": Value::Null, "best_action": Value::Null});
+        }
+        let n = counts[h] as f64;
+        let mut strategy = serde_json::Map::new();
+        let mut best = ("", f64::NEG_INFINITY);
+        for ((label, _), sum) in actions.iter().zip(&freqs[h * actions.len()..]) {
+            let v = (sum / n * 10000.0).round() / 10000.0;
+            if v > best.1 {
+                best = (label, v);
+            }
+            strategy.insert(label.clone(), json!(v));
+        }
+        json!({"hand": hand, "in_range": true, "combos": counts[h], "strategy": strategy,
+            "ev": (evs[h] / n * 1000.0).round() / 1000.0, "best_action": best.0})
+    };
+    let row = |hi: u8| RANKS_DESC.map(|lo| cell(13 * hi as usize + lo as usize)).into();
+    RANKS_DESC.into_iter().map(row).collect()
 }
 /// Shape used by Python `server/api.py::_handle_solve_spot` for the UI solver panel.
 #[allow(clippy::too_many_arguments)]

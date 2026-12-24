@@ -1,6 +1,7 @@
 //! Strict API-native data contracts. Port of `poketext/protocol/schema.py`.
 //! JSON shape is identical to the Python `to_dict` / `from_dict`.
 
+use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -403,9 +404,17 @@ impl GameState {
     }
 
     pub fn position_name(&self, seat_id: i64) -> String {
-        let mut ids: Vec<i64> = self.seats.iter().map(|s| s.seat).collect();
-        ids.sort_unstable();
-        position_name_for(&ids, self.button_seat, seat_id)
+        self.position_label(seat_id).into_owned()
+    }
+
+    /// [`Self::position_name`], allocating only for tables of ten or more seats.
+    pub fn position_label(&self, seat_id: i64) -> Cow<'static, str> {
+        // Place of a seat among the sorted seat ids.
+        let place = |id: i64| {
+            let known = self.seats.iter().any(|s| s.seat == id);
+            known.then(|| self.seats.iter().filter(|s| s.seat < id).count())
+        };
+        position_label_at(self.seats.len(), place(self.button_seat), place(seat_id))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -501,35 +510,29 @@ impl GameState {
 
 /// Standard position label for `seat_id` given sorted seat ids and the button.
 pub fn position_name_for(sorted_ids: &[i64], button_seat: i64, seat_id: i64) -> String {
-    let n = sorted_ids.len();
-    let (Some(si), Some(bi)) = (
-        sorted_ids.iter().position(|&s| s == seat_id),
-        sorted_ids.iter().position(|&s| s == button_seat),
-    ) else {
+    let place = |id: i64| sorted_ids.iter().position(|&s| s == id);
+    position_label_at(sorted_ids.len(), place(button_seat), place(seat_id)).into_owned()
+}
+
+fn position_label_at(n: usize, button: Option<usize>, seat: Option<usize>) -> Cow<'static, str> {
+    let (Some(si), Some(bi)) = (seat, button) else {
         return "UNK".into();
     };
     let rel = (si + n - bi) % n;
-    if n == 2 {
-        return if rel == 0 { "BTN".into() } else { "BB".into() };
-    }
-    let labels: Option<&[&str]> = match n {
-        3 => Some(&["BTN", "SB", "BB"]),
-        4 => Some(&["BTN", "SB", "BB", "CO"]),
-        5 => Some(&["BTN", "SB", "BB", "HJ", "CO"]),
-        6 => Some(&["BTN", "SB", "BB", "UTG", "HJ", "CO"]),
-        7 => Some(&["BTN", "SB", "BB", "UTG", "LJ", "HJ", "CO"]),
-        8 => Some(&["BTN", "SB", "BB", "UTG", "UTG+1", "LJ", "HJ", "CO"]),
-        9 => Some(&["BTN", "SB", "BB", "UTG", "UTG+1", "MP", "LJ", "HJ", "CO"]),
-        _ => None,
+    let labels: &[&str] = match n {
+        2 => &["BTN", "BB"],
+        3 => &["BTN", "SB", "BB"],
+        4 => &["BTN", "SB", "BB", "CO"],
+        5 => &["BTN", "SB", "BB", "HJ", "CO"],
+        6 => &["BTN", "SB", "BB", "UTG", "HJ", "CO"],
+        7 => &["BTN", "SB", "BB", "UTG", "LJ", "HJ", "CO"],
+        8 => &["BTN", "SB", "BB", "UTG", "UTG+1", "LJ", "HJ", "CO"],
+        9 => &["BTN", "SB", "BB", "UTG", "UTG+1", "MP", "LJ", "HJ", "CO"],
+        _ => &["BTN", "SB", "BB"],
     };
-    if let Some(l) = labels {
-        return l[rel].to_string();
-    }
-    match rel {
-        0 => "BTN".into(),
-        1 => "SB".into(),
-        2 => "BB".into(),
-        r => format!("EP{}", r - 2),
+    match labels.get(rel) {
+        Some(&label) => label.into(),
+        None => format!("EP{}", rel - 2).into(),
     }
 }
 

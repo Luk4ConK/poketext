@@ -2,7 +2,7 @@
 use crate::{
     backends::{ExternalSolverBackend, NullExternalSolverBackend},
     postflop_solver::{DepthLimitedPostflopSolver, PostflopDepthLimitedConfig},
-    preflop::PreflopEngine,
+    preflop::{ActionValues, PreflopEngine},
     subgame_cfr::{RiverDCFRSolver, RiverSolverConfig},
 };
 use parking_lot::Mutex;
@@ -401,19 +401,14 @@ impl HybridDecisionRouter {
         let pf = self
             .preflop_engine
             .lock()
-            .evaluate(state, rnr.p, rnr.facing.as_ref())
+            .lookup(state, rnr.p, rnr.facing.as_ref())
             .map_err(PoketextError::Other)?;
-        let strat = pf.strategy.into_iter().collect();
-        let ev = pf.action_evs.into_iter().collect();
-        let mut meta = Map::new();
-        meta.insert("spot_label".into(), json!(pf.spot_label));
-        meta.insert(
-            "position".into(),
-            json!(state.position_name(state.hero_seat)),
-        );
-        if let Value::Object(m) = pf.adjustments {
-            meta.extend(m)
-        }
+        let owned = |a: &ActionValues| a.as_slice().iter().map(|&(k, v)| (k.into(), v)).collect();
+        let (strat, ev) = (owned(&pf.strategy), owned(&pf.action_evs));
+        let mut meta = Map::with_capacity(6 + rnr.metadata.len());
+        meta.insert("spot_label".into(), json!(pf.spot_label()));
+        meta.insert("position".into(), json!(pf.position));
+        meta.extend(pf.adjustments());
         meta.extend(rnr.metadata.clone());
         Ok(self.basic_response(
             state,

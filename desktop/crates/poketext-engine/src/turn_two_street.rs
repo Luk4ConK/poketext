@@ -36,17 +36,17 @@ use crate::{
     native::Matrix,
     ranges::HandRange,
     subgame_cfr::{
-        add_into, child_reach,
-        flat::{Discount, Forest, Kernels, Kid, State, Topology, Work},
+        add_into, build_blocker_maps, child_reach,
+        flat::{Discount, Forest, Kernels, Kid, Schedule, State, Topology, Work},
         model_strategy, prepare_range_items, root_action_evs, saxpy_mat_into, EvalFrame, Node,
         OwnNode, PayoffEngine, RiverDCFRSolver, RiverSolveResult, TermScratch,
     },
     team::Team,
 };
-use poketext_core::cards::{evaluate_hand, Card, Combo};
+use poketext_core::cards::{card_key, evaluate_key, Card, Combo};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -945,6 +945,7 @@ impl TwoStreetPayoffs {
         acting: usize,
         need_all_in: bool,
         need_purify: bool,
+        team: &Team,
     ) -> anyhow::Result<Self> {
         let n0 = oc.len();
         let n1 = ic.len();
@@ -972,10 +973,15 @@ impl TwoStreetPayoffs {
             })
             .collect();
 
-        let dummy0 = vec![1u32; n0];
-        let dummy1 = vec![1u32; n1];
-        let turn_compat = PayoffEngine::from_river_ranks(oc, ic, &dummy0, &dummy1)
+        let maps = build_blocker_maps(oc, ic)
             .ok_or_else(|| anyhow::anyhow!("Invalid combo list for 2-street turn solver"))?;
+        let maps = Arc::new(maps);
+        let turn_compat = PayoffEngine::from_river_ranks_masked(
+            Arc::clone(&maps),
+            &vec![1; n0],
+            &vec![1; n1],
+            None,
+        );
 
         let need_full = is_exact_full || need_all_in || need_purify;
         let eval_cards: Vec<Card> = if need_full {
@@ -993,12 +999,14 @@ impl TwoStreetPayoffs {
         }
 
         // Evaluate each combo on every required river card ONCE.
+        let turn_key: u64 = board4.iter().map(|&c| card_key(c)).sum();
+        let river_keys: Vec<u64> = eval_cards.iter().map(|&r| turn_key + card_key(r)).collect();
         let eval_combo = |c: Combo| -> [u32; 52] {
             let mut scores = [0u32; 52];
-            for (slot, &r) in eval_cards.iter().enumerate() {
+            let hole = card_key(c.0) + card_key(c.1);
+            for ((score, &key), &r) in scores.iter_mut().zip(&river_keys).zip(&eval_cards) {
                 if c.0 != r && c.1 != r {
-                    scores[slot] =
-                        evaluate_hand(&[c.0, c.1, board4[0], board4[1], board4[2], board4[3], r]);
+                    *score = evaluate_key(key + hole);
                 }
             }
             scores
@@ -1007,21 +1015,13 @@ impl TwoStreetPayoffs {
         let s1_all: Vec<[u32; 52]> = ic.iter().map(|&c| eval_combo(c)).collect();
 
         // Build per-river `RiverSweep` payoff engines reusing the pre-evaluated scores.
-        let mut s0_r = vec![0u32; n0];
-        let mut s1_r = vec![0u32; n1];
-        let mut river_payoffs = Vec::with_capacity(k);
-        for &r in &rivers {
+        let river_payoffs = team.collect(k, |i| {
+            let r = rivers[i];
             let slot = card_to_slot[r as usize] as usize;
-            for i in 0..n0 {
-                s0_r[i] = s0_all[i][slot];
-            }
-            for j in 0..n1 {
-                s1_r[j] = s1_all[j][slot];
-            }
-            let eng = PayoffEngine::from_river_ranks_masked(oc, ic, &s0_r, &s1_r, Some(r))
-                .ok_or_else(|| anyhow::anyhow!("Failed to build river sweep engine"))?;
-            river_payoffs.push(eng);
-        }
+            let on_river = |all: &[[u32; 52]]| all.iter().map(|s| s[slot]).collect::<Vec<_>>();
+            let (s0, s1) = (on_river(&s0_all), on_river(&s1_all));
+            PayoffEngine::from_river_ranks_masked(Arc::clone(&maps), &s0, &s1, Some(r))
+        });
 
         // Build exact 44-card expected win matrix (for turn all-ins) and/or compact dominance flags
         // (for root purification when facing a bet), without allocating dense compat/win matrices.
@@ -1379,6 +1379,8 @@ struct RiverStreets<'t> {
     /// These locks are never contended: a team claims each card once and each member is one thread.
     boards: Vec<Mutex<RiverStreet>>,
     workers: Vec<Mutex<RiverWorker>>,
+    /// Each member's share of the values averaged over the rivers.
+    averages: Vec<Mutex<Vec<f32>>>,
 }
 
 impl<'t> RiverStreets<'t> {
@@ -1406,18 +1408,15 @@ impl<'t> RiverStreets<'t> {
         } else {
             payoffs.river_payoffs.as_slice()
         };
-        let boards = live
-            .iter()
-            .map(|p| {
-                Mutex::new(RiverStreet {
-                    kernels: Kernels::new(p, stride, false),
-                    state: State::new(&topology),
-                    strategy: vec![0.0; slab_len],
-                    cfv: Vec::new(),
-                    value: Default::default(),
-                })
+        let boards = team.collect(live.len(), |k| {
+            Mutex::new(RiverStreet {
+                kernels: Kernels::new(&live[k], stride, false),
+                state: State::new(&topology),
+                strategy: vec![0.0; slab_len],
+                cfv: vec![0.0; chances.len() * stride[0].max(stride[1])],
+                value: Default::default(),
             })
-            .collect();
+        });
         let max_hands = hands[0].max(hands[1]);
         let (depth, actions) = chances.iter().fold((0, 0), |(d, a), (t, _)| {
             (d.max(t.max_depth), a.max(t.max_actions))
@@ -1439,6 +1438,7 @@ impl<'t> RiverStreets<'t> {
             hands,
             boards,
             workers,
+            averages: (0..team.members()).map(|_| Mutex::default()).collect(),
         })
     }
 
@@ -1465,20 +1465,38 @@ impl<'t> RiverStreets<'t> {
                 }
             }
             w.flat.traverse(t, &s.kernels, &mut s.state, upd, d);
-            s.cfv.resize(n * stride, 0.0);
-            for (c, v) in s.cfv.chunks_exact_mut(stride).enumerate() {
+            for (c, v) in s.cfv.chunks_exact_mut(stride).take(n).enumerate() {
                 w.flat.root_values(t, &s.kernels, upd, c, v);
             }
         });
+        // Average over the rivers. The members share the chance nodes, not the rivers, so every
+        // sum runs in river order whatever the team size.
         let inv_k = 1.0 / self.boards.len() as f32;
-        for c in 0..n {
-            let dst = turn.work.external_value(&turn.topology, upd, c);
-            dst.fill(0.0);
-            for b in &mut self.boards {
-                let cfv = &b.get_mut().expect(PANICKED).cfv[c * stride..(c + 1) * stride];
-                for (x, v) in dst.iter_mut().zip(cfv) {
-                    *x += v * inv_k;
+        let boards: Vec<&[f32]> = self
+            .boards
+            .iter_mut()
+            .map(|b| b.get_mut().expect(PANICKED).cfv.as_slice())
+            .collect();
+        let shares = &mut self.averages;
+        let per_share = n.div_ceil(shares.len()).max(1);
+        self.team.run(shares.len(), &|_, m| {
+            let mut out = shares[m].lock().expect(PANICKED);
+            out.clear();
+            out.resize(per_share.min(n.saturating_sub(m * per_share)) * stride, 0.0);
+            for (i, dst) in out.chunks_exact_mut(stride).enumerate() {
+                let at = (m * per_share + i) * stride;
+                for cfv in &boards {
+                    for (x, v) in dst.iter_mut().zip(&cfv[at..at + stride]) {
+                        *x += v * inv_k;
+                    }
                 }
+            }
+        });
+        for (m, share) in shares.iter_mut().enumerate() {
+            let share = share.get_mut().expect(PANICKED);
+            for (i, v) in share.chunks_exact(stride).enumerate() {
+                let c = m * per_share + i;
+                turn.work.external_value(&turn.topology, upd, c).copy_from_slice(v);
             }
         }
     }
@@ -2091,6 +2109,7 @@ impl TurnTwoStreetSolver {
             acting,
             has_all_in,
             facing_bet,
+            team,
         )?;
         let mut scratch = TwoStreetScratch::new(oc.len(), ic.len(), max_depth, max_actions);
 
@@ -2128,10 +2147,11 @@ impl TurnTwoStreetSolver {
         let mut exploit = f64::INFINITY;
         let mut pct = f64::INFINITY;
         let mut iters = 0usize;
+        let c = &self.config;
+        let mut schedule = Schedule::new(c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma);
         for t in 1..=self.config.iterations {
             iters = t;
-            let c = &self.config;
-            let d = Discount::at(t, c.dcfr_alpha, c.dcfr_beta, c.dcfr_gamma);
+            let d = schedule.at(t);
             for upd in 0..2 {
                 let Turn {
                     topology,
@@ -3239,8 +3259,9 @@ mod tests {
             &mut modeled,
         );
         let (max_depth, max_actions, has_all_in) = root_ref.stats();
-        let payoffs_ref =
-            TwoStreetPayoffs::build(&board, &oc, &ic, rivers, 0, has_all_in, false).unwrap();
+        let payoffs_ref = Team::with(3, 48, |team| {
+            TwoStreetPayoffs::build(&board, &oc, &ic, rivers, 0, has_all_in, false, team).unwrap()
+        });
         let mut slab_len = 0;
         root_ref.assign_slabs(&mut slab_len);
         let templates: Vec<(RiverTemplate, usize)> = {

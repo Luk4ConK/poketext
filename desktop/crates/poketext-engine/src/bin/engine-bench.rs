@@ -10,6 +10,7 @@ use poketext_core::schema::{ActionEvent, ActionType, GameState, LegalAction, Sea
 use poketext_core::Decider;
 use poketext_engine::preflop::PreflopEngine;
 use poketext_engine::router::HybridDecisionRouter;
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use std::hint::black_box;
 use std::time::Instant;
 /// Process CPU time (user + kernel, all threads) in seconds. Under machine contention wall time
@@ -318,6 +319,24 @@ fn main() {
         for s in rfi_states.iter().chain(&vs_open_states) {
             black_box(engine.evaluate(black_box(s), 0.0, None).unwrap());
         }
+    });
+    // The same decisions without building the owned maps and strings of `PreflopDecision`.
+    measure("preflop lookup 338 decisions (no allocation)", || {
+        for s in rfi_states.iter().chain(&vs_open_states) {
+            black_box(engine.lookup(black_box(s), 0.0, None).unwrap());
+        }
+    });
+    // The headline evaluator row repeats one hand; these are 50,000 different ones.
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut deck: [u8; 52] = std::array::from_fn(|i| i as u8);
+    let random_hands: Vec<[u8; 7]> = (0..50_000)
+        .map(|_| {
+            let (hand, _) = deck.partial_shuffle(&mut rng, 7);
+            std::array::from_fn(|i| hand[i])
+        })
+        .collect();
+    measure("7-card evaluation, 50k random hands", || {
+        black_box(evaluate_batch(black_box(&random_hands)));
     });
     // Full router decisions (default configuration, solve caches off so every run solves).
     for (name, line) in [

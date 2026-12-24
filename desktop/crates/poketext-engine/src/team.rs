@@ -10,6 +10,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// [`Team::state`] is `step << STEP | OPEN | number of registered helpers`.
 const STEP: u32 = 16;
@@ -118,6 +119,21 @@ impl Team {
         self.work(0, step, items, job);
     }
 
+    /// `(0..items).map(f).collect()`, computed by the team.
+    pub(crate) fn collect<T: Send + Sync>(
+        &self,
+        items: usize,
+        f: impl Fn(usize) -> T + Sync,
+    ) -> Vec<T> {
+        let slots: Vec<OnceLock<T>> = (0..items).map(|_| OnceLock::new()).collect();
+        self.run(items, &|_, i| {
+            let first = slots[i].set(f(i)).is_ok();
+            debug_assert!(first, "items run once");
+        });
+        let done = slots.into_iter().map(OnceLock::into_inner);
+        done.map(|x| x.expect("every item ran")).collect()
+    }
+
     /// Process unclaimed items: first the member's own share, then whatever others left over.
     fn work(&self, id: usize, step: u64, items: usize, job: &Job<'_>) {
         let own = (id..items).step_by(self.members);
@@ -179,6 +195,14 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn collect_keeps_the_order() {
+        for members in [1, 3, 8] {
+            let v = Team::with(members, 40, |team| team.collect(40, |i| i * i));
+            assert!(v.iter().enumerate().all(|(i, &x)| x == i * i));
         }
     }
 

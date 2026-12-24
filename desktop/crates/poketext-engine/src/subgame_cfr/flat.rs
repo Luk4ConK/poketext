@@ -20,8 +20,10 @@
 //!
 //! All kernels are generic over [`V8`]; the AVX2+FMA instantiation is chosen at runtime and the
 //! portable one compiles everywhere.
-use super::{CompatKernel, Node, PayoffEngine, RankEntry, SweepSegment, WinKernel};
+use super::{BlockerMaps, CompatKernel, Node, PayoffEngine, RankEntry, SweepSegment, WinKernel};
 use crate::native::Matrix;
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// Eight `f32` lanes. Every method must be `#[inline(always)]` so the AVX2 instantiation ends up
 /// inside a `#[target_feature]` function.
@@ -39,6 +41,15 @@ trait V8: Copy {
     /// Lane-wise `if self > thr { a } else { b }`.
     unsafe fn select_gt(self, thr: Self, a: Self, b: Self) -> Self;
     unsafe fn transpose(m: [Self; 8]) -> [Self; 8];
+    /// `transpose` of the rows at `p`.
+    #[inline(always)]
+    unsafe fn load_transposed(p: [*const f32; 8]) -> [Self; 8] {
+        let mut m = [Self::splat(0.0); 8];
+        for (x, p) in m.iter_mut().zip(p) {
+            *x = Self::load(p);
+        }
+        Self::transpose(m)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +172,29 @@ mod avx {
                 _mm256_cmp_ps::<_CMP_GT_OQ>(self.0, thr.0),
             ))
         }
+        /// Joining 128-bit halves while loading saves a third of the shuffles.
+        #[inline(always)]
+        unsafe fn load_transposed(p: [*const f32; 8]) -> [Self; 8] {
+            let mut out = [Self(_mm256_setzero_ps()); 8];
+            // No closures here: they would not inherit the caller's target features.
+            for half in 0..2 {
+                let mut m = [_mm256_setzero_ps(); 4];
+                for (r, m) in m.iter_mut().enumerate() {
+                    let lo = _mm_loadu_ps(p[r].add(4 * half));
+                    let hi = _mm_loadu_ps(p[r + 4].add(4 * half));
+                    *m = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo), hi);
+                }
+                let a0 = _mm256_unpacklo_ps(m[0], m[1]);
+                let a1 = _mm256_unpackhi_ps(m[0], m[1]);
+                let a2 = _mm256_unpacklo_ps(m[2], m[3]);
+                let a3 = _mm256_unpackhi_ps(m[2], m[3]);
+                out[4 * half] = Self(_mm256_shuffle_ps::<0x44>(a0, a2));
+                out[4 * half + 1] = Self(_mm256_shuffle_ps::<0xEE>(a0, a2));
+                out[4 * half + 2] = Self(_mm256_shuffle_ps::<0x44>(a1, a3));
+                out[4 * half + 3] = Self(_mm256_shuffle_ps::<0xEE>(a1, a3));
+            }
+            out
+        }
         #[inline(always)]
         unsafe fn transpose(m: [Self; 8]) -> [Self; 8] {
             let a0 = _mm256_unpacklo_ps(m[0].0, m[1].0);
@@ -228,6 +262,8 @@ pub(crate) struct FlatNode {
     first_kid: usize,
     /// Offset of this node's action-major regret / strategy-sum block.
     slab: usize,
+    /// Offset of its regret normalisers.
+    norm: usize,
     model: Option<Vec<f32>>,
 }
 
@@ -242,7 +278,8 @@ pub(crate) enum Kid {
     External(usize),
 }
 
-/// Terminal children of an opponent node, folded into the two group input vectors.
+/// Terminal children of an opponent node, folded into the two group input vectors. A missing fold
+/// or showdown is action 0 with zero payoffs.
 #[derive(Clone, Copy)]
 struct OppLeaf {
     fold_j: usize,
@@ -273,14 +310,21 @@ struct Plan {
     opp: Vec<usize>,
     /// Value slot per kid (`NONE` for terminal kids of opponent nodes).
     val: Vec<usize>,
-    /// Reach slot each kid receives (`NONE` for terminal kids).
+    /// Reach slot each kid receives. Terminal kids share one slot nobody reads, so the forward
+    /// kernels need no branches.
     reach: Vec<usize>,
+    /// Value slots that add up to the value of each opponent node, as ranges of `terms`.
+    terms_at: Vec<(usize, usize)>,
+    terms: Vec<usize>,
+    /// Decision nodes with nothing to pass on in the forward phase.
+    idle: Vec<bool>,
     /// Value slot per decision node.
     out: Vec<usize>,
     leaf: Vec<Option<OppLeaf>>,
     /// `(own reach, opponent reach, value)` slot per external leaf.
     external: Vec<(usize, usize, usize)>,
-    groups: Vec<Group>,
+    /// Groups evaluated together, at most 16 each.
+    batches: Vec<Vec<Group>>,
     own_len: usize,
     opp_len: usize,
     val_len: usize,
@@ -333,6 +377,7 @@ pub(crate) struct Forest {
     roots: Vec<usize>,
     stride: [usize; 2],
     slab_len: usize,
+    norm_len: usize,
 }
 impl Forest {
     pub(crate) fn new(hands: [usize; 2]) -> Self {
@@ -351,9 +396,11 @@ impl Forest {
             actions,
             first_kid: self.kids.len(),
             slab: self.slab_len,
+            norm: self.norm_len,
             model: model.map(|m| m.iter().map(|&x| x as f32).collect()),
         });
         self.slab_len += actions * self.stride[player];
+        self.norm_len += self.stride[player];
         self.kids
             .resize(self.kids.len() + actions, Kid::Fold([0.0; 2]));
         self.nodes.len() - 1
@@ -370,6 +417,7 @@ pub(crate) struct Topology {
     roots: Vec<usize>,
     stride: [usize; 2],
     slab_len: usize,
+    norm_len: usize,
     plans: [Plan; 2],
     vp: usize,
     rp: f32,
@@ -397,6 +445,7 @@ impl Topology {
             roots: f.roots,
             stride: f.stride,
             slab_len: f.slab_len,
+            norm_len: f.norm_len,
             plans,
             vp,
             rp: rp as f32,
@@ -416,12 +465,16 @@ pub(crate) struct Kernels {
 /// Regrets and strategy sums of one forest on one board.
 pub(crate) struct State {
     regret: Arena,
+    /// `1 / sum(regret+)` per node and hand, or zero when no regret is positive. Every node is read
+    /// by three passes per iteration but written by one, so only the update pass has to divide.
+    norm: Arena,
     strategy_sum: Arena,
 }
 impl State {
     pub(crate) fn new(t: &Topology) -> Self {
         Self {
             regret: Arena::new(t.slab_len),
+            norm: Arena::new(t.norm_len),
             strategy_sum: Arena::new(t.slab_len),
         }
     }
@@ -614,6 +667,52 @@ impl Discount {
     }
 }
 
+/// The discount factors of all iterations. Tables are shared by all solves with equal parameters,
+/// so a solve normally computes no power at all.
+pub(crate) struct Schedule {
+    params: [f64; 3],
+    table: Arc<[Discount]>,
+}
+impl Schedule {
+    pub(crate) fn new(alpha: f64, beta: f64, gamma: f64) -> Self {
+        Self {
+            params: [alpha, beta, gamma],
+            table: Arc::new([]),
+        }
+    }
+    /// [`Discount::at`] of iteration `t` (1-based).
+    pub(crate) fn at(&mut self, t: usize) -> Discount {
+        if t > self.table.len() {
+            self.table = Self::shared(self.params, t);
+        }
+        self.table[t - 1]
+    }
+    fn shared(params: [f64; 3], len: usize) -> Arc<[Discount]> {
+        type Tables = Vec<([u64; 3], Arc<[Discount]>)>;
+        static TABLES: Mutex<Tables> = Mutex::new(Vec::new());
+        /// More distinct parameter sets than any configuration uses.
+        const MAX_TABLES: usize = 16;
+        let key = params.map(f64::to_bits);
+        let mut tables = TABLES.lock();
+        let known = tables.iter().position(|(k, _)| *k == key);
+        if let Some(i) = known {
+            if tables[i].1.len() >= len {
+                return Arc::clone(&tables[i].1);
+            }
+            tables.swap_remove(i);
+        }
+        let [alpha, beta, gamma] = params;
+        let table: Arc<[Discount]> = (1..=len.next_power_of_two().max(256))
+            .map(|t| Discount::at(t, alpha, beta, gamma))
+            .collect();
+        if tables.len() >= MAX_TABLES {
+            tables.clear();
+        }
+        tables.push((key, Arc::clone(&table)));
+        table
+    }
+}
+
 /// The single-street solver's iteration engine: one tree, one board.
 pub(super) struct FlatDcfr {
     topology: Topology,
@@ -787,10 +886,11 @@ fn build_plan(f: &Forest, u: usize, sweep: bool) -> Plan {
             });
         } else {
             let (a, b) = (take(&mut opp_len, so), take(&mut opp_len, so));
+            let action = |j: usize| if j == NONE { 0 } else { j };
             leaf[d] = Some(OppLeaf {
-                fold_j,
+                fold_j: action(fold_j),
                 fold_mult,
-                show_j,
+                show_j: action(show_j),
                 base,
                 win,
                 a,
@@ -807,19 +907,67 @@ fn build_plan(f: &Forest, u: usize, sweep: bool) -> Plan {
             });
         }
     }
+    // Own-node groups evaluate a single vector and are the only ones with a fold value.
+    let (own_groups, opp_groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g.a == g.b);
+    let batches = plan_batches(own_groups, opp_groups);
+    let idle = nodes
+        .iter()
+        .zip(&leaf)
+        .map(|(n, leaf)| {
+            let mut kids = reach[n.first_kid..n.first_kid + n.actions].iter();
+            leaf.is_none() && kids.all(|&r| r == NONE)
+        })
+        .collect();
+    let (mut terms, mut terms_at) = (Vec::new(), Vec::with_capacity(nodes.len()));
+    for (d, n) in nodes.iter().enumerate() {
+        let start = terms.len();
+        if n.player != u {
+            terms.extend(leaf[d].map(|_| out[d]));
+            let kids = &val[n.first_kid..n.first_kid + n.actions];
+            terms.extend(kids.iter().filter(|&&v| v != NONE));
+        }
+        terms_at.push((start, terms.len()));
+    }
+    let unread = [take(&mut own_len, su), take(&mut opp_len, so)];
+    for n in nodes {
+        for r in &mut reach[n.first_kid..n.first_kid + n.actions] {
+            if *r == NONE {
+                *r = unread[usize::from(n.player != u)];
+            }
+        }
+    }
     Plan {
         own,
         opp,
         val,
         reach,
+        terms_at,
+        terms,
+        idle,
         out,
         leaf,
         external,
-        groups,
+        batches,
         own_len,
         opp_len,
         val_len,
     }
+}
+
+/// Distribute the groups over batches of 8 or 16 lanes. Batches with only one kind of group are
+/// cheaper, but never worth an additional batch or register.
+fn plan_batches(own: Vec<Group>, opp: Vec<Group>) -> Vec<Vec<Group>> {
+    let (n, m) = (own.len(), opp.len());
+    let extra = |lanes: usize| n.div_ceil(lanes) + m.div_ceil(lanes) > (n + m).div_ceil(lanes);
+    let split = !extra(8) && !extra(16);
+    let mut batches: Vec<Vec<Group>> = Vec::new();
+    for (i, g) in own.into_iter().chain(opp).enumerate() {
+        match batches.last_mut() {
+            Some(b) if b.len() < 16 && !(split && i == n) => b.push(g),
+            _ => batches.push(vec![g]),
+        }
+    }
+    batches
 }
 
 impl Kernels {
@@ -945,12 +1093,13 @@ fn identity(n: usize) -> Vec<u16> {
 fn build_compat(payoff: &PayoffEngine, stride: [usize; 2]) -> FlatCompat {
     match &payoff.compat {
         CompatKernel::AllOnes => FlatCompat::AllOnes,
-        CompatKernel::CardBlocker {
-            oop_cards,
-            ip_cards,
-            same_in_ip,
-            same_in_oop,
-        } => {
+        CompatKernel::CardBlocker(maps) => {
+            let BlockerMaps {
+                oop_cards,
+                ip_cards,
+                same_in_ip,
+                same_in_oop,
+            } = &**maps;
             let side =
                 |mine: &[(u8, u8)], their: &[(u8, u8)], same: &[u16], zero: usize| Blockers {
                     their: their.to_vec(),
@@ -1005,17 +1154,17 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
     let opp = work.opp[u].as_mut_slice().as_mut_ptr();
     let val = work.val.as_mut_slice().as_mut_ptr();
     let regret = state.regret.as_mut_slice().as_mut_ptr();
+    let norm = state.norm.as_mut_slice().as_mut_ptr();
     let ssum = state.strategy_sum.as_mut_slice().as_mut_ptr();
     debug_assert!(state.regret.as_slice().len() >= t.slab_len);
 
     if DOWN {
         // 1. Forward: reaches.
         for (d, n) in t.nodes.iter().enumerate() {
-            let dst = &plan.reach[n.first_kid..n.first_kid + n.actions];
-            let leaf = plan.leaf[d];
-            if leaf.is_none() && dst.iter().all(|&x| x == NONE) {
+            if plan.idle[d] {
                 continue;
             }
+            let dst = &plan.reach[n.first_kid..n.first_kid + n.actions];
             let (buf, slot) = if n.player == u {
                 (own, plan.own[d])
             } else {
@@ -1027,11 +1176,12 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
                 .filter(|_| t.rp > 0.0 && n.player == t.vp);
             let f = Forward {
                 regret: regret.add(n.slab),
+                norm: norm.add(n.norm),
                 stride: t.stride[n.player],
                 reach: buf.add(slot),
                 buf,
                 dst,
-                leaf,
+                leaf: plan.leaf[d],
                 mix,
                 rp: t.rp,
             };
@@ -1069,19 +1219,15 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
                 p: work.lane_p.as_mut_slice().as_mut_ptr(),
                 q: work.lane_q.as_mut_slice().as_mut_ptr(),
             };
-            let mut rest = plan.groups.as_slice();
-            while !rest.is_empty() {
-                if rest.len() > 8 {
-                    let (now, later) = rest.split_at(rest.len().min(16));
-                    lane_batch::<V, 2>(&lanes, now);
-                    rest = later;
+            for b in &plan.batches {
+                if b.len() > 8 {
+                    lane_batch::<V, 2>(&lanes, b);
                 } else {
-                    lane_batch::<V, 1>(&lanes, rest);
-                    rest = &[];
+                    lane_batch::<V, 1>(&lanes, b);
                 }
             }
         } else {
-            for g in &plan.groups {
+            for g in plan.batches.iter().flatten() {
                 match &k.compat {
                     FlatCompat::Dense(m) => {
                         collect_nonzero(opp.add(g.a), so, &mut work.nz);
@@ -1103,7 +1249,7 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
             }
         }
         if let FlatWin::Dense(m) = &k.win {
-            for g in &plan.groups {
+            for g in plan.batches.iter().flatten() {
                 collect_nonzero(opp.add(g.b), so, &mut work.nz);
                 dense_add::<V>(&m[u], &work.nz, g.ts, val.add(g.q));
             }
@@ -1119,27 +1265,21 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
         let out = val.add(plan.out[d]);
         if n.player != u {
             // The terminal phase already wrote this node's leaf values into `out`.
-            let mut started = plan.leaf[d].is_some();
-            for kid in kids {
-                if plan.val[kid] == NONE {
-                    continue;
-                }
-                let v = val.add(plan.val[kid]);
+            let (start, end) = plan.terms_at[d];
+            if let [first, rest @ ..] = &plan.terms[start..end] {
                 for i in (0..su).step_by(8) {
-                    let x = V::load(v.add(i));
-                    let x = if started {
-                        x.add(V::load(out.add(i)))
-                    } else {
-                        x
-                    };
+                    let mut x = V::load(val.add(first + i));
+                    for at in rest {
+                        x = x.add(V::load(val.add(at + i)));
+                    }
                     x.store(out.add(i));
                 }
-                started = true;
             }
             continue;
         }
         let b = Backward {
             regret: regret.add(n.slab),
+            norm: norm.add(n.norm),
             ssum: ssum.add(n.slab),
             stride: su,
             reach: own.add(plan.own[d]),
@@ -1168,39 +1308,22 @@ unsafe fn traverse<V: V8, const DOWN: bool, const UP: bool>(
 
 struct Forward<'a> {
     regret: *const f32,
+    norm: *const f32,
     stride: usize,
     reach: *const f32,
     buf: *mut f32,
-    /// Reach slot per action (`NONE` for terminal kids).
+    /// Reach slot per action.
     dst: &'a [usize],
     leaf: Option<OppLeaf>,
     mix: Option<&'a [f32]>,
     rp: f32,
 }
 
-/// Regret matching for eight hands: `c[j] = r[j]+ / sum(r+)`, uniform when nothing is positive.
+/// Regret matching for eight hands: `r+ / sum(r+)`, uniform when nothing is positive.
 #[inline(always)]
-unsafe fn match_regrets<V: V8, const N: usize>(
-    regret: *const f32,
-    stride: usize,
-    a: usize,
-    i: usize,
-    raw: &mut [V; N],
-    c: &mut [V; N],
-) {
+unsafe fn match_regret<V: V8>(raw: V, norm: V, uniform: V) -> V {
     let zero = V::splat(0.0);
-    let mut sum = zero;
-    for j in 0..a {
-        raw[j] = V::load(regret.add(j * stride + i));
-        c[j] = raw[j].max(zero);
-        sum = sum.add(c[j]);
-    }
-    let eps = V::splat(1e-15);
-    let inv = sum.recip();
-    let uniform = V::splat(1.0 / a as f32);
-    for x in c.iter_mut().take(a) {
-        *x = sum.select_gt(eps, x.mul(inv), uniform);
-    }
+    norm.select_gt(zero, raw.max(zero).mul(norm), uniform)
 }
 
 #[inline(always)]
@@ -1212,9 +1335,14 @@ unsafe fn forward<V: V8, const N: usize>(f: &Forward) {
     };
     debug_assert!(a <= N && f.dst.len() == a);
     let zero = V::splat(0.0);
-    let (mut raw, mut c) = ([zero; N], [zero; N]);
+    let uniform = V::splat(1.0 / a as f32);
+    let mut c = [zero; N];
     for i in (0..f.stride).step_by(8) {
-        match_regrets::<V, N>(f.regret, f.stride, a, i, &mut raw, &mut c);
+        let norm = V::load(f.norm.add(i));
+        for (j, c) in c.iter_mut().enumerate().take(a) {
+            let raw = V::load(f.regret.add(j * f.stride + i));
+            *c = match_regret(raw, norm, uniform);
+        }
         if let Some(m) = f.mix {
             let keep = V::splat(1.0 - f.rp);
             for j in 0..a {
@@ -1223,20 +1351,13 @@ unsafe fn forward<V: V8, const N: usize>(f: &Forward) {
         }
         let reach = V::load(f.reach.add(i));
         for j in 0..a {
-            if f.dst[j] != NONE {
-                reach.mul(c[j]).store(f.buf.add(f.dst[j] + i));
-            }
+            c[j] = reach.mul(c[j]);
+            c[j].store(f.buf.add(f.dst[j] + i));
         }
         if let Some(l) = f.leaf {
-            let (mut x, mut y) = (zero, zero);
-            if l.show_j != NONE {
-                let r = reach.mul(c[l.show_j]);
-                x = r.mul(V::splat(l.base));
-                y = r.mul(V::splat(l.win));
-            }
-            if l.fold_j != NONE {
-                x = reach.mul(c[l.fold_j]).mul_add(V::splat(l.fold_mult), x);
-            }
+            let show = c[l.show_j];
+            let x = c[l.fold_j].mul_add(V::splat(l.fold_mult), show.mul(V::splat(l.base)));
+            let y = show.mul(V::splat(l.win));
             x.store(f.buf.add(l.a + i));
             y.store(f.buf.add(l.b + i));
         }
@@ -1245,6 +1366,7 @@ unsafe fn forward<V: V8, const N: usize>(f: &Forward) {
 
 struct Backward<'a> {
     regret: *mut f32,
+    norm: *mut f32,
     ssum: *mut f32,
     stride: usize,
     reach: *const f32,
@@ -1271,11 +1393,14 @@ unsafe fn backward<V: V8, const N: usize>(b: &Backward) {
         V::splat(b.disc.sd),
     );
     let plus = b.disc.neg == 0.0;
+    let (eps, uniform) = (V::splat(1e-15), V::splat(1.0 / a as f32));
     let (mut raw, mut c, mut v) = ([zero; N], [zero; N], [zero; N]);
     for i in (0..b.stride).step_by(8) {
-        match_regrets::<V, N>(b.regret, b.stride, a, i, &mut raw, &mut c);
+        let norm = V::load(b.norm.add(i));
         let mut cv = zero;
         for j in 0..a {
+            raw[j] = V::load(b.regret.add(j * b.stride + i));
+            c[j] = match_regret(raw[j], norm, uniform);
             v[j] = V::load(b.val.add(b.kids[j] + i));
             cv = c[j].mul_add(v[j], cv);
         }
@@ -1289,8 +1414,11 @@ unsafe fn backward<V: V8, const N: usize>(b: &Backward) {
         }
         out.store(b.out.add(i));
         let reach = V::load(b.reach.add(i));
+        let mut sum = zero;
         for j in 0..a {
             let at = j * b.stride + i;
+            let s = V::load(b.ssum.add(at)).mul_add(sd, reach.mul(c[j]));
+            s.store(b.ssum.add(at));
             let delta = v[j].sub(cv);
             let r = if plus {
                 raw[j].mul_add(pos, delta).max(zero)
@@ -1298,9 +1426,10 @@ unsafe fn backward<V: V8, const N: usize>(b: &Backward) {
                 raw[j].mul_add(raw[j].select_gt(zero, pos, neg), delta)
             };
             r.store(b.regret.add(at));
-            let s = V::load(b.ssum.add(at)).mul_add(sd, reach.mul(c[j]));
-            s.store(b.ssum.add(at));
+            sum = sum.add(if plus { r } else { r.max(zero) });
         }
+        let norm = sum.select_gt(eps, sum.recip(), zero);
+        norm.store(b.norm.add(i));
     }
 }
 
@@ -1318,19 +1447,24 @@ struct Lanes<'a> {
     q: *mut f32,
 }
 
-/// Interleave up to `8 * W` contiguous vectors of `len` into `dst[hand][lane]`.
+/// Interleave up to `8 * W` contiguous vectors of `len` into `dst[hand][lane]`; null means zeros.
 #[inline(always)]
 unsafe fn interleave<V: V8, const W: usize>(src: &[*const f32; 16], len: usize, dst: *mut f32) {
+    let zeros = [0.0f32; 8];
     for w in 0..W {
-        for k in (0..len).step_by(8) {
-            let mut m = [V::splat(0.0); 8];
-            for (l, x) in m.iter_mut().enumerate() {
-                let p = src[w * 8 + l];
-                if !p.is_null() {
-                    *x = V::load(p.add(k));
-                }
+        // A null source reads the same eight zeros at every step.
+        let (mut p, mut step) = ([zeros.as_ptr(); 8], [0; 8]);
+        for (l, &s) in src[w * 8..w * 8 + 8].iter().enumerate() {
+            if !s.is_null() {
+                (p[l], step[l]) = (s, 1);
             }
-            for (r, x) in V::transpose(m).into_iter().enumerate() {
+        }
+        for k in (0..len).step_by(8) {
+            let mut rows = p;
+            for (row, step) in rows.iter_mut().zip(step) {
+                *row = row.add(k * step);
+            }
+            for (r, x) in V::load_transposed(rows).into_iter().enumerate() {
                 x.store(dst.add((k + r) * W * 8 + w * 8));
             }
         }
@@ -1396,6 +1530,9 @@ unsafe fn lane_batch<V: V8, const W: usize>(l: &Lanes, groups: &[Group]) {
     let ps = load_row::<V, W>(ps.as_ptr());
     let zero = V::splat(0.0);
 
+    // Our own nodes weight compat and showdown with the same vector.
+    let shared = a_src == b_src;
+    let l_b = if shared { l.a } else { l.b };
     interleave::<V, W>(&a_src, l.so, l.a);
     for w in 0..W {
         zero.store(l.a.add(l.so * lanes + w * 8));
@@ -1427,9 +1564,11 @@ unsafe fn lane_batch<V: V8, const W: usize>(l: &Lanes, groups: &[Group]) {
     }
 
     if let Some(segs) = l.segs {
-        interleave::<V, W>(&b_src, l.so, l.b);
-        for w in 0..W {
-            zero.store(l.b.add(l.so * lanes + w * 8));
+        if !shared {
+            interleave::<V, W>(&b_src, l.so, l_b);
+            for w in 0..W {
+                zero.store(l_b.add(l.so * lanes + w * 8));
+            }
         }
         card = [[zero; W]; 52];
         let mut acc = [zero; W];
@@ -1440,7 +1579,7 @@ unsafe fn lane_batch<V: V8, const W: usize>(l: &Lanes, groups: &[Group]) {
             let double = ms == me;
             for k in os..oe {
                 let &(c0, c1) = their.get_unchecked(k);
-                let x = load_row::<V, W>(l.b.add(k * lanes));
+                let x = load_row::<V, W>(l_b.add(k * lanes));
                 for w in 0..W {
                     let x = if double { x[w].add(x[w]) } else { x[w] };
                     acc[w] = acc[w].add(x);
@@ -1461,7 +1600,7 @@ unsafe fn lane_batch<V: V8, const W: usize>(l: &Lanes, groups: &[Group]) {
                         .sub(card.get_unchecked(c0 as usize)[w])
                         .sub(card.get_unchecked(c1 as usize)[w]);
                     if os != oe {
-                        tw = tw.add(V::load(l.b.add(same as usize * lanes + w * 8)));
+                        tw = tw.add(V::load(l_b.add(same as usize * lanes + w * 8)));
                     }
                     let q = l.q.add(i * lanes + w * 8);
                     tw.mul_add(ts[w], V::load(q)).store(q);
@@ -1469,7 +1608,7 @@ unsafe fn lane_batch<V: V8, const W: usize>(l: &Lanes, groups: &[Group]) {
             }
             for k in os..oe {
                 let &(c0, c1) = their.get_unchecked(k);
-                let x = load_row::<V, W>(l.b.add(k * lanes));
+                let x = load_row::<V, W>(l_b.add(k * lanes));
                 for w in 0..W {
                     acc[w] = acc[w].add(x[w]);
                     let c = card.get_unchecked_mut(c0 as usize);
