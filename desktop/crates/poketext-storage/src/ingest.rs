@@ -8,14 +8,21 @@ use std::collections::HashMap;
 
 use poketext_core::{HandRecord, Result, TableRecord};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
 use crate::db::{
     col_f64, col_i64, dump_str, get_f64, normalize_action_group, normalize_strength_bucket, py_str,
-    required, sizing_bucket_for_frac, strength_score, truthy, unix_now, DbExt, TableMeta,
-    DECISION_MS_EWMA_DECAY, SESSION_PNL_EWMA_DECAY, SIZING_BUCKETS,
+    required, sizing_bucket_for_frac, strength_score, truthy, unix_now, DbExt, SessionRow,
+    TableMeta, DECISION_MS_EWMA_DECAY, SESSION_PNL_EWMA_DECAY, SIZING_BUCKETS,
 };
+
+/// One in-memory row delta applied to a cached `PlayerRows` after a single-hand commit.
+pub(crate) enum RowDelta {
+    Action { node_key: String, action_group: &'static str },
+    Bet { bucket: &'static str, censored: i64 },
+    Shown { bucket: &'static str, add_total: i64, score: f64 },
+}
 
 /// In-memory cache effects of one recorded player-hand, applied only after the commit.
 pub(crate) struct CacheUpdate {
@@ -23,6 +30,10 @@ pub(crate) struct CacheUpdate {
     pub table_id: String,
     pub hands_played: i64,
     pub lost_big_pot: i64,
+    /// Populated on single-hand (`Aggregates::Sql`) commits so a live cached `PlayerRows`
+    /// can be updated in memory without re-querying SQLite on the next `profile()` call.
+    pub session: Option<SessionRow>,
+    pub deltas: Vec<RowDelta>,
 }
 
 pub(crate) fn table_meta_of(t: &TableRecord) -> TableMeta {
@@ -76,6 +87,48 @@ pub(crate) fn hand_id_exists(conn: &Connection, hand_id: &str) -> Result<bool> {
         .is_some())
 }
 
+/// Prepared statements hoisted across all hands in a single call / batch transaction.
+pub(crate) struct HandStmts<'conn> {
+    hand_st: CachedStatement<'conn>,
+    action_st: CachedStatement<'conn>,
+    showdown_st: CachedStatement<'conn>,
+}
+
+impl<'conn> HandStmts<'conn> {
+    pub(crate) fn prepare(conn: &'conn Connection) -> Result<Self> {
+        Ok(Self {
+            hand_st: conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO hands (
+                        hand_id, table_id, deal_id, board, pot_bb, rake_bb,
+                        final_street, went_to_showdown, hero_id, villain_id,
+                        hero_net_bb, all_in_ev_bb, aivat_net_bb, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .db()?,
+            action_st: conn
+                .prepare_cached(
+                    "INSERT INTO actions (
+                        hand_id, player_id, street, node_key, action,
+                        bet_frac_pot, effective_spr, decision_time_ms, is_hero
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .db()?,
+            showdown_st: conn
+                .prepare_cached(
+                    "INSERT INTO player_showdowns (
+                        hand_id, player_id, hole_cards, strength_bucket,
+                        final_bet_bucket, final_bet_frac, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .db()?,
+        })
+    }
+}
+
 /// `player_sessions` counters of one player.
 #[derive(Clone, Copy, Default)]
 struct Session {
@@ -98,6 +151,23 @@ struct SessionDelta {
     lost_big_pot: i64,
     avg_ms: f64,
 }
+
+const UPSERT_SESSION_SQL: &str = "INSERT INTO player_sessions (
+    player_id, hands_played, showdowns, saw_flop, won_showdown,
+    session_net_bb, recent_net_bb_ewma, big_pots_lost,
+    avg_decision_ms, last_updated
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(player_id) DO UPDATE SET
+    hands_played = excluded.hands_played,
+    showdowns = excluded.showdowns,
+    saw_flop = excluded.saw_flop,
+    won_showdown = excluded.won_showdown,
+    session_net_bb = excluded.session_net_bb,
+    recent_net_bb_ewma = excluded.recent_net_bb_ewma,
+    big_pots_lost = excluded.big_pots_lost,
+    avg_decision_ms = excluded.avg_decision_ms,
+    last_updated = excluded.last_updated";
 
 impl Session {
     fn next(prev: Option<Session>, d: &SessionDelta) -> Session {
@@ -142,6 +212,21 @@ impl Session {
         self
     }
 
+    fn to_session_row(self, last_updated: f64) -> SessionRow {
+        let s = self.reloaded();
+        SessionRow {
+            hands_played: s.hands_played,
+            showdowns: s.showdowns,
+            saw_flop: s.saw_flop,
+            won_showdown: s.won_showdown,
+            session_net_bb: s.net_bb,
+            recent_net_bb_ewma: s.recent_net_bb_ewma,
+            big_pots_lost: s.big_pots_lost,
+            avg_decision_ms: s.avg_decision_ms,
+            last_updated,
+        }
+    }
+
     fn load(conn: &Connection, pid: &str) -> Result<Option<Session>> {
         conn.prepare_cached(
             "SELECT hands_played, showdowns, saw_flop, won_showdown,
@@ -166,27 +251,8 @@ impl Session {
         .db()
     }
 
-    fn store(&self, conn: &Connection, pid: &str, now: f64) -> Result<()> {
-        conn.prepare_cached(
-            "INSERT INTO player_sessions (
-                player_id, hands_played, showdowns, saw_flop, won_showdown,
-                session_net_bb, recent_net_bb_ewma, big_pots_lost,
-                avg_decision_ms, last_updated
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(player_id) DO UPDATE SET
-                hands_played = excluded.hands_played,
-                showdowns = excluded.showdowns,
-                saw_flop = excluded.saw_flop,
-                won_showdown = excluded.won_showdown,
-                session_net_bb = excluded.session_net_bb,
-                recent_net_bb_ewma = excluded.recent_net_bb_ewma,
-                big_pots_lost = excluded.big_pots_lost,
-                avg_decision_ms = excluded.avg_decision_ms,
-                last_updated = excluded.last_updated",
-        )
-        .db()?
-        .execute(params![
+    fn store_with(&self, st: &mut CachedStatement<'_>, pid: &str, now: f64) -> Result<()> {
+        st.execute(params![
             pid,
             self.hands_played,
             self.showdowns,
@@ -200,6 +266,11 @@ impl Session {
         ])
         .db()?;
         Ok(())
+    }
+
+    fn store(&self, conn: &Connection, pid: &str, now: f64) -> Result<()> {
+        let mut st = conn.prepare_cached(UPSERT_SESSION_SQL).db()?;
+        self.store_with(&mut st, pid, now)
     }
 }
 
@@ -253,8 +324,8 @@ impl PlayerAggregates {
             session: Session::load(conn, pid)?,
             last_updated: 0.0,
             session_dirty: false,
-            nodes: Vec::new(),
-            sizing: Vec::new(),
+            nodes: Vec::with_capacity(24),
+            sizing: Vec::with_capacity(4),
             sql_only: false,
         };
         let mut st = conn
@@ -448,25 +519,33 @@ impl Aggregates {
         Ok(())
     }
 
-    /// Apply one hand to the player's session row; returns the new `hands_played`.
-    fn count_hand(&mut self, conn: &Connection, pid: &str, delta: &SessionDelta, now: f64) -> Result<i64> {
+    /// Apply one hand to the player's session row; returns `(hands_played, Option<SessionRow>)`
+    /// where `Some` is populated on `Aggregates::Sql`.
+    fn count_hand(
+        &mut self,
+        conn: &Connection,
+        pid: &str,
+        delta: &SessionDelta,
+        now: f64,
+    ) -> Result<(i64, Option<SessionRow>)> {
         if let Some(p) = self.player(conn, pid)? {
             let next = Session::next(p.session.map(Session::reloaded), delta);
             p.session = Some(next);
             p.session_dirty = true;
             p.last_updated = now;
-            return Ok(next.hands_played);
+            return Ok((next.hands_played, None));
         }
         let next = Session::next(Session::load(conn, pid)?, delta);
         next.store(conn, pid, now)?;
-        Ok(next.hands_played)
+        Ok((next.hands_played, Some(next.to_session_row(now))))
     }
 
-    /// Write every changed counter back (inside the caller's transaction).
-    pub(crate) fn flush(self, conn: &Connection) -> Result<()> {
-        let Aggregates::Memory(players) = self else { return Ok(()) };
+    /// Write every changed counter back (inside the caller's transaction), returning all
+    /// touched `player_id`s so the DB cache can invalidate them.
+    pub(crate) fn flush(self, conn: &Connection) -> Result<Vec<String>> {
+        let Aggregates::Memory(players) = self else { return Ok(Vec::new()) };
         // Sorted so the b-tree is filled in key order and the file layout is reproducible.
-        let mut players: Vec<_> = players.into_iter().filter(|(_, p)| !p.sql_only).collect();
+        let mut players: Vec<_> = players.into_iter().collect();
         players.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         let mut node_st = conn
@@ -494,29 +573,41 @@ impl Aggregates {
                     strength_sum = excluded.strength_sum",
             )
             .db()?;
-        for (pid, p) in &players {
-            for n in p.nodes.iter().filter(|n| n.dirty) {
-                node_st
-                    .execute(params![pid, n.node_key, n.action_group.as_ref(), n.total, n.ewma])
-                    .db()?;
+        let mut session_st = conn.prepare_cached(UPSERT_SESSION_SQL).db()?;
+
+        let mut touched = Vec::with_capacity(players.len());
+        for (pid, p) in players {
+            if !p.sql_only {
+                for n in p.nodes.iter().filter(|n| n.dirty) {
+                    node_st
+                        .execute(params![
+                            &pid,
+                            &n.node_key,
+                            n.action_group.as_ref(),
+                            n.total,
+                            n.ewma
+                        ])
+                        .db()?;
+                }
+                for s in p.sizing.iter().filter(|s| s.dirty) {
+                    sizing_st
+                        .execute(params![
+                            &pid,
+                            s.bucket.as_ref(),
+                            s.total_bets,
+                            s.shown,
+                            s.censored,
+                            s.strength_sum
+                        ])
+                        .db()?;
+                }
+                if let (Some(session), true) = (&p.session, p.session_dirty) {
+                    session.store_with(&mut session_st, &pid, p.last_updated)?;
+                }
             }
-            for s in p.sizing.iter().filter(|s| s.dirty) {
-                sizing_st
-                    .execute(params![
-                        pid,
-                        s.bucket.as_ref(),
-                        s.total_bets,
-                        s.shown,
-                        s.censored,
-                        s.strength_sum
-                    ])
-                    .db()?;
-            }
-            if let (Some(session), true) = (&p.session, p.session_dirty) {
-                session.store(conn, pid, p.last_updated)?;
-            }
+            touched.push(pid);
         }
-        Ok(())
+        Ok(touched)
     }
 }
 
@@ -533,6 +624,7 @@ struct Participant<'a> {
     showdown: bool,
     saw_flop: bool,
     won_showdown: bool,
+    deltas: Vec<RowDelta>,
 }
 
 /// Index of `id` in `players`, adding it if needed (at most a table's worth: linear scan).
@@ -549,6 +641,7 @@ fn participant<'a>(players: &mut Vec<Participant<'a>>, id: Cow<'a, str>) -> usiz
             showdown: false,
             saw_flop: false,
             won_showdown: false,
+            deltas: Vec::new(),
         });
         players.len() - 1
     })
@@ -582,59 +675,65 @@ fn strip_lower(s: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(s.trim().to_lowercase())
 }
 
-/// Insert one hand that is known not to exist yet (inside the caller's transaction).
+/// Insert one hand inside the caller's transaction. Returns `Ok(true)` if inserted,
+/// `Ok(false)` if `hand_id` already existed (via `INSERT OR IGNORE`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_hand(
     conn: &Connection,
+    stmts: &mut HandStmts<'_>,
+    board_buf: &mut String,
     rec: &HandRecord,
     decay: f64,
     agg: &mut Aggregates,
+    track_deltas: bool,
     updates: &mut Vec<CacheUpdate>,
-) -> Result<()> {
+) -> Result<bool> {
     let now = unix_now();
     let final_street = strip_lower(Cow::Borrowed(&rec.final_street));
-    let showdowns: &[Value] = rec.showdowns.as_deref().unwrap_or(&[]);
-    let showdown_ids: Vec<Cow<'_, str>> = showdowns
-        .iter()
-        .filter_map(|sd| sd.get("player_id").filter(|p| truthy(p)).map(text))
-        .collect();
 
-    // `json.dumps(board)`.
-    let mut board = String::with_capacity(2 + rec.board.len() * 6);
-    board.push('[');
+    // `json.dumps(board)` reusing scratch buffer.
+    board_buf.clear();
+    board_buf.push('[');
     for (i, card) in rec.board.iter().enumerate() {
         if i > 0 {
-            board.push_str(", ");
+            board_buf.push_str(", ");
         }
-        dump_str(card, true, &mut board);
+        dump_str(card, true, board_buf);
     }
-    board.push(']');
+    board_buf.push(']');
 
-    conn.prepare_cached(
-        "INSERT INTO hands (
-            hand_id, table_id, deal_id, board, pot_bb, rake_bb,
-            final_street, went_to_showdown, hero_id, villain_id,
-            hero_net_bb, all_in_ev_bb, aivat_net_bb, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .db()?
-    .execute(params![
-        rec.hand_id,
-        rec.table_id,
-        rec.deal_id,
-        board,
-        rec.pot_bb,
-        rec.rake_bb,
-        final_street.as_ref(),
-        rec.went_to_showdown as i64,
-        rec.hero_id,
-        rec.villain_id,
-        rec.hero_net_bb,
-        rec.all_in_ev_bb,
-        rec.aivat_net_bb,
-        now
-    ])
-    .db()?;
+    let inserted = stmts
+        .hand_st
+        .execute(params![
+            rec.hand_id,
+            rec.table_id,
+            rec.deal_id,
+            board_buf.as_str(),
+            rec.pot_bb,
+            rec.rake_bb,
+            final_street.as_ref(),
+            rec.went_to_showdown as i64,
+            rec.hero_id,
+            rec.villain_id,
+            rec.hero_net_bb,
+            rec.all_in_ev_bb,
+            rec.aivat_net_bb,
+            now
+        ])
+        .db()?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+
+    let showdowns: &[Value] = rec.showdowns.as_deref().unwrap_or(&[]);
+    let showdown_ids: Vec<Cow<'_, str>> = if showdowns.is_empty() {
+        Vec::new()
+    } else {
+        showdowns
+            .iter()
+            .filter_map(|sd| sd.get("player_id").filter(|p| truthy(p)).map(text))
+            .collect()
+    };
 
     let mut players: Vec<Participant<'_>> = Vec::with_capacity(10);
     for id in [&rec.hero_id, &rec.villain_id] {
@@ -644,15 +743,6 @@ pub(crate) fn insert_hand(
     }
 
     if !rec.actions.is_empty() {
-        let mut action_st = conn
-            .prepare_cached(
-                "INSERT INTO actions (
-                    hand_id, player_id, street, node_key, action,
-                    bet_frac_pot, effective_spr, decision_time_ms, is_hero
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .db()?;
         for act in &rec.actions {
             let pid = text(required(act, "player_id")?);
             let street = strip_lower(text_or(act, "street", "preflop"));
@@ -678,7 +768,8 @@ pub(crate) fn insert_hand(
                 p.ms_count += 1;
             }
 
-            action_st
+            stmts
+                .action_st
                 .execute(params![
                     rec.hand_id,
                     p.id.as_ref(),
@@ -692,14 +783,23 @@ pub(crate) fn insert_hand(
                 ])
                 .db()?;
             agg.count_action(conn, &p.id, &node_key, action_group, decay)?;
+            if track_deltas {
+                p.deltas.push(RowDelta::Action {
+                    node_key: node_key.into_owned(),
+                    action_group,
+                });
+            }
 
             // Track bet sizing events and showdown censoring.
             if matches!(action_group, "bet" | "raise") && bet_frac_pot > 0.0 {
                 let bucket = sizing_bucket_for_frac(bet_frac_pot);
                 p.bet_buckets |= bucket_index(bucket).map_or(0, |b| 1 << b);
                 let censored =
-                    caused_fold && (!rec.went_to_showdown || !showdown_ids.contains(&p.id));
-                agg.count_bet(conn, &p.id, bucket, censored as i64)?;
+                    (caused_fold && (!rec.went_to_showdown || !showdown_ids.contains(&p.id))) as i64;
+                agg.count_bet(conn, &p.id, bucket, censored)?;
+                if track_deltas {
+                    p.deltas.push(RowDelta::Bet { bucket, censored });
+                }
             }
         }
     }
@@ -719,30 +819,31 @@ pub(crate) fn insert_hand(
             .map(|b| SIZING_BUCKETS[b])
             .unwrap_or(if final_bet_frac > 0.0 { sizing_bucket_for_frac(final_bet_frac) } else { "" });
 
-        conn.prepare_cached(
-            "INSERT INTO player_showdowns (
-                hand_id, player_id, hole_cards, strength_bucket,
-                final_bet_bucket, final_bet_frac, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .db()?
-        .execute(params![
-            rec.hand_id,
-            p.id.as_ref(),
-            hole_cards.as_ref(),
-            strength_bucket,
-            final_bet_bucket,
-            final_bet_frac,
-            now
-        ])
-        .db()?;
+        stmts
+            .showdown_st
+            .execute(params![
+                rec.hand_id,
+                p.id.as_ref(),
+                hole_cards.as_ref(),
+                strength_bucket,
+                final_bet_bucket,
+                final_bet_frac,
+                now
+            ])
+            .db()?;
 
         if let Some(b) = bucket_index(final_bet_bucket) {
             let add_total = (p.bet_buckets & (1 << b) == 0) as i64;
             p.bet_buckets |= 1 << b;
             let score = strength_score(strength_bucket).unwrap_or(0.4);
             agg.count_shown(conn, &p.id, final_bet_bucket, add_total, score)?;
+            if track_deltas {
+                p.deltas.push(RowDelta::Shown {
+                    bucket: final_bet_bucket,
+                    add_total,
+                    score,
+                });
+            }
         }
     }
 
@@ -806,13 +907,15 @@ pub(crate) fn insert_hand(
             lost_big_pot,
             avg_ms: if p.ms_count > 0 { p.ms_sum / p.ms_count as f64 } else { 0.0 },
         };
-        let hands_played = agg.count_hand(conn, &p.id, &delta, now)?;
+        let (hands_played, session) = agg.count_hand(conn, &p.id, &delta, now)?;
         updates.push(CacheUpdate {
             player_id: p.id.into_owned(),
             table_id: rec.table_id.clone(),
             hands_played,
             lost_big_pot,
+            session,
+            deltas: p.deltas,
         });
     }
-    Ok(())
+    Ok(true)
 }

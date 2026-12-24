@@ -10,18 +10,23 @@
 //! kept between chunks. Without reviews, the hands of a chunk are written in one transaction.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use crate::history::parser::{parse_hand_histories, HHSeat, ParsedHand};
-use crate::study::service::{short_id, StudyService};
+use crate::study::service::{short_id, StudyService, STUDY_SEED};
 use crate::study::service_helpers::{
     evaluate_decision, review_record, value_as_f64_or, value_as_i64_or, value_to_string_lossy,
     value_truthy, StudyError,
 };
-use poketext_core::PoketextError;
+use poketext_core::schema::{DecisionResponse, GameState};
+use poketext_core::{Decider, HandRecord, HandStore, PoketextError, TableRecord};
+use poketext_tables::CustomTableManager;
 
 pub const MAX_CHUNK: usize = 50;
 
@@ -201,30 +206,30 @@ fn create_payload(
         seat_payloads.push(Value::Object(item));
     }
 
-    Ok(json!({
-        "session_id": sid,
-        "name": chars_prefix(&format!("HH {}", hand.table_name), 64),
-        "small_blind": hand.small_blind,
-        "big_blind": bb,
-        "ante": hand.ante,
-        "straddle": straddle,
-        "rake_pct": opts.rake_pct,
-        "rake_cap_bb": opts.rake_cap_bb,
-        "deck_mode": "manual",
-        "step_mode": false,
-        "dynamic_ecosystem": false,
-        "advisor_enabled": opts.review_hero_decisions && hero.is_some(),
-        "auto_top_up": false,
-        "button_seat": btn_idx,
-        "hero_seat": hero_idx,
-        "seats": seat_payloads,
-        "external_hand_id": hand.hand_id,
-    }))
+    let mut payload = Map::with_capacity(17);
+    payload.insert("session_id".into(), Value::String(sid.to_string()));
+    payload.insert("name".into(), Value::String(chars_prefix(&format!("HH {}", hand.table_name), 64)));
+    payload.insert("small_blind".into(), json!(hand.small_blind));
+    payload.insert("big_blind".into(), json!(bb));
+    payload.insert("ante".into(), json!(hand.ante));
+    payload.insert("straddle".into(), Value::Bool(straddle));
+    payload.insert("rake_pct".into(), json!(opts.rake_pct));
+    payload.insert("rake_cap_bb".into(), json!(opts.rake_cap_bb));
+    payload.insert("deck_mode".into(), Value::String("manual".into()));
+    payload.insert("step_mode".into(), Value::Bool(false));
+    payload.insert("dynamic_ecosystem".into(), Value::Bool(false));
+    payload.insert("advisor_enabled".into(), Value::Bool(opts.review_hero_decisions && hero.is_some()));
+    payload.insert("auto_top_up".into(), Value::Bool(false));
+    payload.insert("button_seat".into(), Value::from(btn_idx));
+    payload.insert("hero_seat".into(), Value::from(hero_idx));
+    payload.insert("seats".into(), Value::Array(seat_payloads));
+    payload.insert("external_hand_id".into(), Value::String(hand.hand_id.clone()));
+    Ok(Value::Object(payload))
 }
 
 /// Deal the pending flop/turn/river from the history's board (Python `deal_pending`).
 fn deal_pending(
-    svc: &StudyService,
+    manager: &CustomTableManager,
     sid: &str,
     mut s: Value,
     board: &[String],
@@ -236,15 +241,14 @@ fn deal_pending(
         };
         let have = s.get("board").and_then(Value::as_array).map_or(0, Vec::len);
         let need = if target == "flop" { 3 } else { 1 };
-        let cards: Vec<String> = board.iter().skip(have).take(need).cloned().collect();
-        if cards.len() != need {
+        if have + need > board.len() {
             return Err(HandReplayError::new(format!(
                 "faltan cartas del {target} en el historial"
             ))
             .into());
         }
-        s = svc
-            .manager
+        let cards = &board[have..have + need];
+        s = manager
             .set_cards(sid, &json!({"target": target, "cards": cards}))
             .map_err(sim_fail)?;
     }
@@ -256,8 +260,9 @@ fn is_true(v: Option<&Value>) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn replay_inner(
-    svc: &StudyService,
+fn replay_on_manager(
+    manager: &CustomTableManager,
+    review_svc: Option<&StudyService>,
     hand: &ParsedHand,
     opts: &ImportOptions,
     sid: &str,
@@ -270,15 +275,15 @@ fn replay_inner(
     let hero_seat = payload["hero_seat"].as_u64().unwrap_or(0) as usize;
     let hero_idx: Option<usize> =
         (payload["seats"][hero_seat]["controller"].as_str() == Some("human")).then_some(hero_seat);
-    let board: Vec<String> = hand.board.clone();
+    let board = &hand.board;
     let review = opts.review_hero_decisions;
 
-    let _guard = svc.lock.lock();
-    let mut sess = svc.manager.create_table(&payload).map_err(sim_fail)?;
+    let _guard = review_svc.map(|s| s.lock.lock());
+    let mut sess = manager.create_table(&payload).map_err(sim_fail)?;
 
     let mut decision_no = 0_u32;
     for a in &hand.actions {
-        sess = deal_pending(svc, sid, sess, &board)?;
+        sess = deal_pending(manager, sid, sess, board)?;
         if is_true(sess.get("finished")) {
             return Err(HandReplayError::new(format!(
                 "la mano terminó antes de la acción de {} ({})",
@@ -299,42 +304,41 @@ fn replay_inner(
         }
         let actor = sess.get("actor_seat").and_then(Value::as_i64);
         if review && hero_idx == Some(idx) && actor == Some(idx as i64) {
-            decision_no += 1;
-            let reference = format!("{}#{decision_no}", hand.hand_id);
-            let db = svc.require_db().map_err(Fail::Fatal)?;
-            if !db.study_review_exists("hand_history", &reference).map_err(|e| Fail::Fatal(e.into()))? {
-                let amount_bb = if a.amount_to != 0.0 { json!(a.amount_to / bb) } else { Value::Null };
-                let action = if a.all_in && (a.action == "bet" || a.action == "raise") {
-                    "all_in"
-                } else {
-                    a.action.as_str()
-                };
-                let hero_action = json!({"action": action, "amount_bb": amount_bb});
-                match evaluate_decision(&sess, &hero_action) {
-                    Ok((spot, advisor, comparison)) => {
-                        let record = review_record(
-                            "hand_history",
-                            &reference,
-                            &spot,
-                            &advisor,
-                            &comparison,
-                            &hero_action,
-                            "",
-                        );
-                        db.record_study_review(&record).map_err(|e| Fail::Fatal(e.into()))?;
-                        let n = result.get("reviews").and_then(Value::as_i64).unwrap_or(0);
-                        result.insert("reviews".into(), json!(n + 1));
-                    }
-                    Err(exc) => {
-                        push_warning(result, format!("decisión {decision_no}: {exc}"));
+            if let Some(svc) = review_svc {
+                decision_no += 1;
+                let reference = format!("{}#{decision_no}", hand.hand_id);
+                let db = svc.require_db().map_err(Fail::Fatal)?;
+                if !db.study_review_exists("hand_history", &reference).map_err(|e| Fail::Fatal(e.into()))? {
+                    let amount_bb = if a.amount_to != 0.0 { json!(a.amount_to / bb) } else { Value::Null };
+                    let action = if a.all_in && (a.action == "bet" || a.action == "raise") {
+                        "all_in"
+                    } else {
+                        a.action.as_str()
+                    };
+                    let hero_action = json!({"action": action, "amount_bb": amount_bb});
+                    match evaluate_decision(&sess, &hero_action) {
+                        Ok((spot, advisor, comparison)) => {
+                            let record = review_record(
+                                "hand_history",
+                                &reference,
+                                &spot,
+                                &advisor,
+                                &comparison,
+                                &hero_action,
+                                "",
+                            );
+                            db.record_study_review(&record).map_err(|e| Fail::Fatal(e.into()))?;
+                            let n = result.get("reviews").and_then(Value::as_i64).unwrap_or(0);
+                            result.insert("reviews".into(), json!(n + 1));
+                        }
+                        Err(exc) => {
+                            push_warning(result, format!("decisión {decision_no}: {exc}"));
+                        }
                     }
                 }
             }
         }
-        sess = match svc
-            .manager
-            .apply_action(sid, &a.action, a.amount_to, None, Some(0.0), Some(idx as i64))
-        {
+        sess = match manager.apply_action(sid, &a.action, a.amount_to, None, Some(0.0), Some(idx as i64)) {
             Ok(s) => s,
             Err(PoketextError::Other(e)) => {
                 return Err(Fail::Fatal(StudyError::from(PoketextError::Other(e))));
@@ -353,7 +357,7 @@ fn replay_inner(
         if is_true(sess.get("finished")) {
             break;
         }
-        sess = deal_pending(svc, sid, sess, &board)?;
+        sess = deal_pending(manager, sid, sess, board)?;
         if is_true(sess.get("finished")) {
             break;
         }
@@ -373,9 +377,11 @@ fn replay_inner(
                     }
                 }
             }
-            let seats_json = sess.get("seats").and_then(Value::as_array).cloned().unwrap_or_default();
-            let unknown = seats_json
-                .iter()
+            let unknown = sess
+                .get("seats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
                 .filter(|s| is_true(s.get("in_hand")))
                 .any(|s| {
                     let key = value_as_i64_or(s.get("seat"), -1).to_string();
@@ -399,8 +405,7 @@ fn replay_inner(
                     );
                 }
             }
-            sess = svc
-                .manager
+            sess = manager
                 .resolve_showdown(sid, &Value::Object(body))
                 .map_err(sim_fail)?;
         } else if sess.get("actor_seat").is_some_and(|v| !v.is_null()) {
@@ -430,26 +435,200 @@ fn push_warning(result: &mut Map<String, Value>, msg: String) {
     }
 }
 
+fn init_hand_result(hand: &ParsedHand) -> Map<String, Value> {
+    let mut result = Map::with_capacity(6);
+    result.insert("hand_id".into(), Value::String(hand.hand_id.clone()));
+    result.insert("status".into(), Value::String("failed".into()));
+    result.insert("reviews".into(), Value::from(0));
+    result.insert("warnings".into(), json!(hand.warnings));
+    result
+}
+
+fn duplicate_result(hand_id: &str) -> Value {
+    let mut m = Map::with_capacity(4);
+    m.insert("hand_id".into(), Value::String(hand_id.to_string()));
+    m.insert("status".into(), Value::String("duplicate".into()));
+    m.insert("reviews".into(), Value::from(0));
+    m.insert("warnings".into(), Value::Array(Vec::new()));
+    Value::Object(m)
+}
+
 /// Replay one parsed hand; returns the per-hand result dict. Per-hand problems are reported in
 /// `status: "failed"` + `error`; `Err` only for fatal database failures.
 pub fn replay_hand(svc: &StudyService, hand: &ParsedHand, opts: &ImportOptions) -> Result<Value, StudyError> {
     let sid = format!("hh_{}", short_id());
-    let mut result = Map::new();
-    result.insert("hand_id".into(), json!(hand.hand_id));
-    result.insert("status".into(), json!("failed"));
-    result.insert("reviews".into(), json!(0));
-    result.insert("warnings".into(), json!(hand.warnings));
+    let mut result = init_hand_result(hand);
 
-    let outcome = replay_inner(svc, hand, opts, &sid, &mut result);
+    let outcome = replay_on_manager(&svc.manager, Some(svc), hand, opts, &sid, &mut result);
     svc.manager.remove_session(&sid);
     match outcome {
         Ok(()) => {}
         Err(Fail::Hand(e)) => {
-            result.insert("error".into(), json!(e.to_string()));
+            result.insert("error".into(), Value::String(e.to_string()));
         }
         Err(Fail::Fatal(e)) => return Err(e),
     }
     Ok(Value::Object(result))
+}
+
+/// Zero-cost decider for detached worker `CustomTableManager`s during bulk non-review imports.
+/// All seats are `"human"`/`"manual"` with `advisor_enabled: false`, so `decide` is never called.
+struct NoopDecider;
+
+impl Decider for NoopDecider {
+    fn decide(&self, _state: &GameState) -> poketext_core::Result<DecisionResponse> {
+        Err(PoketextError::invalid(
+            "NoopDecider should not be called during manual hand-history replay",
+        ))
+    }
+}
+
+/// Per-worker record collector (uncontended: owned by a single rayon thread).
+#[derive(Default)]
+struct LocalCapture(Mutex<(Vec<TableRecord>, Vec<HandRecord>)>);
+
+impl HandStore for LocalCapture {
+    fn upsert_table(&self, rec: &TableRecord) -> poketext_core::Result<()> {
+        self.0.lock().0.push(rec.clone());
+        Ok(())
+    }
+
+    fn record_hand(&self, rec: &HandRecord) -> poketext_core::Result<()> {
+        self.0.lock().1.push(rec.clone());
+        Ok(())
+    }
+}
+
+fn new_replay_worker() -> (Arc<LocalCapture>, CustomTableManager) {
+    let cap = Arc::new(LocalCapture::default());
+    let mgr = CustomTableManager::new(
+        Arc::new(NoopDecider),
+        None,
+        None,
+        Some(cap.clone()),
+        STUDY_SEED,
+    );
+    (cap, mgr)
+}
+
+struct DetachedReplay {
+    result: Value,
+    tables: Vec<TableRecord>,
+    hands: Vec<HandRecord>,
+}
+
+fn replay_hand_detached(
+    mgr: &CustomTableManager,
+    cap: &LocalCapture,
+    hand: &ParsedHand,
+    opts: &ImportOptions,
+) -> Result<DetachedReplay, StudyError> {
+    let sid = format!("hh_{}", short_id());
+    let mut result = init_hand_result(hand);
+    let outcome = replay_on_manager(mgr, None, hand, opts, &sid, &mut result);
+    mgr.remove_session(&sid);
+    let (tables, hands) = std::mem::take(&mut *cap.0.lock());
+    match outcome {
+        Ok(()) => {}
+        Err(Fail::Hand(e)) => {
+            result.insert("error".into(), Value::String(e.to_string()));
+        }
+        Err(Fail::Fatal(e)) => return Err(e),
+    }
+    Ok(DetachedReplay { result: Value::Object(result), tables, hands })
+}
+
+/// Replay a chunk of hands in parallel across CPU cores (`review_hero_decisions == false`),
+/// preserving exact deterministic hand order, duplicate semantics, error messages, and DB rows.
+fn import_chunk_parallel(
+    db: &poketext_storage::db::PoketextDb,
+    chunk: &[ParsedHand],
+    opts: &ImportOptions,
+) -> Result<Vec<Value>, StudyError> {
+    let ids: Vec<&str> = chunk.iter().map(|h| h.hand_id.as_str()).collect();
+    let in_db = db.existing_hands_mask(&ids)?;
+
+    let mut results: Vec<Option<Value>> = vec![None; chunk.len()];
+    let mut per_slot: Vec<(Vec<TableRecord>, Vec<HandRecord>)> =
+        (0..chunk.len()).map(|_| (Vec::new(), Vec::new())).collect();
+    let mut seen_in_chunk: HashSet<&str> = HashSet::with_capacity(chunk.len());
+    let mut first_pass: Vec<usize> = Vec::with_capacity(chunk.len());
+    let mut intra_dups: Vec<usize> = Vec::new();
+
+    for (i, hand) in chunk.iter().enumerate() {
+        if in_db[i] {
+            results[i] = Some(duplicate_result(&hand.hand_id));
+        } else if seen_in_chunk.insert(hand.hand_id.as_str()) {
+            first_pass.push(i);
+        } else {
+            intra_dups.push(i);
+        }
+    }
+
+    let outcomes: Vec<Result<(usize, DetachedReplay), StudyError>> = if first_pass.len() >= 2 {
+        first_pass
+            .par_iter()
+            .map_init(new_replay_worker, |(cap, mgr), &idx| {
+                Ok((idx, replay_hand_detached(mgr, cap, &chunk[idx], opts)?))
+            })
+            .collect()
+    } else if let Some(&idx) = first_pass.first() {
+        let (cap, mgr) = new_replay_worker();
+        vec![Ok((idx, replay_hand_detached(&mgr, &cap, &chunk[idx], opts)?))]
+    } else {
+        Vec::new()
+    };
+
+    let mut succeeded: HashSet<&str> = HashSet::with_capacity(first_pass.len());
+    for outcome in outcomes {
+        let (idx, rep) = outcome?;
+        if rep.result.get("status").and_then(Value::as_str) == Some("imported") {
+            succeeded.insert(chunk[idx].hand_id.as_str());
+        }
+        results[idx] = Some(rep.result);
+        per_slot[idx] = (rep.tables, rep.hands);
+    }
+
+    // Handle any duplicate hand_id within the same chunk: skip if an earlier copy succeeded,
+    // otherwise replay (matching sequential hand-by-hand semantics if an earlier copy failed).
+    if !intra_dups.is_empty() {
+        let mut fallback_worker: Option<(Arc<LocalCapture>, CustomTableManager)> = None;
+        for idx in intra_dups {
+            let hand = &chunk[idx];
+            if succeeded.contains(hand.hand_id.as_str()) {
+                results[idx] = Some(duplicate_result(&hand.hand_id));
+            } else {
+                let (cap, mgr) = fallback_worker.get_or_insert_with(new_replay_worker);
+                let rep = replay_hand_detached(mgr, cap, hand, opts)?;
+                if rep.result.get("status").and_then(Value::as_str) == Some("imported") {
+                    succeeded.insert(hand.hand_id.as_str());
+                }
+                results[idx] = Some(rep.result);
+                per_slot[idx] = (rep.tables, rep.hands);
+            }
+        }
+    }
+
+    let total_tables: usize = per_slot.iter().map(|(t, _)| t.len()).sum();
+    let total_hands: usize = per_slot.iter().map(|(_, h)| h.len()).sum();
+    if total_tables > 0 || total_hands > 0 {
+        let mut all_tables = Vec::with_capacity(total_tables);
+        let mut all_hands = Vec::with_capacity(total_hands);
+        for (tables, hands) in per_slot {
+            all_tables.extend(tables);
+            all_hands.extend(hands);
+        }
+        if db.record_tables_and_hands(&all_tables, &all_hands).is_err() {
+            for t in &all_tables {
+                db.upsert_table(t)?;
+            }
+            for h in &all_hands {
+                db.record_hand(h)?;
+            }
+        }
+    }
+
+    Ok(results.into_iter().map(Option::unwrap).collect())
 }
 
 /// A parsed export together with the text it came from.
@@ -515,19 +694,20 @@ pub fn import_hand_histories(svc: &StudyService, payload: &Value) -> Result<Valu
     let chunk = &hands[start..end];
 
     // Reviews ask the RTA, which may look up opponents in the database: every hand has to be
-    // there before the next one is reviewed, so only plain imports are batched.
-    let batch = svc.import_store.as_ref().filter(|_| !opts.review_hero_decisions).map(|s| s.begin_batch());
-    let mut results: Vec<Value> = Vec::with_capacity(chunk.len());
-    for hand in chunk {
-        if batch.as_ref().is_some_and(|b| b.contains_hand(&hand.hand_id)) || db.hand_exists(&hand.hand_id)? {
-            results.push(json!({"hand_id": hand.hand_id, "status": "duplicate", "reviews": 0, "warnings": []}));
-            continue;
+    // there before the next one is reviewed, so only plain imports run in parallel and batch.
+    let results = if !opts.review_hero_decisions && svc.parallel_import {
+        import_chunk_parallel(db, chunk, &opts)?
+    } else {
+        let mut results: Vec<Value> = Vec::with_capacity(chunk.len());
+        for hand in chunk {
+            if db.hand_exists(&hand.hand_id)? {
+                results.push(duplicate_result(&hand.hand_id));
+                continue;
+            }
+            results.push(replay_hand(svc, hand, &opts)?);
         }
-        results.push(replay_hand(svc, hand, &opts)?);
-    }
-    if let Some(batch) = batch {
-        batch.commit()?;
-    }
+        results
+    };
 
     let next_offset = offset.saturating_add(chunk.len());
     if next_offset >= hands.len() {
@@ -537,17 +717,29 @@ pub fn import_hand_histories(svc: &StudyService, payload: &Value) -> Result<Valu
     let count = |status: &str| results.iter().filter(|r| r["status"] == status).count();
     let reviews_created: i64 = results.iter().map(|r| r["reviews"].as_i64().unwrap_or(0)).sum();
 
-    Ok(json!({
-        "total_hands": hands.len(),
-        "offset": offset,
-        "next_offset": if next_offset < hands.len() { json!(next_offset) } else { Value::Null },
-        "parse_errors": if offset == 0 { Value::Array(export.errors.clone()) } else { json!([]) },
-        "heroes": export.heroes,
-        "sites": export.sites,
-        "imported": count("imported"),
-        "duplicates": count("duplicate"),
-        "failed": count("failed"),
-        "reviews_created": reviews_created,
-        "results": results,
-    }))
+    let mut out = Map::with_capacity(11);
+    out.insert("total_hands".into(), Value::from(hands.len()));
+    out.insert("offset".into(), Value::from(offset));
+    out.insert(
+        "next_offset".into(),
+        if next_offset < hands.len() { Value::from(next_offset) } else { Value::Null },
+    );
+    out.insert(
+        "parse_errors".into(),
+        if offset == 0 { Value::Array(export.errors.clone()) } else { Value::Array(Vec::new()) },
+    );
+    out.insert(
+        "heroes".into(),
+        Value::Array(export.heroes.iter().cloned().map(Value::String).collect()),
+    );
+    out.insert(
+        "sites".into(),
+        Value::Array(export.sites.iter().cloned().map(Value::String).collect()),
+    );
+    out.insert("imported".into(), Value::from(count("imported")));
+    out.insert("duplicates".into(), Value::from(count("duplicate")));
+    out.insert("failed".into(), Value::from(count("failed")));
+    out.insert("reviews_created".into(), Value::from(reviews_created));
+    out.insert("results".into(), Value::Array(results));
+    Ok(Value::Object(out))
 }

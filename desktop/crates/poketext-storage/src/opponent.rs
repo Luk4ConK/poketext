@@ -22,7 +22,7 @@ use poketext_core::{OpponentModel, PoketextError, Result};
 use serde_json::{json, Map, Value};
 
 use crate::db::{
-    py_round, NodeCount, PlayerModelData, PlayerRows, PoketextDb, SessionRow, SizingEvent, TableMeta,
+    py_round, NodeCount, PlayerModelData, PoketextDb, SessionRow, SizingEvent, TableMeta,
     CANONICAL_NODES, SIZING_BUCKETS,
 };
 
@@ -45,6 +45,16 @@ pub enum TableFormat {
 impl TableFormat {
     /// Infer [`TableFormat`] from a `tables.game_type` string (safe default: [`TableFormat::SixMax`]).
     pub fn from_game_type(game_type: &str) -> Self {
+        match game_type {
+            "" | "nlhe_6max" | "6max" | "6-max" | "6_max" => return TableFormat::SixMax,
+            "nlhe_hu" | "hu" | "2max" | "2-max" | "2_max" | "heads_up" => {
+                return TableFormat::HeadsUp;
+            }
+            "nlhe_9max" | "nlhe_fr" | "fr" | "9max" | "9-max" | "full_ring" => {
+                return TableFormat::FullRing;
+            }
+            _ => {}
+        }
         let t = game_type.trim().to_ascii_lowercase();
         if t.is_empty() {
             return TableFormat::SixMax;
@@ -107,23 +117,7 @@ pub const NODE_ACTIONS: [(&str, &[&str]); 9] = [
     ("river_vs_bet", &["fold", "call", "raise"]),
 ];
 
-const POSTFLOP_NODES: [&str; 6] = [
-    "flop_cbet",
-    "flop_vs_cbet",
-    "turn_barrel",
-    "turn_vs_bet",
-    "river_bet",
-    "river_vs_bet",
-];
-
-const FACING_BET_NODES: [&str; 6] = [
-    "preflop_rfi",
-    "preflop_vs_open",
-    "preflop_vs_3bet",
-    "flop_vs_cbet",
-    "turn_vs_bet",
-    "river_vs_bet",
-];
+const POSTFLOP_INDICES: [usize; 6] = [3, 4, 5, 6, 7, 8];
 
 pub const ARCHETYPE_NAMES: [&str; 6] =
     ["GTO_Reg", "TAG", "LAG", "Nit", "Loose_Passive", "Maniac"];
@@ -748,10 +742,6 @@ impl Dist {
         self.0.iter().find(|(a, _)| *a == action).map(|(_, v)| *v)
     }
 
-    fn slot(&mut self, action: &str) -> Option<&mut f64> {
-        self.0.iter_mut().find(|(a, _)| *a == action).map(|(_, v)| v)
-    }
-
     pub fn sum(&self) -> f64 {
         self.0.iter().map(|(_, v)| *v).sum()
     }
@@ -808,20 +798,20 @@ pub struct NodePosterior {
 
 impl NodePosterior {
     pub fn to_value(&self) -> Value {
-        json!({
-            "node_key": self.node_key,
-            "prior": self.prior.to_value(6),
-            "posterior": self.posterior.to_value(6),
-            "cumulative": self.cumulative.to_value(6),
-            "ewma": self.ewma.to_value(6),
-            "gto_reference": self.gto_reference.to_value(6),
-            "n_total": json_f64(py_round(self.n_total, 4)),
-            "n_ewma": json_f64(py_round(self.n_ewma, 4)),
-            "ci95_radius": json_f64(py_round(self.ci95_radius, 6)),
-            "kl_divergence": json_f64(py_round(self.kl_divergence, 6)),
-            "tv_distance": json_f64(py_round(self.tv_distance, 6)),
-            "drift_score": json_f64(py_round(self.drift_score, 6)),
-        })
+        let mut m = Map::with_capacity(12);
+        m.insert("node_key".into(), Value::String(self.node_key.to_string()));
+        m.insert("prior".into(), self.prior.to_value(6));
+        m.insert("posterior".into(), self.posterior.to_value(6));
+        m.insert("cumulative".into(), self.cumulative.to_value(6));
+        m.insert("ewma".into(), self.ewma.to_value(6));
+        m.insert("gto_reference".into(), self.gto_reference.to_value(6));
+        m.insert("n_total".into(), json_f64(py_round(self.n_total, 4)));
+        m.insert("n_ewma".into(), json_f64(py_round(self.n_ewma, 4)));
+        m.insert("ci95_radius".into(), json_f64(py_round(self.ci95_radius, 6)));
+        m.insert("kl_divergence".into(), json_f64(py_round(self.kl_divergence, 6)));
+        m.insert("tv_distance".into(), json_f64(py_round(self.tv_distance, 6)));
+        m.insert("drift_score".into(), json_f64(py_round(self.drift_score, 6)));
+        Value::Object(m)
     }
 }
 
@@ -844,16 +834,19 @@ impl SizingTellSummary {
             None => Value::Null,
             Some(v) => json_f64(py_round(v, 6)),
         };
-        json!({
-            "sizing_bucket": self.sizing_bucket,
-            "total_bets": self.total_bets,
-            "shown_count": self.shown_count,
-            "censored_count": self.censored_count,
-            "censoring_rate": json_f64(py_round(self.censoring_rate, 6)),
-            "avg_shown_strength": opt(self.avg_shown_strength),
-            "censoring_adjusted_strength": opt(self.censoring_adjusted_strength),
-            "tell_flag": self.tell_flag,
-        })
+        let mut m = Map::with_capacity(8);
+        m.insert("sizing_bucket".into(), Value::String(self.sizing_bucket.clone()));
+        m.insert("total_bets".into(), Value::from(self.total_bets));
+        m.insert("shown_count".into(), Value::from(self.shown_count));
+        m.insert("censored_count".into(), Value::from(self.censored_count));
+        m.insert("censoring_rate".into(), json_f64(py_round(self.censoring_rate, 6)));
+        m.insert("avg_shown_strength".into(), opt(self.avg_shown_strength));
+        m.insert("censoring_adjusted_strength".into(), opt(self.censoring_adjusted_strength));
+        m.insert(
+            "tell_flag".into(),
+            self.tell_flag.map_or(Value::Null, |s| Value::String(s.to_string())),
+        );
+        Value::Object(m)
     }
 }
 
@@ -873,17 +866,20 @@ pub struct RnrGuidance {
 
 impl RnrGuidance {
     pub fn to_value(&self) -> Value {
-        json!({
-            "player_id": self.player_id,
-            "node_key": self.node_key,
-            "rnr_p": json_f64(py_round(self.rnr_p, 6)),
-            "villain_posterior": self.villain_posterior.to_value(6),
-            "gto_reference": self.gto_reference.to_value(6),
-            "dominant_archetype": self.dominant_archetype,
-            "confidence_gap": json_f64(py_round(self.confidence_gap, 6)),
-            "drift_alert": self.drift_alert,
-            "reason": self.reason,
-        })
+        let mut m = Map::with_capacity(9);
+        m.insert("player_id".into(), Value::String(self.player_id.clone()));
+        m.insert("node_key".into(), Value::String(self.node_key.clone()));
+        m.insert("rnr_p".into(), json_f64(py_round(self.rnr_p, 6)));
+        m.insert("villain_posterior".into(), self.villain_posterior.to_value(6));
+        m.insert("gto_reference".into(), self.gto_reference.to_value(6));
+        m.insert("dominant_archetype".into(), Value::String(self.dominant_archetype.to_string()));
+        m.insert("confidence_gap".into(), json_f64(py_round(self.confidence_gap, 6)));
+        m.insert(
+            "drift_alert".into(),
+            self.drift_alert.map_or(Value::Null, |s| Value::String(s.to_string())),
+        );
+        m.insert("reason".into(), Value::String(self.reason.clone()));
+        Value::Object(m)
     }
 }
 
@@ -929,40 +925,42 @@ impl OpponentProfile {
         for s in &self.sizing_tells {
             tells.insert(s.sizing_bucket.clone(), s.to_value());
         }
-        json!({
-            "player_id": self.player_id,
-            "hands_played": self.hands_played,
-            "archetype_probs": self.archetype_probs.to_value(6),
-            "dominant_archetype": self.dominant_archetype,
-            "archetype_confidence": json_f64(py_round(self.archetype_confidence, 6)),
-            "node_posteriors": Value::Object(nodes),
-            "hud_stats": self.hud_stats.to_value(6),
-            "sizing_tells": Value::Object(tells),
-            "drift_alert": self.drift_alert,
-            "max_drift_score": json_f64(py_round(self.max_drift_score, 6)),
-            "session_net_bb": json_f64(py_round(self.session_net_bb, 4)),
-            "recent_net_bb_ewma": json_f64(py_round(self.recent_net_bb_ewma, 4)),
-            "big_pots_lost": self.big_pots_lost,
-            "avg_decision_ms": json_f64(py_round(self.avg_decision_ms, 3)),
-            "table_format": self.table_format.as_str(),
-        })
+        let mut m = Map::with_capacity(15);
+        m.insert("player_id".into(), Value::String(self.player_id.clone()));
+        m.insert("hands_played".into(), Value::from(self.hands_played));
+        m.insert("archetype_probs".into(), self.archetype_probs.to_value(6));
+        m.insert("dominant_archetype".into(), Value::String(self.dominant_archetype.to_string()));
+        m.insert("archetype_confidence".into(), json_f64(py_round(self.archetype_confidence, 6)));
+        m.insert("node_posteriors".into(), Value::Object(nodes));
+        m.insert("hud_stats".into(), self.hud_stats.to_value(6));
+        m.insert("sizing_tells".into(), Value::Object(tells));
+        m.insert(
+            "drift_alert".into(),
+            self.drift_alert.map_or(Value::Null, |s| Value::String(s.to_string())),
+        );
+        m.insert("max_drift_score".into(), json_f64(py_round(self.max_drift_score, 6)));
+        m.insert("session_net_bb".into(), json_f64(py_round(self.session_net_bb, 4)));
+        m.insert("recent_net_bb_ewma".into(), json_f64(py_round(self.recent_net_bb_ewma, 4)));
+        m.insert("big_pots_lost".into(), Value::from(self.big_pots_lost));
+        m.insert("avg_decision_ms".into(), json_f64(py_round(self.avg_decision_ms, 3)));
+        m.insert("table_format".into(), Value::String(self.table_format.as_str().to_string()));
+        Value::Object(m)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Math helpers
+// Math helpers (stack-allocated over [f64; 3] action vectors)
 // ---------------------------------------------------------------------------
 
-fn kl_divergence(p: &Dist, q: &Dist, actions: &[&'static str]) -> f64 {
+fn kl_divergence_arr(p: &[f64; 3], q: &[f64; 3], n: usize) -> f64 {
     let eps: f64 = 1e-12;
-    let mut p_arr = [0.0f64; 4];
-    let mut q_arr = [0.0f64; 4];
-    let n = actions.len();
+    let mut p_arr = [0.0f64; 3];
+    let mut q_arr = [0.0f64; 3];
     let mut ps = 0.0;
     let mut qs = 0.0;
-    for (i, a) in actions.iter().enumerate() {
-        p_arr[i] = eps.max(p.get(a));
-        q_arr[i] = eps.max(q.get(a));
+    for i in 0..n {
+        p_arr[i] = eps.max(p[i]);
+        q_arr[i] = eps.max(q[i]);
         ps += p_arr[i];
         qs += q_arr[i];
     }
@@ -975,17 +973,21 @@ fn kl_divergence(p: &Dist, q: &Dist, actions: &[&'static str]) -> f64 {
     kl.max(0.0)
 }
 
-fn l1_distance(p: &Dist, q: &Dist, actions: &[&'static str]) -> f64 {
-    actions.iter().map(|a| (p.get(a) - q.get(a)).abs()).sum()
+fn l1_distance_arr(p: &[f64; 3], q: &[f64; 3], n: usize) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..n {
+        sum += (p[i] - q[i]).abs();
+    }
+    sum
 }
 
-fn tv_distance(p: &Dist, q: &Dist, actions: &[&'static str]) -> f64 {
-    0.5 * l1_distance(p, q, actions)
+fn tv_distance_arr(p: &[f64; 3], q: &[f64; 3], n: usize) -> f64 {
+    0.5 * l1_distance_arr(p, q, n)
 }
 
 /// Anytime-valid Wilson score confidence radius (iterated-log inflated z, exact center shift),
 /// clipped by an anytime-valid Hoeffding bound so the radius stays in [0, 1].
-fn anytime_wilson_radius(posterior: &Dist, actions: &[&'static str], n_eff: f64) -> f64 {
+fn anytime_wilson_radius_arr(posterior: &[f64; 3], n: usize, n_eff: f64) -> f64 {
     if n_eff <= 0.0 {
         return 1.0;
     }
@@ -995,8 +997,8 @@ fn anytime_wilson_radius(posterior: &Dist, actions: &[&'static str], n_eff: f64)
     let denom = 1.0 + z2 / n_eff;
 
     let mut worst = 0.0f64;
-    for a in actions {
-        let p = posterior.get(a).clamp(0.0, 1.0);
+    for &raw_p in posterior.iter().take(n) {
+        let p = raw_p.clamp(0.0, 1.0);
         let center = (p + z2 / (2.0 * n_eff)) / denom;
         let half_width =
             (z * ((p * (1.0 - p)) / n_eff + z2 / (4.0 * n_eff * n_eff)).sqrt()) / denom;
@@ -1013,17 +1015,10 @@ fn anytime_wilson_radius(posterior: &Dist, actions: &[&'static str], n_eff: f64)
 
 /// Exact sum of squared EWMA weights S2 = sum_{k=0}^{n-1} lambda^{2k} from n_ewma = sum lambda^k,
 /// plus the variance-stabilized Hellinger chi-squared EWMA-vs-cumulative drift statistic.
-///
-/// Derivation:
-///   n_ewma = (1 - lambda^n) / (1 - lambda)  =>  lambda^n = 1 - (1 - lambda) * n_ewma
-///   S2 = (1 - lambda^{2n}) / (1 - lambda^2) = n_ewma * (2 - (1 - lambda) * n_ewma) / (1 + lambda)
-///   n_kish_ewma = n_ewma^2 / S2
-///   Var(p_ewma_a - p_cum_a) = p_a (1 - p_a) * (1 / n_kish_ewma - 1 / n_total)
-///   4 * sum_a (sqrt(p_ewma_a) - sqrt(p_cum_a))^2 / v_diff  ~  chi^2_{K-1} under stationarity.
-fn ewma_s2_and_drift_chi2(
-    ewma_dist: &Dist,
-    cumulative: &Dist,
-    actions: &[&'static str],
+fn ewma_s2_and_drift_chi2_arr(
+    ewma_dist: &[f64; 3],
+    cumulative: &[f64; 3],
+    n: usize,
     n_total: f64,
     n_ewma: f64,
     lambda: f64,
@@ -1039,13 +1034,11 @@ fn ewma_s2_and_drift_chi2(
     if v_diff <= 1e-9 {
         return (s2, 0.0);
     }
-    let h2: f64 = actions
-        .iter()
-        .map(|a| {
-            let d = ewma_dist.get(a).max(0.0).sqrt() - cumulative.get(a).max(0.0).sqrt();
-            d * d
-        })
-        .sum();
+    let mut h2 = 0.0;
+    for i in 0..n {
+        let d = ewma_dist[i].max(0.0).sqrt() - cumulative[i].max(0.0).sqrt();
+        h2 += d * d;
+    }
     (s2, 4.0 * h2 / v_diff)
 }
 
@@ -1070,7 +1063,46 @@ fn lgamma(x: f64) -> f64 {
     libm::lgamma(x)
 }
 
-type NodeCounts = (Dist, Dist);
+const DEFAULT_ARCHETYPE_CONCENTRATION: f64 = 60.0;
+
+fn ln_archetype_priors() -> &'static [f64; 6] {
+    static CACHE: OnceLock<[f64; 6]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::array::from_fn(|i| (1e-12f64.max(ARCHETYPE_PRIORS[i].1)).ln())
+    })
+}
+
+fn precompute_lgamma(table: &ArchetypeProbs) -> ArchetypeProbs {
+    let mut out = [[[0.0; 3]; 9]; 6];
+    for k in 0..6 {
+        for i in 0..9 {
+            let n = NODE_ACTIONS[i].1.len();
+            for j in 0..n {
+                out[k][i][j] = lgamma(1e-6f64.max(DEFAULT_ARCHETYPE_CONCENTRATION * table[k][i][j]));
+            }
+        }
+    }
+    out
+}
+
+fn zero_rake_lgamma(format: TableFormat) -> &'static ArchetypeProbs {
+    static HU: OnceLock<ArchetypeProbs> = OnceLock::new();
+    static SIX: OnceLock<ArchetypeProbs> = OnceLock::new();
+    static FR: OnceLock<ArchetypeProbs> = OnceLock::new();
+    match format {
+        TableFormat::HeadsUp => HU.get_or_init(|| precompute_lgamma(&ZERO_RAKE_HU)),
+        TableFormat::SixMax => SIX.get_or_init(|| precompute_lgamma(&ZERO_RAKE_6MAX)),
+        TableFormat::FullRing => FR.get_or_init(|| precompute_lgamma(&ZERO_RAKE_FULL_RING)),
+    }
+}
+
+fn dist_from_arr(actions: &[&'static str], vals: &[f64; 3]) -> Dist {
+    let mut v = Vec::with_capacity(actions.len());
+    for (j, &a) in actions.iter().enumerate() {
+        v.push((a, vals[j]));
+    }
+    Dist(v)
+}
 
 fn node_index(node_key: &str) -> Option<usize> {
     CANONICAL_NODES.iter().position(|k| *k == node_key)
@@ -1083,18 +1115,12 @@ fn node_index(node_key: &str) -> Option<usize> {
 /// Reference KL budget corresponding to full `p_max` RNR exploitation.
 const DEFAULT_KL_BUDGET: f64 = 0.25;
 
-/// Everything a computed profile depends on (`f64`s by bit pattern, rows by identity).
-#[derive(Clone)]
+/// Everything a computed profile depends on (`f64`s by bit pattern, rows by monotonic version).
+#[derive(Clone, PartialEq, Eq)]
 struct ProfileKey {
-    rows: Arc<PlayerRows>,
+    rows_version: u64,
     format: TableFormat,
     floats: [u64; 5],
-}
-
-impl PartialEq for ProfileKey {
-    fn eq(&self, o: &Self) -> bool {
-        Arc::ptr_eq(&self.rows, &o.rows) && self.format == o.format && self.floats == o.floats
-    }
 }
 
 /// A computed profile and, once somebody asked for it, its JSON form.
@@ -1205,40 +1231,33 @@ impl OpponentModeler {
         }
     }
 
-    fn extract_node_counts_from(
+    fn extract_all_node_counts(
         node_stats: &[(String, Vec<(String, NodeCount)>)],
-        node_key: &str,
-    ) -> NodeCounts {
-        let actions = node_actions(node_key).unwrap_or(&[]);
-        let mut totals = Dist::zeros(actions);
-        let mut ewmas = Dist::zeros(actions);
-        let has = |d: &Dist, a: &str| d.try_get(a).is_some();
-
-        let entries = node_stats
-            .iter()
-            .find(|(k, _)| k == node_key)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[]);
-
-        for (ag, vals) in entries {
-            let mut target: &str = ag.as_str();
-            if !has(&totals, target) {
-                // Gracefully map bet <-> raise if caller logged aggressive synonym.
-                if target == "bet" && has(&totals, "raise") {
-                    target = "raise";
-                } else if target == "raise" && has(&totals, "bet") {
-                    target = "bet";
-                } else if target == "check" && has(&totals, "call") {
-                    target = "call";
+    ) -> ([[f64; 3]; 9], [[f64; 3]; 9]) {
+        let mut totals = [[0.0f64; 3]; 9];
+        let mut ewmas = [[0.0f64; 3]; 9];
+        for (nk, entries) in node_stats {
+            let Some(ni) = node_index(nk) else { continue };
+            let is_two_action = NODE_ACTIONS[ni].1.len() == 2;
+            for (ag, vals) in entries {
+                let slot = if is_two_action {
+                    // ["check", "bet"]; synonym: raise -> bet
+                    match ag.as_str() {
+                        "check" => 0,
+                        "bet" | "raise" => 1,
+                        _ => continue,
+                    }
                 } else {
-                    continue;
-                }
-            }
-            if let Some(s) = totals.slot(target) {
-                *s += vals.count_total.max(0.0);
-            }
-            if let Some(s) = ewmas.slot(target) {
-                *s += vals.count_ewma.max(0.0);
+                    // ["fold", "call", "raise"]; synonyms: bet -> raise, check -> call
+                    match ag.as_str() {
+                        "fold" => 0,
+                        "call" | "check" => 1,
+                        "raise" | "bet" => 2,
+                        _ => continue,
+                    }
+                };
+                totals[ni][slot] += vals.count_total.max(0.0);
+                ewmas[ni][slot] += vals.count_ewma.max(0.0);
             }
         }
         (totals, ewmas)
@@ -1247,37 +1266,40 @@ impl OpponentModeler {
     /// Level 1: exact Dirichlet-Multinomial log-likelihood over all observed canonical nodes.
     fn compute_archetype_posteriors(
         &self,
-        node_counts: &[NodeCounts],
+        totals: &[[f64; 3]; 9],
         table: &ArchetypeProbs,
-    ) -> (Dist, &'static str) {
+        lgamma_alpha_cache: Option<&ArchetypeProbs>,
+    ) -> ([f64; 6], &'static str) {
         let kappa = self.archetype_concentration;
+        let ln_priors = ln_archetype_priors();
         let mut log_posts = [0.0f64; 6];
         // Per node: observation count and the archetype-independent likelihood term.
         let lgamma_kappa = lgamma(kappa);
         let node_terms: [(f64, f64); 9] = std::array::from_fn(|i| {
-            let n_node = node_counts[i].0.sum();
+            let n = NODE_ACTIONS[i].1.len();
+            let n_node: f64 = totals[i].iter().take(n).sum();
             (n_node, if n_node > 0.0 { lgamma_kappa - lgamma(kappa + n_node) } else { 0.0 })
         });
 
-        for (arch_idx, (&arch, nodes)) in ARCHETYPE_NAMES.iter().zip(table.iter()).enumerate() {
-            let mut ll = (1e-12f64.max(archetype_prior(arch))).ln();
-            for (i, node_key) in CANONICAL_NODES.iter().enumerate() {
-                let totals = &node_counts[i].0;
+        for (arch_idx, nodes) in table.iter().enumerate() {
+            let mut ll = ln_priors[arch_idx];
+            for i in 0..9 {
                 let (n_node, node_term) = node_terms[i];
                 if n_node <= 0.0 {
                     continue;
                 }
                 let theta = &nodes[i];
-                let actions = node_actions(node_key).unwrap_or(&[]);
-                // Exact Dirichlet-Multinomial marginal log-likelihood (Polya distribution),
-                // omitting the data-only multinomial coefficient that cancels across archetypes.
+                let n_act = NODE_ACTIONS[i].1.len();
                 ll += node_term;
-                for (a_idx, a) in actions.iter().enumerate() {
-                    let c_a = totals.get(a);
+                for a_idx in 0..n_act {
+                    let c_a = totals[i][a_idx];
                     if c_a > 0.0 {
-                        let th = theta[a_idx];
-                        let alpha_a = 1e-6f64.max(kappa * th);
-                        ll += lgamma(alpha_a + c_a) - lgamma(alpha_a);
+                        let alpha_a = 1e-6f64.max(kappa * theta[a_idx]);
+                        let lg_a = match lgamma_alpha_cache {
+                            Some(cache) => cache[arch_idx][i][a_idx],
+                            None => lgamma(alpha_a),
+                        };
+                        ll += lgamma(alpha_a + c_a) - lg_a;
                     }
                 }
             }
@@ -1291,21 +1313,18 @@ impl OpponentModeler {
             unnorm[i] = (log_posts[i] - max_ll).exp();
             z += unnorm[i];
         }
-        let probs = Dist(
-            ARCHETYPE_NAMES
-                .iter()
-                .zip(&unnorm)
-                .map(|(a, v)| (*a, v / z))
-                .collect(),
-        );
+        let mut probs = [0.0f64; 6];
+        for i in 0..6 {
+            probs[i] = unnorm[i] / z;
+        }
         // max(ARCHETYPE_NAMES, key=lambda a: (probs[a], a == "GTO_Reg")): first maximal element wins.
         let mut dominant = ARCHETYPE_NAMES[0];
-        let mut best = (probs[dominant], dominant == "GTO_Reg");
-        for a in ARCHETYPE_NAMES.iter().skip(1) {
-            let key = (probs[a], *a == "GTO_Reg");
-            if key.0 > best.0 || (key.0 == best.0 && key.1 && !best.1) {
-                best = key;
-                dominant = a;
+        let mut best = (probs[0], true);
+        for i in 1..6 {
+            let p = probs[i];
+            if p > best.0 {
+                best = (p, false);
+                dominant = ARCHETYPE_NAMES[i];
             }
         }
         (probs, dominant)
@@ -1314,77 +1333,71 @@ impl OpponentModeler {
     /// Level 2: archetype-mixture prior + stationarity-adaptive Dirichlet-Multinomial posterior
     /// paired with an anytime-valid Wilson radius at the exact Kish effective sample size.
     ///
-    /// Returns `(NodePosterior, drift_chi2)` where `drift_chi2` is the variance-stabilized
-    /// Hellinger chi-squared statistic comparing EWMA vs cumulative frequencies.
+    /// Returns `(NodePosterior, post_arr, cum_arr, ewma_arr, drift_chi2)`.
     fn compute_node_posterior(
         &self,
         node_idx: usize,
         node_key: &'static str,
         table: &ArchetypeProbs,
-        archetype_probs: &Dist,
-        totals: &Dist,
-        ewmas: &Dist,
-    ) -> (NodePosterior, f64) {
-        let actions = node_actions(node_key).unwrap_or(&[]);
-        let gto = Dist(
-            actions.iter().enumerate().map(|(a_idx, a)| (*a, table[0][node_idx][a_idx])).collect(),
-        );
+        archetype_probs: &[f64; 6],
+        totals: &[f64; 3],
+        ewmas: &[f64; 3],
+    ) -> (NodePosterior, [f64; 3], [f64; 3], [f64; 3], f64) {
+        let actions = NODE_ACTIONS[node_idx].1;
+        let n_act = actions.len();
+        let gto_arr = table[0][node_idx];
 
         // Weighted archetype mixture prior: sum_k P(arch=k | data) * theta_k[node]
-        let mut prior = Dist(
-            actions
-                .iter()
-                .enumerate()
-                .map(|(a_idx, a)| {
-                    let v: f64 = table
-                        .iter()
-                        .enumerate()
-                        .map(|(k_idx, nodes)| archetype_probs.0[k_idx].1 * nodes[node_idx][a_idx])
-                        .sum();
-                    (*a, v)
-                })
-                .collect(),
-        );
-        let p_sum = prior.sum();
+        let mut prior_arr = [0.0f64; 3];
+        let mut p_sum = 0.0;
+        for a_idx in 0..n_act {
+            let mut v = 0.0;
+            for k_idx in 0..6 {
+                v += archetype_probs[k_idx] * table[k_idx][node_idx][a_idx];
+            }
+            prior_arr[a_idx] = v;
+            p_sum += v;
+        }
         if p_sum > 0.0 {
-            prior = Dist(prior.0.iter().map(|(a, v)| (*a, v / p_sum)).collect());
+            for v in prior_arr.iter_mut().take(n_act) {
+                *v /= p_sum;
+            }
         }
 
-        let n_total = totals.sum();
-        let n_ewma = ewmas.sum();
+        let mut n_total = 0.0;
+        let mut n_ewma = 0.0;
+        for j in 0..n_act {
+            n_total += totals[j];
+            n_ewma += ewmas[j];
+        }
 
-        let cumulative = if n_total > 0.0 {
-            Dist(actions.iter().map(|a| (*a, totals.get(a) / n_total)).collect())
-        } else {
-            prior.clone()
-        };
-        let ewma_dist = if n_ewma > 0.0 {
-            Dist(actions.iter().map(|a| (*a, ewmas.get(a) / n_ewma)).collect())
-        } else {
-            prior.clone()
-        };
+        let mut cum_arr = prior_arr;
+        if n_total > 0.0 {
+            for j in 0..n_act {
+                cum_arr[j] = totals[j] / n_total;
+            }
+        }
+        let mut ewma_arr = prior_arr;
+        if n_ewma > 0.0 {
+            for j in 0..n_act {
+                ewma_arr[j] = ewmas[j] / n_ewma;
+            }
+        }
 
         let drift_score = if n_total > 0.0 && n_ewma > 0.0 {
-            l1_distance(&ewma_dist, &cumulative, actions)
+            l1_distance_arr(&ewma_arr, &cum_arr, n_act)
         } else {
             0.0
         };
 
         let lambda = self.db.ewma_decay();
         let (s2, drift_chi2) =
-            ewma_s2_and_drift_chi2(&ewma_dist, &cumulative, actions, n_total, n_ewma, lambda);
+            ewma_s2_and_drift_chi2_arr(&ewma_arr, &cum_arr, n_act, n_total, n_ewma, lambda);
 
-        // Stationarity-adaptive estimator and its exact Kish effective sample size:
-        //   w_k = (1 - gamma) * lambda^k + gamma,   k = 0 .. n_total - 1
-        // Under stationarity (drift_chi2 <= chi2_soft), gamma = 1 so the posterior uses full
-        // cumulative counts with n_eff = n_total (achieving O(1/sqrt(n)) precision without
-        // EWMA noise false positives). Under genuine regime drift (drift_chi2 >> chi2_soft),
-        // gamma -> 0 so the posterior tracks recent EWMA counts and n_eff shrinks to the exact
-        // Kish effective sample size of the EWMA (<= (1+lambda)/(1-lambda) = 49 for lambda=0.96).
-        let (posterior, ci95_radius) = if n_total <= 0.0 {
-            (prior.clone(), 1.0)
+        let (post_arr, ci95_radius) = if n_total <= 0.0 {
+            (prior_arr, 1.0)
         } else {
-            let df = actions.len().saturating_sub(1);
+            let df = n_act.saturating_sub(1);
             let chi2_soft = if df <= 1 { 6.0 } else { 8.5 };
             let gamma = if n_ewma <= 0.0 || drift_chi2 <= chi2_soft {
                 1.0
@@ -1399,34 +1412,34 @@ impl OpponentModeler {
 
             let alpha_0 = self.prior_strength;
             let denom = alpha_0 + n_eff;
-            let mut post = Dist(
-                actions
-                    .iter()
-                    .map(|a| {
-                        let emp_a = ((1.0 - gamma) * ewmas.get(a) + gamma * totals.get(a)) / w1;
-                        (*a, (alpha_0 * prior.get(a) + n_eff * emp_a) / denom)
-                    })
-                    .collect(),
-            );
-            let post_sum = post.sum();
-            if post_sum > 0.0 {
-                post = Dist(post.0.iter().map(|(a, v)| (*a, v / post_sum)).collect());
+            let mut post = [0.0f64; 3];
+            let mut post_sum = 0.0;
+            for j in 0..n_act {
+                let emp_a = ((1.0 - gamma) * ewmas[j] + gamma * totals[j]) / w1;
+                let v = (alpha_0 * prior_arr[j] + n_eff * emp_a) / denom;
+                post[j] = v;
+                post_sum += v;
             }
-            let radius = anytime_wilson_radius(&post, actions, n_eff);
+            if post_sum > 0.0 {
+                for v in post.iter_mut().take(n_act) {
+                    *v /= post_sum;
+                }
+            }
+            let radius = anytime_wilson_radius_arr(&post, n_act, n_eff);
             (post, radius)
         };
 
-        let kl_div = kl_divergence(&posterior, &gto, actions);
-        let tv_dist = tv_distance(&posterior, &gto, actions);
+        let kl_div = kl_divergence_arr(&post_arr, &gto_arr, n_act);
+        let tv_dist = tv_distance_arr(&post_arr, &gto_arr, n_act);
 
         (
             NodePosterior {
                 node_key,
-                prior,
-                posterior,
-                cumulative,
-                ewma: ewma_dist,
-                gto_reference: gto,
+                prior: dist_from_arr(actions, &prior_arr),
+                posterior: dist_from_arr(actions, &post_arr),
+                cumulative: dist_from_arr(actions, &cum_arr),
+                ewma: dist_from_arr(actions, &ewma_arr),
+                gto_reference: dist_from_arr(actions, &gto_arr),
                 n_total,
                 n_ewma,
                 ci95_radius,
@@ -1434,65 +1447,56 @@ impl OpponentModeler {
                 tv_distance: tv_dist,
                 drift_score,
             },
+            post_arr,
+            cum_arr,
+            ewma_arr,
             drift_chi2,
         )
     }
 
     fn compute_hud_stats(
         session: &SessionRow,
-        node_counts: &[NodeCounts],
-        node_posteriors: &[NodePosterior],
+        totals: &[[f64; 3]; 9],
+        post_arrs: &[[f64; 3]; 9],
     ) -> Dist {
-        let counts = |nk: &str| &node_counts[node_index(nk).unwrap()].0;
-        let post = |nk: &str| &node_posteriors[node_index(nk).unwrap()].posterior;
+        // Indices: 0=preflop_rfi, 1=preflop_vs_open, 2=preflop_vs_3bet,
+        //          3=flop_cbet (check,bet), 4=flop_vs_cbet, 5=turn_barrel, 6=turn_vs_bet,
+        //          7=river_bet, 8=river_vs_bet.
+        let rfi = &totals[0];
+        let vso = &totals[1];
+        let vs3 = &totals[2];
+        let fc = &totals[3];
+        let fvsc = &totals[4];
 
-        let rfi_tot = counts("preflop_rfi");
-        let vso_tot = counts("preflop_vs_open");
-        let vs3_tot = counts("preflop_vs_3bet");
-        let fc_tot = counts("flop_cbet");
-        let fvsc_tot = counts("flop_vs_cbet");
-
-        let n_rfi = rfi_tot.sum();
-        let n_vso = vso_tot.sum();
+        let n_rfi = rfi[0] + rfi[1] + rfi[2];
+        let n_vso = vso[0] + vso[1] + vso[2];
         let n_entry = n_rfi + n_vso;
 
         let (vpip, pfr) = if n_entry > 0.0 {
             (
-                (rfi_tot["call"] + rfi_tot["raise"] + vso_tot["call"] + vso_tot["raise"]) / n_entry,
-                (rfi_tot["raise"] + vso_tot["raise"]) / n_entry,
+                (rfi[1] + rfi[2] + vso[1] + vso[2]) / n_entry,
+                (rfi[2] + vso[2]) / n_entry,
             )
         } else {
-            let p_rfi = post("preflop_rfi");
-            let p_vso = post("preflop_vs_open");
+            let p_rfi = &post_arrs[0];
+            let p_vso = &post_arrs[1];
             (
-                0.5 * ((p_rfi["call"] + p_rfi["raise"]) + (p_vso["call"] + p_vso["raise"])),
-                0.5 * (p_rfi["raise"] + p_vso["raise"]),
+                0.5 * ((p_rfi[1] + p_rfi[2]) + (p_vso[1] + p_vso[2])),
+                0.5 * (p_rfi[2] + p_vso[2]),
             )
         };
         let vpip_pfr_gap = (vpip - pfr).max(0.0);
 
-        let three_bet = if n_vso > 0.0 {
-            vso_tot["raise"] / n_vso
-        } else {
-            post("preflop_vs_open")["raise"]
-        };
+        let three_bet = if n_vso > 0.0 { vso[2] / n_vso } else { post_arrs[1][2] };
 
-        let n_vs3 = vs3_tot.sum();
-        let fold_to_3bet = if n_vs3 > 0.0 {
-            vs3_tot["fold"] / n_vs3
-        } else {
-            post("preflop_vs_3bet")["fold"]
-        };
+        let n_vs3 = vs3[0] + vs3[1] + vs3[2];
+        let fold_to_3bet = if n_vs3 > 0.0 { vs3[0] / n_vs3 } else { post_arrs[2][0] };
 
-        let n_fc = fc_tot.sum();
-        let flop_cbet = if n_fc > 0.0 { fc_tot["bet"] / n_fc } else { post("flop_cbet")["bet"] };
+        let n_fc = fc[0] + fc[1];
+        let flop_cbet = if n_fc > 0.0 { fc[1] / n_fc } else { post_arrs[3][1] };
 
-        let n_fvsc = fvsc_tot.sum();
-        let fold_to_flop_cbet = if n_fvsc > 0.0 {
-            fvsc_tot["fold"] / n_fvsc
-        } else {
-            post("flop_vs_cbet")["fold"]
-        };
+        let n_fvsc = fvsc[0] + fvsc[1] + fvsc[2];
+        let fold_to_flop_cbet = if n_fvsc > 0.0 { fvsc[0] / n_fvsc } else { post_arrs[4][0] };
 
         let saw_flop = session.saw_flop;
         let showdowns = session.showdowns;
@@ -1500,19 +1504,25 @@ impl OpponentModeler {
 
         let mut postflop_agg = 0.0;
         let mut postflop_all = 0.0;
-        for nk in POSTFLOP_NODES {
-            let tots = counts(nk);
-            postflop_agg += tots.get("bet") + tots.get("raise");
-            postflop_all += tots.sum();
+        for &idx in &POSTFLOP_INDICES {
+            let t = &totals[idx];
+            if NODE_ACTIONS[idx].1.len() == 2 {
+                postflop_agg += t[1];
+                postflop_all += t[0] + t[1];
+            } else {
+                postflop_agg += t[2];
+                postflop_all += t[0] + t[1] + t[2];
+            }
         }
         let agg_freq = if postflop_all > 0.0 {
             postflop_agg / postflop_all
         } else {
-            let vals: Vec<f64> = POSTFLOP_NODES
-                .iter()
-                .map(|nk| post(nk).get("bet") + post(nk).get("raise"))
-                .collect();
-            vals.iter().sum::<f64>() / vals.len() as f64
+            let mut sum = 0.0;
+            for &idx in &POSTFLOP_INDICES {
+                let p = &post_arrs[idx];
+                sum += if NODE_ACTIONS[idx].1.len() == 2 { p[1] } else { p[2] };
+            }
+            sum / POSTFLOP_INDICES.len() as f64
         };
 
         Dist(vec![
@@ -1529,80 +1539,82 @@ impl OpponentModeler {
     }
 
     fn compute_sizing_tells(sizing_events: &[(String, SizingEvent)]) -> Vec<SizingTellSummary> {
-        SIZING_BUCKETS
-            .iter()
-            .map(|bucket| {
-                let default = SizingEvent::default();
-                let ev = sizing_events
-                    .iter()
-                    .find(|(k, _)| k == bucket)
-                    .map(|(_, v)| v)
-                    .unwrap_or(&default);
-                let total_bets = ev.total_bets;
-                let shown_count = ev.shown_count;
-                let censored_count = ev.censored_count;
-                let strength_sum = ev.strength_sum;
+        let mut out = Vec::with_capacity(SIZING_BUCKETS.len());
+        let default = SizingEvent::default();
+        for &bucket in &SIZING_BUCKETS {
+            let ev = sizing_events
+                .iter()
+                .find(|(k, _)| k == bucket)
+                .map(|(_, v)| v)
+                .unwrap_or(&default);
+            let total_bets = ev.total_bets;
+            let shown_count = ev.shown_count;
+            let censored_count = ev.censored_count;
+            let strength_sum = ev.strength_sum;
 
-                let censoring_rate =
-                    if total_bets > 0 { censored_count as f64 / total_bets as f64 } else { 0.0 };
-                let (avg_strength, adj_strength) = if shown_count > 0 {
-                    let avg = strength_sum / shown_count as f64;
-                    // Shrink observed showdown strength toward neutral 0.50 proportional to
-                    // censoring uncertainty and small sample size (prior weight = 5).
-                    let reliability = (shown_count as f64 / (shown_count as f64 + 5.0))
-                        * (1.0 - 0.5 * censoring_rate);
-                    (Some(avg), Some(0.5 + reliability * (avg - 0.5)))
-                } else {
-                    (None, None)
-                };
+            let censoring_rate =
+                if total_bets > 0 { censored_count as f64 / total_bets as f64 } else { 0.0 };
+            let (avg_strength, adj_strength) = if shown_count > 0 {
+                let avg = strength_sum / shown_count as f64;
+                // Shrink observed showdown strength toward neutral 0.50 proportional to
+                // censoring uncertainty and small sample size (prior weight = 5).
+                let reliability = (shown_count as f64 / (shown_count as f64 + 5.0))
+                    * (1.0 - 0.5 * censoring_rate);
+                (Some(avg), Some(0.5 + reliability * (avg - 0.5)))
+            } else {
+                (None, None)
+            };
 
-                // Strictly suppress tell_flag until shown_count >= 5.
-                let mut tell_flag = None;
-                if shown_count >= 5 {
-                    if let Some(avg) = avg_strength {
-                        if avg >= 0.72 {
-                            tell_flag = Some("value_heavy");
-                        } else if avg <= 0.35 {
-                            tell_flag = Some("bluff_heavy");
-                        }
+            // Strictly suppress tell_flag until shown_count >= 5.
+            let mut tell_flag = None;
+            if shown_count >= 5 {
+                if let Some(avg) = avg_strength {
+                    if avg >= 0.72 {
+                        tell_flag = Some("value_heavy");
+                    } else if avg <= 0.35 {
+                        tell_flag = Some("bluff_heavy");
                     }
                 }
+            }
 
-                SizingTellSummary {
-                    sizing_bucket: (*bucket).to_string(),
-                    total_bets,
-                    shown_count,
-                    censored_count,
-                    censoring_rate,
-                    avg_shown_strength: avg_strength,
-                    censoring_adjusted_strength: adj_strength,
-                    tell_flag,
-                }
-            })
-            .collect()
+            out.push(SizingTellSummary {
+                sizing_bucket: bucket.to_string(),
+                total_bets,
+                shown_count,
+                censored_count,
+                censoring_rate,
+                avg_shown_strength: avg_strength,
+                censoring_adjusted_strength: adj_strength,
+                tell_flag,
+            });
+        }
+        out
     }
 
     /// Detect non-stationary opponent regime changes from statistically calibrated
     /// Hellinger chi-squared EWMA-vs-cumulative tests and exponentially decaying tilt context.
     fn detect_drift(
         node_posteriors: &[NodePosterior],
-        drift_chi2s: &[f64],
+        cum_arrs: &[[f64; 3]; 9],
+        ewma_arrs: &[[f64; 3]; 9],
+        drift_chi2s: &[f64; 9],
         session: &SessionRow,
         recent_big_pots_lost: f64,
     ) -> (Option<&'static str>, f64) {
-        let mut eligible: Vec<(&NodePosterior, f64, usize)> = Vec::with_capacity(CANONICAL_NODES.len());
-        for (n, &chi2) in node_posteriors.iter().zip(drift_chi2s) {
+        let mut eligible = [0usize; 9];
+        let mut elig_len = 0usize;
+        for (i, n) in node_posteriors.iter().enumerate() {
             if n.n_total >= 20.0 && n.n_ewma >= 10.0 {
-                let df = n.posterior.0.len().saturating_sub(1).max(1);
-                eligible.push((n, chi2, df));
+                eligible[elig_len] = i;
+                elig_len += 1;
             }
         }
-        if eligible.is_empty() {
+        if elig_len == 0 {
             let max_any = node_posteriors.iter().map(|n| n.drift_score).fold(0.0f64, f64::max);
             return (None, max_any);
         }
 
-        let m = eligible.len() as f64;
+        let m = elig_len as f64;
         let mut max_drift = f64::NEG_INFINITY;
         let mut w_sum = 0.0;
         let mut weighted_agg_delta = 0.0;
@@ -1614,21 +1626,31 @@ impl OpponentModeler {
         let mut sum_chi2 = 0.0;
         let mut sum_df = 0usize;
 
-        for &(n, chi2, df) in &eligible {
+        let mut pre_chi2 = 0.0;
+        let mut pre_df = 0usize;
+        let mut pre_max_drift = 0.0f64;
+
+        for &i in &eligible[..elig_len] {
+            let n = &node_posteriors[i];
+            let chi2 = drift_chi2s[i];
+            let n_act = NODE_ACTIONS[i].1.len();
+            let df = n_act.saturating_sub(1).max(1);
+
             if n.drift_score > max_drift {
                 max_drift = n.drift_score;
             }
             w_sum += n.n_ewma;
 
-            let agg_d = (n.ewma.get("bet") + n.ewma.get("raise"))
-                - (n.cumulative.get("bet") + n.cumulative.get("raise"));
+            let agg_idx = if n_act == 2 { 1 } else { 2 };
+            let agg_d = ewma_arrs[i][agg_idx] - cum_arrs[i][agg_idx];
             weighted_agg_delta += n.n_ewma * agg_d;
             if agg_d > max_agg_delta {
                 max_agg_delta = agg_d;
             }
 
-            if FACING_BET_NODES.contains(&n.node_key) {
-                let fd = n.ewma.get("fold") - n.cumulative.get("fold");
+            // Facing-bet nodes are exactly the 3-action nodes (0, 1, 2, 4, 6, 8) with fold at index 0.
+            if n_act == 3 {
+                let fd = ewma_arrs[i][0] - cum_arrs[i][0];
                 fw_sum += n.n_ewma;
                 weighted_fold_delta += n.n_ewma * fd;
                 if fd > max_fold_delta {
@@ -1642,6 +1664,14 @@ impl OpponentModeler {
             }
             sum_chi2 += chi2;
             sum_df += df;
+
+            if i == 0 || i == 1 {
+                pre_chi2 += chi2;
+                pre_df += df;
+                if n.drift_score > pre_max_drift {
+                    pre_max_drift = n.drift_score;
+                }
+            }
         }
 
         let agg_delta = weighted_agg_delta / w_sum;
@@ -1651,23 +1681,7 @@ impl OpponentModeler {
             (0.0, 0.0)
         };
 
-        // Exact preflop-entry pair chi-squared (preflop_rfi + preflop_vs_open, df <= 4):
-        // Tight <-> loose shifts concentrate in preflop entry nodes because postflop nodes
-        // mostly contain observations from the looser phase alone.
-        let mut pre_chi2 = 0.0;
-        let mut pre_df = 0usize;
-        let mut pre_max_drift = 0.0f64;
-        for &(n, chi2, df) in &eligible {
-            if n.node_key == "preflop_rfi" || n.node_key == "preflop_vs_open" {
-                pre_chi2 += chi2;
-                pre_df += df;
-                if n.drift_score > pre_max_drift {
-                    pre_max_drift = n.drift_score;
-                }
-            }
-        }
         let pre_p = if pre_df == 4 {
-            // Exact upper tail of chi^2_4: P(X > x) = (1 + x/2) * exp(-x/2).
             (1.0 + 0.5 * pre_chi2) * (-0.5 * pre_chi2).exp()
         } else if pre_df > 0 {
             chi2_p_value(pre_chi2, pre_df)
@@ -1700,9 +1714,6 @@ impl OpponentModeler {
         let excess_recent_loss = session.recent_net_bb_ewma - expected_recent_pnl;
         let tilt_context = recent_big_pots_lost >= 0.35 || excess_recent_loss <= -25.0;
 
-        // Statistically calibrated trigger: controls per-check false-alarm rate < 0.15% across
-        // stationary opponents of all archetypes while reliably detecting genuine regime shifts
-        // (including tight->loose shifts where postflop nodes mostly contain post-shift data).
         let base_triggered = (min_p_adj < 0.0005 && max_drift >= 0.22)
             || (pre_p < 0.0005 && pre_max_drift >= 0.22)
             || (z_comb >= 3.6 && max_drift >= 0.22);
@@ -1716,7 +1727,6 @@ impl OpponentModeler {
             return (None, max_drift);
         }
 
-        // Classify regime shift type.
         if (tilt_context && (agg_delta >= 0.05 || max_agg_delta >= 0.10))
             || (max_agg_delta >= 0.14 && agg_delta >= 0.05)
             || agg_delta >= 0.12
@@ -1732,46 +1742,19 @@ impl OpponentModeler {
         (Some("gear_shift"), max_drift)
     }
 
-    fn compute_core_posteriors(
-        &self,
-        data: &PlayerModelData,
-        format: TableFormat,
-        rake: TableRake,
-    ) -> (Vec<NodeCounts>, Dist, &'static str, Vec<NodePosterior>, Vec<f64>) {
-        let node_counts: Vec<NodeCounts> = CANONICAL_NODES
-            .iter()
-            .map(|nk| Self::extract_node_counts_from(&data.rows.node_stats, nk))
-            .collect();
-
-        // 0%-rake tables are borrowed from compile-time statics (no per-call work); a raked table
-        // is adjusted on the stack (~10 transcendental ops, no allocation).
-        let r_eff = rake.effective();
-        let raked;
-        let table: &ArchetypeProbs = if r_eff > 0.0 {
-            raked = rake_adjusted_archetypes(format, r_eff);
-            &raked
-        } else {
-            zero_rake_probs(format)
-        };
-        let (archetype_probs, dominant_archetype) =
-            self.compute_archetype_posteriors(&node_counts, table);
-
-        let mut node_posteriors = Vec::with_capacity(CANONICAL_NODES.len());
-        let mut drift_chi2s = Vec::with_capacity(CANONICAL_NODES.len());
-        for (i, nk) in CANONICAL_NODES.iter().enumerate() {
-            let (np, chi2) = self.compute_node_posterior(
-                i,
-                nk,
-                table,
-                &archetype_probs,
-                &node_counts[i].0,
-                &node_counts[i].1,
-            );
-            node_posteriors.push(np);
-            drift_chi2s.push(chi2);
+    fn profile_key(&self, data: &PlayerModelData, format: TableFormat, rake: TableRake) -> ProfileKey {
+        ProfileKey {
+            rows_version: data.rows.version,
+            format,
+            floats: [
+                rake.rake_pct,
+                rake.rake_cap_bb,
+                data.recent_big_pots_lost,
+                self.prior_strength,
+                self.archetype_concentration,
+            ]
+            .map(f64::to_bits),
         }
-
-        (node_counts, archetype_probs, dominant_archetype, node_posteriors, drift_chi2s)
     }
 
     /// Profile of `player_id` at an explicit or inferred format/rake, reusing the last computed
@@ -1783,20 +1766,9 @@ impl OpponentModeler {
         rake: Option<TableRake>,
     ) -> Result<Arc<CachedProfile>> {
         let data = self.db.player_model_data(player_id)?;
-        let format = format.unwrap_or_else(|| self.resolve_format(data.table.as_ref()));
-        let rake = rake.unwrap_or_else(|| self.resolve_rake(data.table.as_ref()));
-        let key = ProfileKey {
-            rows: data.rows.clone(),
-            format,
-            floats: [
-                rake.rake_pct,
-                rake.rake_cap_bb,
-                data.recent_big_pots_lost,
-                self.prior_strength,
-                self.archetype_concentration,
-            ]
-            .map(f64::to_bits),
-        };
+        let format = format.unwrap_or_else(|| self.resolve_format(data.table.as_deref()));
+        let rake = rake.unwrap_or_else(|| self.resolve_rake(data.table.as_deref()));
+        let key = self.profile_key(&data, format, rake);
         if let Some(hit) = self.profiles.lock().get(player_id).filter(|c| c.key == key) {
             return Ok(hit.clone());
         }
@@ -1808,6 +1780,64 @@ impl OpponentModeler {
         }
         profiles.insert(player_id.to_string(), entry.clone());
         Ok(entry)
+    }
+
+    fn bulk_cached_profiles(&self) -> Result<Vec<Arc<CachedProfile>>> {
+        let all = self.db.load_all_player_model_data()?;
+        if all.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = all.len();
+        let mut out: Vec<Option<Arc<CachedProfile>>> = Vec::with_capacity(n);
+        let mut misses: Vec<(usize, TableFormat, TableRake, ProfileKey)> = Vec::new();
+        {
+            let profiles = self.profiles.lock();
+            for (i, (pid, data)) in all.iter().enumerate() {
+                let format = self.resolve_format(data.table.as_deref());
+                let rake = self.resolve_rake(data.table.as_deref());
+                let key = self.profile_key(data, format, rake);
+                if let Some(hit) = profiles.get(pid.as_str()).filter(|c| c.key == key) {
+                    out.push(Some(hit.clone()));
+                } else {
+                    out.push(None);
+                    misses.push((i, format, rake, key));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let mut built: Vec<(usize, String, Arc<CachedProfile>)> =
+                Vec::with_capacity(misses.len());
+            for (i, format, rake, key) in misses {
+                let (pid, data) = &all[i];
+                let profile = self.build_profile(pid, data, format, rake);
+                let entry = Arc::new(CachedProfile { key, profile, json: OnceLock::new() });
+                built.push((i, pid.clone(), entry));
+            }
+            let mut profiles = self.profiles.lock();
+            if profiles.len() + built.len() > MAX_CACHED_PROFILES {
+                profiles.clear();
+            }
+            for (i, pid, entry) in built {
+                if profiles.len() < MAX_CACHED_PROFILES {
+                    profiles.insert(pid, entry.clone());
+                }
+                out[i] = Some(entry);
+            }
+        }
+        Ok(out.into_iter().map(Option::unwrap).collect())
+    }
+
+    /// Load and compute typed profiles for all tracked players (in `list_players` order:
+    /// `hands_played DESC, player_id ASC`) using a single bulk DB fetch (O(1) SQL queries) and
+    /// populating the per-player profile cache in one shot.
+    pub fn bulk_player_profiles(&self) -> Result<Vec<OpponentProfile>> {
+        Ok(self.bulk_cached_profiles()?.into_iter().map(|c| c.profile.clone()).collect())
+    }
+
+    /// Load and compute JSON profiles for all tracked players (in `list_players` order),
+    /// matching `[modeler.get_profile(p["player_id"]) for p in db.list_players()]`.
+    pub fn bulk_player_profiles_json(&self) -> Result<Vec<Value>> {
+        Ok(self.bulk_cached_profiles()?.into_iter().map(|c| c.json()).collect())
     }
 
     /// Python `get_profile`, typed. Automatically infers [`TableFormat`] and [`TableRake`] from
@@ -1843,15 +1873,55 @@ impl OpponentModeler {
         format: TableFormat,
         rake: TableRake,
     ) -> OpponentProfile {
-        let (node_counts, archetype_probs, dominant_archetype, node_posteriors, drift_chi2s) =
-            self.compute_core_posteriors(data, format, rake);
-        let archetype_confidence =
-            archetype_probs.iter().map(|(_, v)| v).fold(f64::NEG_INFINITY, f64::max);
+        let (totals, ewmas) = Self::extract_all_node_counts(&data.rows.node_stats);
 
-        let hud_stats = Self::compute_hud_stats(&data.rows.session, &node_counts, &node_posteriors);
+        // 0%-rake tables are borrowed from compile-time statics (no per-call work); a raked table
+        // is adjusted on the stack (~10 transcendental ops, no allocation).
+        let r_eff = rake.effective();
+        let raked;
+        let (table, lgamma_cache): (&ArchetypeProbs, Option<&ArchetypeProbs>) = if r_eff > 0.0 {
+            raked = rake_adjusted_archetypes(format, r_eff);
+            (&raked, None)
+        } else {
+            let cache = (self.archetype_concentration == DEFAULT_ARCHETYPE_CONCENTRATION)
+                .then(|| zero_rake_lgamma(format));
+            (zero_rake_probs(format), cache)
+        };
+
+        let (arch_arr, dominant_archetype) =
+            self.compute_archetype_posteriors(&totals, table, lgamma_cache);
+
+        let mut node_posteriors = Vec::with_capacity(CANONICAL_NODES.len());
+        let mut post_arrs = [[0.0f64; 3]; 9];
+        let mut cum_arrs = [[0.0f64; 3]; 9];
+        let mut ewma_arrs = [[0.0f64; 3]; 9];
+        let mut drift_chi2s = [0.0f64; 9];
+        for (i, &nk) in CANONICAL_NODES.iter().enumerate() {
+            let (np, post_a, cum_a, ewma_a, chi2) = self.compute_node_posterior(
+                i,
+                nk,
+                table,
+                &arch_arr,
+                &totals[i],
+                &ewmas[i],
+            );
+            node_posteriors.push(np);
+            post_arrs[i] = post_a;
+            cum_arrs[i] = cum_a;
+            ewma_arrs[i] = ewma_a;
+            drift_chi2s[i] = chi2;
+        }
+
+        let archetype_confidence = arch_arr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let archetype_probs = Dist(
+            ARCHETYPE_NAMES.iter().zip(arch_arr).map(|(&a, v)| (a, v)).collect(),
+        );
+        let hud_stats = Self::compute_hud_stats(&data.rows.session, &totals, &post_arrs);
         let sizing_tells = Self::compute_sizing_tells(&data.rows.sizing_events);
         let (drift_alert, max_drift_score) = Self::detect_drift(
             &node_posteriors,
+            &cum_arrs,
+            &ewma_arrs,
             &drift_chi2s,
             &data.rows.session,
             data.recent_big_pots_lost,
@@ -1915,33 +1985,12 @@ impl OpponentModeler {
         Ok(self.build_rnr_guidance(&cached.profile, node_key, kl_budget_remaining))
     }
 
-    fn build_rnr_guidance(
+    fn compute_rnr_scalars(
         &self,
-        profile: &OpponentProfile,
-        node_key: &str,
+        node_post: &NodePosterior,
+        drift_alert: Option<&'static str>,
         kl_budget_remaining: Option<f64>,
-    ) -> RnrGuidance {
-        let player_id = &profile.player_id;
-        let dominant_archetype = profile.dominant_archetype;
-        let drift_alert = profile.drift_alert;
-
-        let node_post = match node_index(node_key).and_then(|idx| profile.node_posteriors.get(idx)) {
-            Some(n) => n,
-            None => {
-                return RnrGuidance {
-                    player_id: player_id.to_string(),
-                    node_key: node_key.to_string(),
-                    rnr_p: 0.0,
-                    villain_posterior: Dist::default(),
-                    gto_reference: Dist::default(),
-                    dominant_archetype,
-                    confidence_gap: -1.0,
-                    drift_alert,
-                    reason: format!("unknown_node_key:{node_key}"),
-                }
-            }
-        };
-
+    ) -> (f64, f64, &'static str) {
         let deviation = node_post.tv_distance; // 0.5 * L1(posterior, gto)
         let confidence_gap = deviation - node_post.ci95_radius;
         let budget = match kl_budget_remaining {
@@ -1955,48 +2004,70 @@ impl OpponentModeler {
             } else {
                 "within_ci95_gto_anchor"
             };
+            return (0.0, confidence_gap, reason);
+        }
+
+        let mut rnr_p = self
+            .p_max
+            .min(((deviation - node_post.ci95_radius) / 0.25).max(0.0) * self.p_max);
+        let damped = drift_alert == Some("gear_shift");
+        if damped {
+            rnr_p *= 0.5;
+        }
+
+        let reason = if budget <= 0.0 {
+            rnr_p = 0.0;
+            if damped {
+                "certified_deviation+gear_shift_damped+kl_budget_exhausted"
+            } else {
+                "certified_deviation+kl_budget_exhausted"
+            }
+        } else {
+            let budget_ref = self.kl_budget.max(DEFAULT_KL_BUDGET);
+            if budget < budget_ref {
+                rnr_p *= budget / budget_ref;
+                if damped {
+                    "certified_deviation+gear_shift_damped+kl_budget_scaled"
+                } else {
+                    "certified_deviation+kl_budget_scaled"
+                }
+            } else if damped {
+                "certified_deviation+gear_shift_damped"
+            } else {
+                "certified_deviation"
+            }
+        };
+
+        (rnr_p.min(self.p_max).max(0.0), confidence_gap, reason)
+    }
+
+    fn build_rnr_guidance(
+        &self,
+        profile: &OpponentProfile,
+        node_key: &str,
+        kl_budget_remaining: Option<f64>,
+    ) -> RnrGuidance {
+        let player_id = &profile.player_id;
+        let dominant_archetype = profile.dominant_archetype;
+        let drift_alert = profile.drift_alert;
+
+        let Some(node_post) = node_index(node_key).and_then(|idx| profile.node_posteriors.get(idx))
+        else {
             return RnrGuidance {
                 player_id: player_id.to_string(),
                 node_key: node_key.to_string(),
                 rnr_p: 0.0,
-                villain_posterior: node_post.posterior.clone(),
-                gto_reference: node_post.gto_reference.clone(),
+                villain_posterior: Dist::default(),
+                gto_reference: Dist::default(),
                 dominant_archetype,
-                confidence_gap,
+                confidence_gap: -1.0,
                 drift_alert,
-                reason: reason.to_string(),
+                reason: format!("unknown_node_key:{node_key}"),
             };
-        }
+        };
 
-        let raw_p = self
-            .p_max
-            .min(((deviation - node_post.ci95_radius) / 0.25).max(0.0) * self.p_max);
-        let mut rnr_p = raw_p;
-        let mut reasons: Vec<&str> = vec!["certified_deviation"];
-
-        if drift_alert == Some("gear_shift") {
-            rnr_p *= 0.5;
-            reasons.push("gear_shift_damped");
-        }
-
-        if budget <= 0.0 {
-            rnr_p = 0.0;
-            reasons.push("kl_budget_exhausted");
-        } else {
-            // Deviation-monotone KL budget scaling (Track L):
-            // Dividing by `node_post.kl_divergence` made `rnr_p` decrease whenever an opponent
-            // became *more* deviant (`KL > budget`), penalizing exploitation against extreme
-            // leaks like calling stations and maniacs. Because RNR(p) already bounds hero's own
-            // exploitability monotonically in `rnr_p <= p_max`, scale `rnr_p` smoothly with the
-            // remaining budget fraction instead.
-            let budget_ref = self.kl_budget.max(DEFAULT_KL_BUDGET);
-            if budget < budget_ref {
-                rnr_p *= budget / budget_ref;
-                reasons.push("kl_budget_scaled");
-            }
-        }
-
-        rnr_p = rnr_p.min(self.p_max).max(0.0);
+        let (rnr_p, confidence_gap, reason) =
+            self.compute_rnr_scalars(node_post, drift_alert, kl_budget_remaining);
 
         RnrGuidance {
             player_id: player_id.to_string(),
@@ -2007,8 +2078,36 @@ impl OpponentModeler {
             dominant_archetype,
             confidence_gap,
             drift_alert,
-            reason: reasons.join("+"),
+            reason: reason.to_string(),
         }
+    }
+
+    fn build_rnr_guidance_value(
+        &self,
+        profile: &OpponentProfile,
+        node_key: &str,
+        kl_budget_remaining: Option<f64>,
+    ) -> Value {
+        let Some(node_post) = node_index(node_key).and_then(|idx| profile.node_posteriors.get(idx))
+        else {
+            return self.build_rnr_guidance(profile, node_key, kl_budget_remaining).to_value();
+        };
+        let (rnr_p, confidence_gap, reason) =
+            self.compute_rnr_scalars(node_post, profile.drift_alert, kl_budget_remaining);
+        let mut m = Map::with_capacity(9);
+        m.insert("player_id".into(), Value::String(profile.player_id.clone()));
+        m.insert("node_key".into(), Value::String(node_key.to_string()));
+        m.insert("rnr_p".into(), json_f64(py_round(rnr_p, 6)));
+        m.insert("villain_posterior".into(), node_post.posterior.to_value(6));
+        m.insert("gto_reference".into(), node_post.gto_reference.to_value(6));
+        m.insert("dominant_archetype".into(), Value::String(profile.dominant_archetype.to_string()));
+        m.insert("confidence_gap".into(), json_f64(py_round(confidence_gap, 6)));
+        m.insert(
+            "drift_alert".into(),
+            profile.drift_alert.map_or(Value::Null, |s| Value::String(s.to_string())),
+        );
+        m.insert("reason".into(), Value::String(reason.to_string()));
+        Value::Object(m)
     }
 
     /// Python `get_rnr_guidance(...).to_dict()` with an explicit remaining KL budget.
@@ -2018,7 +2117,8 @@ impl OpponentModeler {
         node_key: &str,
         kl_budget_remaining: Option<f64>,
     ) -> Result<Value> {
-        Ok(self.rnr_guidance(player_id, node_key, kl_budget_remaining)?.to_value())
+        let cached = self.cached_profile(player_id, None, None)?;
+        Ok(self.build_rnr_guidance_value(&cached.profile, node_key, kl_budget_remaining))
     }
 }
 
@@ -2030,8 +2130,8 @@ impl OpponentModel for OpponentModeler {
     /// `get_rnr_guidance(player_id, node_key).to_dict()`; on a database error returns
     /// `{"player_id", "error"}` (Python would raise).
     fn get_rnr_guidance(&self, player_id: &str, node_key: &str) -> Value {
-        match self.rnr_guidance(player_id, node_key, None) {
-            Ok(g) => g.to_value(),
+        match self.cached_profile(player_id, None, None) {
+            Ok(p) => self.build_rnr_guidance_value(&p.profile, node_key, None),
             Err(e) => error_value(player_id, &e),
         }
     }

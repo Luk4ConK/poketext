@@ -3,4 +3,3 @@
 pub mod importer;
 pub mod parser;
 mod scan;
-pub(crate) mod store;

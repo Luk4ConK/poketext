@@ -2514,3 +2514,180 @@ fn cached_profiles_never_go_stale() {
     db.close();
     assert!(modeler.get_profile("v1").get("error").is_some());
 }
+
+#[test]
+fn bulk_player_profiles_matches_per_player_profiles_cold_and_warm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bulk_roster.db");
+
+    // Empty DB returns empty roster.
+    let db = Arc::new(PoketextDb::open(&path).unwrap());
+    let empty_modeler = OpponentModeler::new(db.clone());
+    assert!(empty_modeler.bulk_player_profiles().unwrap().is_empty());
+    assert!(empty_modeler.bulk_player_profiles_json().unwrap().is_empty());
+
+    // Populate multiple tables with distinct formats/rakes and 24 tracked players.
+    db.upsert_table(&TableRecord {
+        game_type: "nlhe_hu".into(),
+        rake_pct: 0.0,
+        rake_cap_bb: 0.0,
+        ..default_table_record("t_hu")
+    })
+    .unwrap();
+    db.upsert_table(&TableRecord {
+        game_type: "nlhe_6max".into(),
+        rake_pct: 0.05,
+        rake_cap_bb: 2.0,
+        ..default_table_record("t_6m")
+    })
+    .unwrap();
+    db.upsert_table(&TableRecord {
+        game_type: "nlhe_9max".into(),
+        rake_pct: 0.05,
+        rake_cap_bb: 3.0,
+        ..default_table_record("t_fr")
+    })
+    .unwrap();
+
+    let tables = ["t_hu", "t_6m", "t_fr"];
+    let mut hands = messy_hands(180, 99);
+    for (i, h) in hands.iter_mut().enumerate() {
+        h.table_id = tables[i % 3].into();
+        let vp = format!("player_{:02}", i % 24);
+        h.villain_id = vp.clone();
+        for a in &mut h.actions {
+            if a["player_id"] != json!("hero") {
+                a["player_id"] = json!(vp);
+            }
+        }
+        if let Some(sds) = &mut h.showdowns {
+            for sd in sds {
+                if sd["player_id"] != json!("hero") {
+                    sd["player_id"] = json!(vp);
+                }
+            }
+        }
+        h.saw_flop_players = None;
+        h.won_showdown_players = None;
+    }
+    db.record_hands_batch(&hands).unwrap();
+    // Verify existing_hands_mask matches hand_exists across existing, missing, and repeated IDs.
+    let mask_ids = [hands[0].hand_id.as_str(), "missing_id_xyz", hands[5].hand_id.as_str(), hands[0].hand_id.as_str()];
+    assert_eq!(db.existing_hands_mask(&mask_ids).unwrap(), vec![true, false, true, true]);
+    db.close();
+
+    // Cold reopen: compare bulk_player_profiles against independent per-player modeler.
+    let db_bulk = Arc::new(PoketextDb::open(&path).unwrap());
+    let db_ref = Arc::new(PoketextDb::open(&path).unwrap());
+    let m_bulk = OpponentModeler::new(db_bulk.clone());
+    let m_ref = OpponentModeler::new(db_ref.clone());
+
+    let listed = db_ref.list_players().unwrap();
+    let expected_ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["player_id"].as_str().unwrap())
+        .collect();
+    assert!(expected_ids.len() >= 20);
+
+    let cold_typed = m_bulk.bulk_player_profiles().unwrap();
+    let cold_json = m_bulk.bulk_player_profiles_json().unwrap();
+    assert_eq!(cold_typed.len(), expected_ids.len());
+    assert_eq!(cold_json.len(), expected_ids.len());
+    for (idx, &pid) in expected_ids.iter().enumerate() {
+        let ref_p = m_ref.profile(pid).unwrap();
+        assert_eq!(cold_typed[idx], ref_p, "cold typed mismatch for {pid}");
+        assert_eq!(cold_json[idx], m_ref.get_profile(pid), "cold JSON mismatch for {pid}");
+    }
+
+    // Warm repeat returns identical results.
+    assert_eq!(m_bulk.bulk_player_profiles().unwrap(), cold_typed);
+    assert_eq!(m_bulk.bulk_player_profiles_json().unwrap(), cold_json);
+
+    // Local write updates bulk roster immediately.
+    db_bulk
+        .record_hand(&HandRecord {
+            table_id: "t_6m".into(),
+            ..flop_vs_cbet_hand("bulk_local_1", "player_00", 999, "raise", -30.0, 60.0)
+        })
+        .unwrap();
+    let after_local = m_bulk.bulk_player_profiles().unwrap();
+    let p0_local = after_local.iter().find(|p| p.player_id == "player_00").unwrap();
+    assert_eq!(p0_local.hands_played, m_ref.profile("player_00").unwrap().hands_played);
+
+    // External connection write invalidates bulk cache via PRAGMA data_version.
+    db_ref
+        .record_hand(&HandRecord {
+            table_id: "t_hu".into(),
+            ..flop_vs_cbet_hand("bulk_ext_1", "player_01", 1000, "call", 10.0, 20.0)
+        })
+        .unwrap();
+    let after_ext = m_bulk.bulk_player_profiles().unwrap();
+    let p1_ext = after_ext.iter().find(|p| p.player_id == "player_01").unwrap();
+    assert_eq!(p1_ext.hands_played, m_ref.profile("player_01").unwrap().hands_played);
+}
+
+#[test]
+fn study_journal_cache_and_covering_index_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal_parity.db");
+    let db = PoketextDb::open(&path).unwrap();
+
+    let make = |src: &str, rref: &str, street: Value, verdict: Value, act: Value, hf: Value, ev: Value| {
+        json!({
+            "source": src,
+            "source_ref": rref,
+            "street": street,
+            "position": "BTN",
+            "hero_cards": "AhKd",
+            "board": "Ks7d2c",
+            "pot_bb": 9.0,
+            "to_call_bb": 3.0,
+            "effective_stack_bb": 95.0,
+            "players_in_hand": 2,
+            "hero_action": act,
+            "hero_amount_bb": 3.0,
+            "hero_key": "call",
+            "hero_freq": hf,
+            "best_key": "call",
+            "best_freq": 0.7,
+            "verdict": verdict,
+            "ev_loss_bb": ev,
+            "strategy_json": {"call": 0.7, "fold": 0.3},
+            "advisor_json": {"engine_tier": "test", "strategy": {"call": 0.7}},
+            "spot_json": {"street": "flop", "pot_bb": 9.0},
+            "notes": "n",
+        })
+    };
+
+    let id1 = db.record_study_review(&make("screenshot", "r1", json!("flop"), json!("principal"), json!("call"), json!(0.7), json!(0.0))).unwrap();
+    let id2 = db.record_study_review(&make("hand_history", "r2", json!("turn"), json!("mixta"), json!("bet"), json!(0.3), Value::Null)).unwrap();
+    let _id3 = db.record_study_review(&make("screenshot", "r3", Value::Null, Value::Null, Value::Null, Value::Null, Value::Null)).unwrap();
+
+    // Warm reads match a fresh independent connection.
+    let fresh = || PoketextDb::open(&path).unwrap();
+    assert_eq!(db.list_study_reviews(50, None).unwrap(), fresh().list_study_reviews(50, None).unwrap());
+    assert_eq!(db.list_study_reviews(50, Some("screenshot")).unwrap(), fresh().list_study_reviews(50, Some("screenshot")).unwrap());
+    assert_eq!(db.study_summary().unwrap(), fresh().study_summary().unwrap());
+    // Repeated warm read hits cache and stays identical.
+    assert_eq!(db.list_study_reviews(50, None).unwrap(), fresh().list_study_reviews(50, None).unwrap());
+    assert_eq!(db.study_summary().unwrap(), fresh().study_summary().unwrap());
+
+    // Incremental insert hits missing_count <= 16 PK fetch path & invalidates summary.
+    let _id4 = db.record_study_review(&make("import", "r4", json!("river"), json!("error"), json!("fold"), json!(0.05), json!(1.25))).unwrap();
+    assert_eq!(db.list_study_reviews(50, None).unwrap(), fresh().list_study_reviews(50, None).unwrap());
+    assert_eq!(db.study_summary().unwrap(), fresh().study_summary().unwrap());
+
+    // Delete removes cached row & invalidates summary.
+    assert!(db.delete_study_review(id2).unwrap());
+    assert_eq!(db.list_study_reviews(50, None).unwrap(), fresh().list_study_reviews(50, None).unwrap());
+    assert_eq!(db.study_summary().unwrap(), fresh().study_summary().unwrap());
+
+    // External connection mutation invalidates both caches via PRAGMA data_version.
+    let ext = PoketextDb::open(&path).unwrap();
+    ext.delete_study_review(id1).unwrap();
+    ext.record_study_review(&make("screenshot", "r5", json!("preflop"), json!("principal"), json!("raise"), json!(0.9), json!(0.0))).unwrap();
+    assert_eq!(db.list_study_reviews(50, None).unwrap(), ext.list_study_reviews(50, None).unwrap());
+    assert_eq!(db.study_summary().unwrap(), ext.study_summary().unwrap());
+}

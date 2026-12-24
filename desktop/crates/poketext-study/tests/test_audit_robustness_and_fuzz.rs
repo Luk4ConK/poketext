@@ -997,3 +997,64 @@ fn batched_import_equals_hand_by_hand_import() {
     let other = import_hand_histories(&batched.svc, &json!({"text": PS_SIDE_POT, "limit": 1})).unwrap();
     assert_eq!((&other["total_hands"], &other["imported"]), (&json!(1), &json!(1)));
 }
+
+#[test]
+fn parallel_import_is_deterministic_and_matches_sequential_parity() {
+    use poketext_study::study::service::{StudyService, STUDY_SEED};
+
+    let mut parts: Vec<String> = generate_synthetic_export(120)
+        .split("\n\n\n")
+        .map(String::from)
+        .collect();
+    // Intra-chunk duplicate of a valid hand.
+    parts.insert(5, parts[2].clone());
+    // Failed hand repeated twice in the SAME chunk (must fail both times, not duplicate).
+    parts.insert(12, PS_DEAD_BLIND.to_string());
+    parts.insert(14, PS_DEAD_BLIND.to_string());
+    // Parser error.
+    parts.insert(25, PS_TOURNAMENT.to_string());
+    // Cross-chunk duplicate.
+    parts.insert(60, parts[0].clone());
+    let text = parts.join("\n\n\n");
+
+    let run = |svc: &StudyService| {
+        let (mut offset, mut out) = (json!(0), Vec::new());
+        while !offset.is_null() {
+            let r = import_hand_histories(svc, &json!({"text": text, "offset": offset, "limit": 40})).unwrap();
+            offset = r["next_offset"].clone();
+            out.push(r);
+        }
+        out
+    };
+
+    // Reference: sequential hand-by-hand import (StudyService::new -> parallel_import = false).
+    let dir = tempfile::tempdir().unwrap();
+    let seq_db = std::sync::Arc::new(poketext_storage::PoketextDb::open(dir.path().join("seq.db")).unwrap());
+    let seq_mgr = poketext_tables::CustomTableManager::new(
+        std::sync::Arc::new(StubDecider),
+        None,
+        None,
+        Some(seq_db.clone()),
+        STUDY_SEED,
+    );
+    let seq_svc = StudyService::new(seq_mgr, Some(seq_db.clone()));
+    let seq_out = run(&seq_svc);
+    let seq_stored = stored(&seq_db);
+
+    // Run parallel import 3 times across fresh disk DBs and assert 100% deterministic parity.
+    for trial in 0..3 {
+        let par_db = std::sync::Arc::new(
+            poketext_storage::PoketextDb::open(dir.path().join(format!("par_{trial}.db"))).unwrap(),
+        );
+        let modeler = std::sync::Arc::new(poketext_storage::OpponentModeler::new(par_db.clone()));
+        let par_svc = StudyService::with_decider(
+            std::sync::Arc::new(StubDecider),
+            None,
+            Some(modeler),
+            Some(par_db.clone()),
+        );
+        let par_out = run(&par_svc);
+        assert_eq!(par_out, seq_out, "parallel responses diverged on trial {trial}");
+        assert_eq!(stored(&par_db), seq_stored, "parallel DB rows diverged on trial {trial}");
+    }
+}

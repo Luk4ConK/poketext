@@ -206,6 +206,7 @@ fn main() {
         }
     }
     let modeler = OpponentModeler::new(d.db().clone());
+    let roster_path = d.dir.path().join("bench.db");
     bench("roster: list_players x100", 100, || (), |_| {
         (0..100).map(|_| d.db().list_players().unwrap().as_array().unwrap().len()).sum::<usize>()
     });
@@ -215,6 +216,31 @@ fn main() {
                 std::hint::black_box(OpponentModel::get_profile(&modeler, p["player_id"].as_str().unwrap()));
             }
         }
+    });
+    bench("roster: bulk_player_profiles x20 (warm, typed)", 20, || (), |_| {
+        for _ in 0..20 {
+            std::hint::black_box(modeler.bulk_player_profiles().unwrap());
+        }
+    });
+    bench("roster: bulk_player_profiles_json x20 (warm)", 20, || (), |_| {
+        for _ in 0..20 {
+            std::hint::black_box(modeler.bulk_player_profiles_json().unwrap());
+        }
+    });
+    bench("roster: 51 per-player profiles (cold reopen)", 51, || {
+        let cold_db = Arc::new(PoketextDb::open(&roster_path).unwrap());
+        let cold_m = OpponentModeler::new(cold_db.clone());
+        (cold_db, cold_m)
+    }, |(cold_db, cold_m)| {
+        for p in cold_db.list_players().unwrap().as_array().unwrap() {
+            std::hint::black_box(cold_m.profile(p["player_id"].as_str().unwrap()).unwrap());
+        }
+    });
+    bench("roster: bulk_player_profiles (cold reopen)", 51, || {
+        let cold_db = Arc::new(PoketextDb::open(&roster_path).unwrap());
+        OpponentModeler::new(cold_db)
+    }, |cold_m| {
+        std::hint::black_box(cold_m.bulk_player_profiles().unwrap().len())
     });
 
     let mut n = 0;
@@ -271,5 +297,18 @@ fn main() {
         for _ in 0..10 {
             std::hint::black_box(svc.list_reviews(500, None).unwrap());
         }
+    });
+    let journal_path = d.dir.path().join("bench.db");
+    bench("journal: cold study_summary", 1, || PoketextDb::open(&journal_path).unwrap(), |cold| {
+        std::hint::black_box(cold.study_summary().unwrap())
+    });
+    bench("journal: cold list_study_reviews(500)", 1, || PoketextDb::open(&journal_path).unwrap(), |cold| {
+        std::hint::black_box(cold.list_study_reviews(500, None).unwrap())
+    });
+    bench("journal: cold list_reviews(500)", 1, || {
+        let cold = Arc::new(PoketextDb::open(&journal_path).unwrap());
+        StudyService::with_decider(Arc::new(StubDecider), None, None, Some(cold))
+    }, |cold_svc| {
+        std::hint::black_box(cold_svc.list_reviews(500, None).unwrap())
     });
 }

@@ -15,7 +15,6 @@ use poketext_tables::CustomTableManager;
 use serde_json::{json, Map, Value};
 
 use crate::history::importer::ParsedExport;
-use crate::history::store::{ImportModel, ImportStore};
 use crate::study::replay::reconstruct_street_actions;
 use crate::study::service_helpers::{
     build_create_payload, evaluate_decision, review_record, street_is_postflop, value_as_f64_or,
@@ -73,9 +72,9 @@ pub struct StudyService {
     /// Serialises multi-step replays (Python `router_lock`). Share one with the live managers
     /// via [`StudyService::with_lock`] when the decider is not safe to call concurrently.
     pub lock: Arc<Mutex<()>>,
-    /// The manager's store when built by [`StudyService::with_decider`]; lets the importer write
-    /// a whole chunk of hands in one transaction.
-    pub(crate) import_store: Option<Arc<ImportStore>>,
+    /// True when constructed via [`StudyService::with_decider`] with a database, so the manager
+    /// persists straight to `self.db` and bulk non-review imports may replay in parallel.
+    pub(crate) parallel_import: bool,
     /// Last export being imported chunk by chunk (see `history::importer`).
     pub(crate) parsed_export: Mutex<Option<Arc<ParsedExport>>>,
 }
@@ -87,7 +86,7 @@ impl StudyService {
             manager,
             db,
             lock: Arc::new(Mutex::new(())),
-            import_store: None,
+            parallel_import: false,
             parsed_export: Mutex::new(None),
         }
     }
@@ -100,16 +99,10 @@ impl StudyService {
         opponent_model: Option<Arc<dyn OpponentModel>>,
         db: Option<Arc<PoketextDb>>,
     ) -> Self {
-        let import_store = db.clone().map(ImportStore::new).map(Arc::new);
-        let store = import_store.clone().map(|s| s as Arc<dyn HandStore>);
-        let opponent_model = match (opponent_model, &import_store) {
-            (Some(model), Some(store)) => {
-                Some(Arc::new(ImportModel { model, store: store.clone() }) as Arc<dyn OpponentModel>)
-            }
-            (model, _) => model,
-        };
+        let parallel_import = db.is_some();
+        let store = db.clone().map(|d| d as Arc<dyn HandStore>);
         let manager = CustomTableManager::new(ai, advisor, opponent_model, store, STUDY_SEED);
-        Self { import_store, ..Self::new(manager, db) }
+        Self { parallel_import, ..Self::new(manager, db) }
     }
 
     /// Use an external lock (e.g. the app-wide router lock) instead of the private one.
@@ -273,25 +266,25 @@ impl StudyService {
             notes,
         );
         let review_id = db.record_study_review(&record)?;
-        Ok(json!({
-            "id": review_id,
-            "spot": spot,
-            "advisor": advisor,
-            "comparison": comparison,
-            "replayed_actions": actions,
-            "hero_action": hero_action,
-            "warnings": warnings,
-        }))
+        let mut out = Map::with_capacity(7);
+        out.insert("id".into(), Value::from(review_id));
+        out.insert("spot".into(), spot);
+        out.insert("advisor".into(), advisor);
+        out.insert("comparison".into(), comparison);
+        out.insert("replayed_actions".into(), Value::Array(actions));
+        out.insert("hero_action".into(), hero_action.clone());
+        out.insert("warnings".into(), Value::Array(warnings));
+        Ok(Value::Object(out))
     }
 
     /// `GET /v1/study/reviews`: `{"reviews": [...], "summary": {...}}`. `limit` is used as is
     /// (api.py clamps it to 1..=500; see [`StudyService::list_reviews_query`]).
     pub fn list_reviews(&self, limit: i64, source: Option<&str>) -> Result<Value, StudyError> {
         let db = self.require_db()?;
-        Ok(json!({
-            "reviews": db.list_study_reviews(limit, source)?,
-            "summary": db.study_summary()?,
-        }))
+        let mut out = Map::with_capacity(2);
+        out.insert("reviews".into(), db.list_study_reviews(limit, source)?);
+        out.insert("summary".into(), db.study_summary()?);
+        Ok(Value::Object(out))
     }
 
     /// `delete_review(review_id)` -> `{"deleted": bool}`.
