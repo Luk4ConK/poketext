@@ -6,16 +6,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use poketext_core::cards::{card_to_str, evaluate_hand, hand_category_name, seeded_rng, Card};
+use poketext_core::cards::{hand_category_name, seeded_rng, Card};
 use poketext_core::schema::{
     classify_node_key, ActionEvent, ActionType, GameState, LegalAction, SeatState, Street,
 };
 use poketext_core::{Decider, HandRecord, HandStore, PoketextError, Result, TableRecord};
 use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 
+use crate::fast_eval::fast_eval_hole_board;
 use crate::util::{
-    cards_str, get_nn, py_float, py_round, py_str, sample, short_hex, strength_bucket, truthy, jr,
+    card_static, card_str, cards_str, get_nn, jr, py_float, py_round, py_str, short_hex,
+    strength_bucket, truthy,
 };
 
 const STREETS: [Street; 4] = Street::ALL;
@@ -161,8 +164,8 @@ impl InteractiveTableManager {
         g.hand_counters.insert(sid.clone(), hand_num);
         let human_is_btn = hand_num % 2 == 1;
 
-        let deck: Vec<Card> = (0..52).collect();
-        let cards = sample(&mut g.rng, &deck, 9)?;
+        let mut deck: [Card; 52] = core::array::from_fn(|i| i as u8);
+        let (cards, _) = deck.partial_shuffle(&mut g.rng, 9);
         let bb = 1.0;
         let sb = 0.5;
         let stack_chips = opts.starting_stack_bb * bb;
@@ -295,7 +298,7 @@ impl InteractiveTableManager {
             sess.street(),
             seat as i64,
             1,
-            [card_to_str(hole.0)?, card_to_str(hole.1)?],
+            [card_str(hole.0), card_str(hole.1)],
             cards_str(sess.visible_board()),
             seats,
         );
@@ -486,13 +489,8 @@ impl InteractiveTableManager {
             payouts = [net_pot, 0.0];
             sess.winner_summary = format!("{} gana por fold (+{:.2} bb)", who(0), net_pot);
         } else {
-            let ev = |h: (Card, Card)| {
-                let mut v = vec![h.0, h.1];
-                v.extend_from_slice(&sess.full_board);
-                evaluate_hand(&v)
-            };
-            let s0 = ev(hole_by_seat[0]);
-            let s1 = ev(hole_by_seat[1]);
+            let s0 = fast_eval_hole_board(hole_by_seat[0], &sess.full_board);
+            let s1 = fast_eval_hole_board(hole_by_seat[1], &sess.full_board);
             if s0 > s1 {
                 payouts = [net_pot, 0.0];
                 won_players.push(sess.pid(0).to_string());
@@ -527,7 +525,7 @@ impl InteractiveTableManager {
                         .unwrap_or(json!(0.0));
                     showdowns.push(json!({
                         "player_id": pid,
-                        "hole_cards": format!("{}{}", card_to_str(h.0)?, card_to_str(h.1)?),
+                        "hole_cards": format!("{}{}", card_static(h.0), card_static(h.1)),
                         "strength_bucket": strength_bucket(h, &sess.full_board),
                         "final_bet_frac": last_bet,
                     }));

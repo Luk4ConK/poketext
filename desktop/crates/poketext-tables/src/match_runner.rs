@@ -5,19 +5,26 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use poketext_core::cards::{card_to_str, evaluate_hand, seeded_rng, Card};
+use poketext_core::cards::{seeded_rng, Card};
 use poketext_core::schema::{
     classify_node_key, ActionEvent, ActionType, GameState, LegalAction, SeatState, Street,
 };
 use poketext_core::{HandRecord, HandStore, PoketextError, Result, TableRecord};
 use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use serde_json::{json, Value};
 
 use crate::baselines::PokerAgent;
+use crate::fast_eval::{fast_eval_hole_board, fast_hu_equity};
 use crate::stats::{summarize_match, HandOutcome, MatchSummary};
-use crate::util::{cards_str, py_round, sample, strength_bucket};
+use crate::util::{card_static, card_str, cards_str, py_round, strength_bucket};
 
 const STREETS: [Street; 4] = Street::ALL;
+const FULL_DECK: [Card; 52] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51,
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchConfig {
@@ -55,76 +62,15 @@ impl Default for MatchConfig {
     }
 }
 
-fn eval7(hole: (Card, Card), board: &[Card]) -> u32 {
-    let mut v = Vec::with_capacity(7);
-    v.push(hole.0);
-    v.push(hole.1);
-    v.extend_from_slice(board);
-    evaluate_hand(&v)
-}
-
-fn cmp_score(s0: u32, s1: u32) -> f64 {
-    if s0 > s1 {
-        1.0
-    } else if s0 == s1 {
-        0.5
-    } else {
-        0.0
-    }
-}
-
 /// Equity of h0 vs h1 on `board` (exact on turn/river and on the flop when samples >= 990, MC otherwise).
-pub fn exact_or_mc_hu_equity(h0: (Card, Card), h1: (Card, Card), board: &[Card], mc_samples: usize, rng: &mut StdRng) -> f64 {
-    let n_board = board.len();
-    let mut dead = [false; 52];
-    for c in [h0.0, h0.1, h1.0, h1.1].iter().chain(board.iter()) {
-        dead[*c as usize] = true;
-    }
-    let deck: Vec<Card> = (0..52u8).filter(|c| !dead[*c as usize]).collect();
-    let mut b5: Vec<Card> = Vec::with_capacity(5);
-
-    if n_board == 5 {
-        return cmp_score(eval7(h0, board), eval7(h1, board));
-    }
-    if n_board == 4 {
-        let mut wins = 0.0;
-        for &r in &deck {
-            b5.clear();
-            b5.extend_from_slice(board);
-            b5.push(r);
-            wins += cmp_score(eval7(h0, &b5), eval7(h1, &b5));
-        }
-        return wins / deck.len() as f64;
-    }
-    if n_board == 3 && mc_samples >= 990 {
-        let mut wins = 0.0;
-        let mut total = 0usize;
-        for i in 0..deck.len() {
-            for j in (i + 1)..deck.len() {
-                b5.clear();
-                b5.extend_from_slice(board);
-                b5.push(deck[i]);
-                b5.push(deck[j]);
-                wins += cmp_score(eval7(h0, &b5), eval7(h1, &b5));
-                total += 1;
-            }
-        }
-        return wins / total as f64;
-    }
-    let needed = 5 - n_board;
-    if mc_samples == 0 {
-        return 0.5;
-    }
-    let mut wins = 0.0;
-    let mut pool = deck.clone();
-    for _ in 0..mc_samples {
-        let (runout, _) = rand::seq::SliceRandom::partial_shuffle(&mut pool[..], rng, needed);
-        b5.clear();
-        b5.extend_from_slice(board);
-        b5.extend_from_slice(runout);
-        wins += cmp_score(eval7(h0, &b5), eval7(h1, &b5));
-    }
-    wins / mc_samples as f64
+pub fn exact_or_mc_hu_equity(
+    h0: (Card, Card),
+    h1: (Card, Card),
+    board: &[Card],
+    mc_samples: usize,
+    rng: &mut StdRng,
+) -> f64 {
+    fast_hu_equity(h0, h1, board, mc_samples, rng)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,6 +136,7 @@ fn play_single_hu_hand(
     hand_id: &str,
     deal_id: i64,
     seat_assignment: i64,
+    names: &[String; 2],
     agent_btn: &mut dyn PokerAgent,
     agent_bb: &mut dyn PokerAgent,
     hero_is_btn: bool,
@@ -204,10 +151,14 @@ fn play_single_hu_hand(
     let bb = cfg.big_blind;
     let sb = cfg.small_blind;
     let stack_chips = cfg.starting_stack_bb * bb;
+    let record_db = db.is_some();
 
-    let names = [agent_bb.name(), agent_btn.name()];
     let agents: [&mut dyn PokerAgent; 2] = [agent_bb, agent_btn];
     let hole_by_seat = [bb_cards, btn_cards];
+    let hole_strs = [
+        [card_str(bb_cards.0), card_str(bb_cards.1)],
+        [card_str(btn_cards.0), card_str(btn_cards.1)],
+    ];
     let hero_seat: usize = if hero_is_btn { 1 } else { 0 };
 
     let mut stacks = [stack_chips - bb, stack_chips - sb];
@@ -215,31 +166,74 @@ fn play_single_hu_hand(
     let mut committed_street = [bb, sb];
     let mut in_hand = [true, true];
     let mut all_in = [stacks[0] <= 1e-9, stacks[1] <= 1e-9];
-    let mut actions: Vec<ActionEvent> = Vec::new();
     let mut action_logs: Vec<Value> = Vec::new();
     let mut acted_at_bet = [0.0f64; 2];
-    let mut hero_tiers: Vec<String> = Vec::new();
-    let mut hero_latencies: Vec<f64> = Vec::new();
+    let mut hero_tiers: Vec<String> = Vec::with_capacity(4);
+    let mut hero_latencies: Vec<f64> = Vec::with_capacity(4);
 
-    let mut pot_at_street_deal: Vec<(Street, f64)> = Vec::new();
+    // Reuse one GameState across the whole hand to eliminate per-action Vec/String churn.
+    let mut state = GameState::new(
+        hand_id,
+        Street::Preflop,
+        1,
+        1,
+        [String::new(), String::new()],
+        Vec::with_capacity(5),
+        vec![
+            SeatState {
+                seat: 0,
+                player_id: names[0].clone(),
+                stack: py_round(stacks[0], 6),
+                committed_street: py_round(committed_street[0], 6),
+                committed_total: py_round(committed_total[0], 6),
+                in_hand: true,
+                all_in: all_in[0],
+            },
+            SeatState {
+                seat: 1,
+                player_id: names[1].clone(),
+                stack: py_round(stacks[1], 6),
+                committed_street: py_round(committed_street[1], 6),
+                committed_total: py_round(committed_total[1], 6),
+                in_hand: true,
+                all_in: all_in[1],
+            },
+        ],
+    );
+    state.game_type = "nlhe_hu".into();
+    state.actions = Vec::with_capacity(16);
+    state.legal_actions = Vec::with_capacity(3);
+    state.small_blind = sb;
+    state.big_blind = bb;
+    state.rake_pct = cfg.rake_pct;
+    state.rake_cap = cfg.rake_cap_bb * bb;
+
+    let mut pot_at_street_deal: [Option<f64>; 4] = [None; 4];
     let mut all_in_street: Option<Street> = None;
     let mut final_street = Street::Preflop;
 
     for (s_idx, &street) in STREETS.iter().enumerate() {
         final_street = street;
-        let cur_board = &full_board[..street.expected_board_len()];
+        let target_board_len = street.expected_board_len();
 
         if s_idx > 0 {
-            pot_at_street_deal.push((street, committed_total[0] + committed_total[1]));
+            pot_at_street_deal[s_idx] = Some(committed_total[0] + committed_total[1]);
             committed_street = [0.0, 0.0];
         }
 
-        if (all_in[0] && all_in[1]) || ((all_in[0] || all_in[1]) && (committed_total[0] - committed_total[1]).abs() < 1e-9) {
+        if (all_in[0] && all_in[1])
+            || ((all_in[0] || all_in[1]) && (committed_total[0] - committed_total[1]).abs() < 1e-9)
+        {
             if all_in_street.is_none() {
                 all_in_street = Some(STREETS[s_idx.saturating_sub(1)]);
             }
             continue;
         }
+
+        while state.board.len() < target_board_len {
+            state.board.push(card_str(full_board[state.board.len()]));
+        }
+        state.street = street;
 
         let mut actor: usize = if s_idx == 0 { 1 } else { 0 };
         let mut acted_since_agg = [false, false];
@@ -250,7 +244,10 @@ fn play_single_hu_hand(
             if !in_hand[0] || !in_hand[1] || all_in[actor] {
                 break;
             }
-            if acted_since_agg[actor] && acted_since_agg[opp] && (committed_street[0] - committed_street[1]).abs() < 1e-9 {
+            if acted_since_agg[actor]
+                && acted_since_agg[opp]
+                && (committed_street[0] - committed_street[1]).abs() < 1e-9
+            {
                 break;
             }
 
@@ -258,65 +255,54 @@ fn play_single_hu_hand(
             let max_commit_street = committed_street[actor] + stacks[actor];
             let raise_reopened = !acted_since_agg[actor]
                 || committed_street[opp] - acted_at_bet[actor] + 1e-9 >= last_raise_delta;
-            let mut legal: Vec<LegalAction> = Vec::new();
+            state.legal_actions.clear();
             if to_call > 1e-9 {
-                legal.push(LegalAction::new(ActionType::Fold, 0.0, 0.0));
+                state.legal_actions.push(LegalAction::new(ActionType::Fold, 0.0, 0.0));
                 let call_target = committed_street[actor] + to_call.min(stacks[actor]);
-                legal.push(LegalAction::new(ActionType::Call, call_target, call_target));
+                state.legal_actions.push(LegalAction::new(ActionType::Call, call_target, call_target));
                 if stacks[actor] > to_call + 1e-9 && !all_in[opp] && raise_reopened {
                     let min_raise = max_commit_street.min(committed_street[opp] + bb.max(last_raise_delta));
-                    legal.push(LegalAction::new(ActionType::Raise, min_raise, max_commit_street));
+                    state.legal_actions.push(LegalAction::new(ActionType::Raise, min_raise, max_commit_street));
                 }
             } else {
-                legal.push(LegalAction::new(ActionType::Check, 0.0, 0.0));
+                state.legal_actions.push(LegalAction::new(ActionType::Check, 0.0, 0.0));
                 if stacks[actor] > 1e-9 && !all_in[opp] {
                     if committed_street[opp] > 1e-9 {
                         if raise_reopened {
                             let min_raise = max_commit_street.min(committed_street[opp] + bb.max(last_raise_delta));
-                            legal.push(LegalAction::new(ActionType::Raise, min_raise, max_commit_street));
+                            state.legal_actions.push(LegalAction::new(ActionType::Raise, min_raise, max_commit_street));
                         }
                     } else {
                         let min_bet = max_commit_street.min(committed_street[actor] + bb);
-                        legal.push(LegalAction::new(ActionType::Bet, min_bet, max_commit_street));
+                        state.legal_actions.push(LegalAction::new(ActionType::Bet, min_bet, max_commit_street));
                     }
                 }
             }
 
-            let seats: Vec<SeatState> = (0..2)
-                .map(|s| SeatState {
-                    seat: s as i64,
-                    player_id: names[s].clone(),
-                    stack: py_round(stacks[s], 6),
-                    committed_street: py_round(committed_street[s], 6),
-                    committed_total: py_round(committed_total[s], 6),
-                    in_hand: in_hand[s],
-                    all_in: all_in[s],
-                })
-                .collect();
-            let mut state = GameState::new(
-                hand_id,
-                street,
-                actor as i64,
-                1,
-                [card_to_str(hole_by_seat[actor].0)?, card_to_str(hole_by_seat[actor].1)?],
-                cards_str(cur_board),
-                seats,
-            );
-            state.game_type = "nlhe_hu".into();
-            state.actions = actions.clone();
-            state.legal_actions = legal;
-            state.small_blind = sb;
-            state.big_blind = bb;
-            state.rake_pct = cfg.rake_pct;
-            state.rake_cap = cfg.rake_cap_bb * bb;
+            state.hero_seat = actor as i64;
+            state.hole_cards[0].clone_from(&hole_strs[actor][0]);
+            state.hole_cards[1].clone_from(&hole_strs[actor][1]);
+            for s in 0..2 {
+                let seat = &mut state.seats[s];
+                seat.stack = py_round(stacks[s], 6);
+                seat.committed_street = py_round(committed_street[s], 6);
+                seat.committed_total = py_round(committed_total[s], 6);
+                seat.in_hand = in_hand[s];
+                seat.all_in = all_in[s];
+            }
 
-            let node_key = classify_node_key(&state);
-            let pot_before = bb.max(state.pot());
-            let eff_spr = state.effective_stack() / pot_before;
+            let pot_before = bb.max(committed_total[0] + committed_total[1]);
+            let (node_key, eff_spr) = if record_db {
+                let nk = classify_node_key(&state);
+                let pot_rounded = bb.max(state.pot());
+                (nk, state.effective_stack() / pot_rounded)
+            } else {
+                ("", 0.0)
+            };
 
             let decision = agents[actor].act(&state)?;
             if actor == hero_seat {
-                hero_tiers.push(decision.engine_tier.clone());
+                hero_tiers.push(decision.engine_tier);
                 hero_latencies.push(decision.latency_ms);
             }
 
@@ -333,18 +319,20 @@ fn play_single_hu_hand(
             }
             let amt = decision.amount;
             let mut bet_frac = 0.0;
-            let logged_act: String;
+            let logged_act: &'static str;
 
             if act == ActionType::Fold {
                 if to_call <= 1e-9 {
                     act = ActionType::Check;
                 } else {
                     in_hand[actor] = false;
-                    actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Fold, amount: 0.0 });
-                    action_logs.push(action_log(&names[actor], street, node_key, "fold", 0.0, eff_spr, decision.latency_ms, actor == hero_seat));
-                    let n = action_logs.len();
-                    if n >= 2 && is_aggr_log(&action_logs[n - 2]) {
-                        action_logs[n - 2]["caused_fold"] = json!(true);
+                    state.actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Fold, amount: 0.0 });
+                    if record_db {
+                        action_logs.push(action_log(&names[actor], street, node_key, "fold", 0.0, eff_spr, decision.latency_ms, actor == hero_seat));
+                        let n = action_logs.len();
+                        if n >= 2 && is_aggr_log(&action_logs[n - 2]) {
+                            action_logs[n - 2]["caused_fold"] = json!(true);
+                        }
                     }
                     break;
                 }
@@ -359,32 +347,32 @@ fn play_single_hu_hand(
                     stacks[actor] = 0.0;
                     all_in[actor] = true;
                 }
-                actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Call, amount: committed_street[actor] });
+                state.actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Call, amount: committed_street[actor] });
             };
 
             if act == ActionType::Check {
-                actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Check, amount: 0.0 });
+                state.actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Check, amount: 0.0 });
                 acted_since_agg[actor] = true;
                 acted_at_bet[actor] = committed_street[actor];
-                logged_act = "check".into();
+                logged_act = "check";
             } else if act == ActionType::Call {
                 put_call(&mut stacks, &mut committed_street, &mut committed_total, &mut all_in);
                 acted_since_agg[actor] = true;
                 acted_at_bet[actor] = committed_street[actor];
-                logged_act = "call".into();
+                logged_act = "call";
             } else {
                 let mut target = committed_street[actor].max(max_commit_street.min(amt));
                 if target <= committed_street[opp] + 1e-9 && to_call > 1e-9 {
                     put_call(&mut stacks, &mut committed_street, &mut committed_total, &mut all_in);
                     acted_since_agg[actor] = true;
-                    logged_act = "call".into();
+                    logged_act = "call";
                 } else if committed_street[opp] <= 1e-9 {
                     let min_bet_target = max_commit_street.min(committed_street[actor] + bb);
                     if target <= committed_street[actor] + 1e-9 {
-                        actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Check, amount: 0.0 });
+                        state.actions.push(ActionEvent { street, seat: actor as i64, action: ActionType::Check, amount: 0.0 });
                         acted_since_agg[actor] = true;
                         acted_at_bet[actor] = committed_street[actor];
-                        logged_act = "check".into();
+                        logged_act = "check";
                     } else {
                         target = min_bet_target.max(max_commit_street.min(target));
                         let add = target - committed_street[actor];
@@ -400,11 +388,11 @@ fn play_single_hu_hand(
                         } else {
                             ActionType::Bet
                         };
-                        actions.push(ActionEvent { street, seat: actor as i64, action: ev_act, amount: committed_street[actor] });
+                        state.actions.push(ActionEvent { street, seat: actor as i64, action: ev_act, amount: committed_street[actor] });
                         acted_since_agg[actor] = true;
                         acted_at_bet[actor] = target;
                         acted_since_agg[opp] = false;
-                        logged_act = ev_act.as_str().into();
+                        logged_act = ev_act.as_str();
                     }
                 } else {
                     let min_raise_target = max_commit_street.min(committed_street[opp] + bb.max(last_raise_delta));
@@ -428,17 +416,19 @@ fn play_single_hu_hand(
                     } else {
                         ActionType::Raise
                     };
-                    actions.push(ActionEvent { street, seat: actor as i64, action: ev_act, amount: committed_street[actor] });
+                    state.actions.push(ActionEvent { street, seat: actor as i64, action: ev_act, amount: committed_street[actor] });
                     acted_since_agg[actor] = true;
                     acted_at_bet[actor] = target;
                     if full_raise || !acted_since_agg[opp] {
                         acted_since_agg[opp] = false;
                     }
-                    logged_act = ev_act.as_str().into();
+                    logged_act = ev_act.as_str();
                 }
             }
 
-            action_logs.push(action_log(&names[actor], street, node_key, &logged_act, bet_frac, eff_spr, decision.latency_ms, actor == hero_seat));
+            if record_db {
+                action_logs.push(action_log(&names[actor], street, node_key, logged_act, bet_frac, eff_spr, decision.latency_ms, actor == hero_seat));
+            }
 
             if all_in[0] && all_in[1] {
                 if all_in_street.is_none() {
@@ -472,21 +462,29 @@ fn play_single_hu_hand(
 
     let went_to_showdown = in_hand[0] && in_hand[1];
     let mut won_sd_players: Vec<String> = Vec::new();
+    let mut river_scores: Option<(u32, u32)> = None;
     let payouts = if !in_hand[0] {
         [0.0, net_pot]
     } else if !in_hand[1] {
         [net_pot, 0.0]
     } else {
-        let s0 = eval7(hole_by_seat[0], &full_board);
-        let s1 = eval7(hole_by_seat[1], &full_board);
+        let s0 = fast_eval_hole_board(hole_by_seat[0], &full_board);
+        let s1 = fast_eval_hole_board(hole_by_seat[1], &full_board);
+        river_scores = Some((s0, s1));
         if s0 > s1 {
-            won_sd_players.push(names[0].clone());
+            if record_db {
+                won_sd_players.push(names[0].clone());
+            }
             [net_pot, 0.0]
         } else if s1 > s0 {
-            won_sd_players.push(names[1].clone());
+            if record_db {
+                won_sd_players.push(names[1].clone());
+            }
             [0.0, net_pot]
         } else {
-            won_sd_players.extend([names[0].clone(), names[1].clone()]);
+            if record_db {
+                won_sd_players.extend([names[0].clone(), names[1].clone()]);
+            }
             [0.5 * net_pot, 0.5 * net_pot]
         }
     };
@@ -495,20 +493,39 @@ fn play_single_hu_hand(
     let hero_hole = hole_by_seat[hero_seat];
     let opp_hole = hole_by_seat[1 - hero_seat];
 
-    let dealt = |st: Street| pot_at_street_deal.iter().find(|(s, _)| *s == st).map(|(_, p)| *p);
-    let eq_pre = exact_or_mc_hu_equity(hero_hole, opp_hole, &[], cfg.aivat_mc_samples, eval_rng);
-    let mut eq_by_street: Vec<(Street, f64)> = vec![(Street::Preflop, eq_pre)];
-    for (st, n) in [(Street::Flop, 3), (Street::Turn, 4), (Street::River, 5)] {
-        if dealt(st).is_some() {
-            let e = exact_or_mc_hu_equity(hero_hole, opp_hole, &full_board[..n], cfg.aivat_mc_samples, eval_rng);
-            eq_by_street.push((st, e));
+    let eq_pre = fast_hu_equity(hero_hole, opp_hole, &[], cfg.aivat_mc_samples, eval_rng);
+    let mut eq_by_street: [Option<f64>; 4] = [Some(eq_pre), None, None, None];
+    for (s_idx, n) in [(1usize, 3usize), (2, 4), (3, 5)] {
+        if pot_at_street_deal[s_idx].is_some() {
+            let e = if s_idx == 3 {
+                if let Some((s0, s1)) = river_scores {
+                    let (hs, os) = if hero_seat == 0 { (s0, s1) } else { (s1, s0) };
+                    if hs > os {
+                        1.0
+                    } else if hs == os {
+                        0.5
+                    } else {
+                        0.0
+                    }
+                } else {
+                    fast_hu_equity(hero_hole, opp_hole, &full_board[..n], cfg.aivat_mc_samples, eval_rng)
+                }
+            } else {
+                fast_hu_equity(hero_hole, opp_hole, &full_board[..n], cfg.aivat_mc_samples, eval_rng)
+            };
+            eq_by_street[s_idx] = Some(e);
         }
     }
-    let eq_of = |st: Street| eq_by_street.iter().find(|(s, _)| *s == st).map(|(_, e)| *e);
 
     let all_in_ev_bb = match all_in_street {
         Some(ais) if went_to_showdown && ais != Street::River => {
-            let eq_at_allin = eq_of(ais).unwrap_or(eq_pre);
+            let idx = match ais {
+                Street::Preflop => 0,
+                Street::Flop => 1,
+                Street::Turn => 2,
+                Street::River => 3,
+            };
+            let eq_at_allin = eq_by_street[idx].unwrap_or(eq_pre);
             (eq_at_allin * net_pot - committed_total[hero_seat]) / bb
         }
         _ => hero_net_bb,
@@ -516,9 +533,9 @@ fn play_single_hu_hand(
 
     let mut aivat_control = cfg.aivat_preflop_scale_bb * (eq_pre - 0.5);
     let mut prev_eq = eq_pre;
-    for st in [Street::Flop, Street::Turn, Street::River] {
-        if let Some(pot) = dealt(st) {
-            let cur_eq = eq_of(st).unwrap_or(prev_eq);
+    for s_idx in 1..4 {
+        if let Some(pot) = pot_at_street_deal[s_idx] {
+            let cur_eq = eq_by_street[s_idx].unwrap_or(prev_eq);
             aivat_control += (pot / bb) * (cur_eq - prev_eq);
             prev_eq = cur_eq;
         }
@@ -538,13 +555,13 @@ fn play_single_hu_hand(
                 let h = hole_by_seat[seat];
                 showdowns.push(json!({
                     "player_id": pid,
-                    "hole_cards": format!("{}{}", card_to_str(h.0)?, card_to_str(h.1)?),
+                    "hole_cards": format!("{}{}", card_static(h.0), card_static(h.1)),
                     "strength_bucket": strength_bucket(h, &full_board),
                     "final_bet_frac": last_bet,
                 }));
             }
         }
-        let saw_flop = if dealt(Street::Flop).is_some() { names.to_vec() } else { Vec::new() };
+        let saw_flop = if pot_at_street_deal[1].is_some() { names.to_vec() } else { Vec::new() };
         db.record_hand(&HandRecord {
             hand_id: format!("{}_{}", cfg.table_id, hand_id),
             table_id: cfg.table_id.clone(),
@@ -584,7 +601,7 @@ fn play_single_hu_hand(
             deal_id,
             seat_assignment,
             hero_seat,
-            names: &names,
+            names,
             hole_by_seat,
             board: full_board,
             starting_stack: stack_chips,
@@ -594,7 +611,7 @@ fn play_single_hu_hand(
             rake,
             in_hand,
             final_street,
-            actions: &actions,
+            actions: &state.actions,
             outcome: &outcome,
         });
     }
@@ -634,7 +651,13 @@ fn run_match_inner(
     let cfg = config;
     let mut deck_rng = seeded_rng(cfg.seed);
     let mut eval_rng = seeded_rng(cfg.seed.wrapping_add(99991));
-    let mut outcomes: Vec<HandOutcome> = Vec::new();
+    let total_hands = if cfg.duplicate { cfg.num_deals * 2 } else { cfg.num_deals };
+    let mut outcomes: Vec<HandOutcome> = Vec::with_capacity(total_hands);
+
+    let hero_name = hero.name();
+    let villain_name = villain.name();
+    let names_hero_btn = [villain_name.clone(), hero_name.clone()];
+    let names_hero_bb = [hero_name.clone(), villain_name.clone()];
 
     if let Some(db) = &db {
         db.upsert_table(&TableRecord {
@@ -667,9 +690,9 @@ fn run_match_inner(
         Ok(())
     };
 
-    let full_deck: Vec<Card> = (0..52u8).collect();
     for deal_id in 0..cfg.num_deals {
-        let cards = sample(&mut deck_rng, &full_deck, 9)?;
+        let mut deck = FULL_DECK;
+        let (cards, _) = deck.partial_shuffle(&mut deck_rng, 9);
         let h_btn = (cards[0], cards[1]);
         let h_bb = (cards[2], cards[3]);
         let board = [cards[4], cards[5], cards[6], cards[7], cards[8]];
@@ -678,6 +701,7 @@ fn run_match_inner(
             &format!("d{deal_id}_a"),
             deal_id as i64,
             0,
+            &names_hero_btn,
             &mut *hero,
             &mut *villain,
             true,
@@ -697,6 +721,7 @@ fn run_match_inner(
                 &format!("d{deal_id}_b"),
                 deal_id as i64,
                 1,
+                &names_hero_bb,
                 &mut *villain,
                 &mut *hero,
                 false,
@@ -717,6 +742,6 @@ fn run_match_inner(
         fh.flush().map_err(|e| PoketextError::Other(e.into()))?;
     }
 
-    let summary = summarize_match(&outcomes, &hero.name(), &villain.name());
+    let summary = summarize_match(&outcomes, &hero_name, &villain_name);
     Ok((summary, outcomes))
 }

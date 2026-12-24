@@ -6,14 +6,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use poketext_core::cards::{card_from_str, estimate_equity, seeded_rng};
+use poketext_core::cards::seeded_rng;
 use poketext_core::schema::{ActionType, DecisionResponse, GameState, LegalAction, Street};
 use poketext_core::{Decider, PoketextError, Result};
 use rand::rngs::StdRng;
 use rand::Rng;
 use serde_json::Map;
 
-use crate::util::{choice, py_round};
+use crate::fast_eval::fast_estimate_equity_random;
+use crate::util::{choice, fast_card_from_str, py_round};
 
 /// Protocol-level agent (receives a structured `GameState`, returns a `DecisionResponse`).
 pub trait PokerAgent: Send {
@@ -47,6 +48,7 @@ impl PokerAgent for RouterAgent {
 }
 
 /// Quick Chen-inspired preflop strength score in [0, 1].
+#[inline]
 pub fn preflop_strength_score(c1: u8, c2: u8) -> f64 {
     let (r1, s1) = ((c1 >> 2) as i32, c1 & 3);
     let (r2, s2) = ((c2 >> 2) as i32, c2 & 3);
@@ -69,7 +71,15 @@ pub fn preflop_strength_score(c1: u8, c2: u8) -> f64 {
     score.clamp(0.0, 1.0)
 }
 
-fn simple_response(state: &GameState, act: ActionType, amount: f64, tier: String, latency_ms: f64, with_ev: bool) -> DecisionResponse {
+#[inline]
+fn simple_response(
+    state: &GameState,
+    act: ActionType,
+    amount: f64,
+    tier: String,
+    latency_ms: f64,
+    with_ev: bool,
+) -> DecisionResponse {
     DecisionResponse {
         hand_id: state.hand_id.clone(),
         recommended_action: act,
@@ -87,6 +97,7 @@ fn simple_response(state: &GameState, act: ActionType, amount: f64, tier: String
 /// Parametric heuristic opponent (Python `_HeuristicBaseline`).
 pub struct HeuristicBaseline {
     name: String,
+    tier: String,
     pub vpip_threshold: f64,
     pub aggression: f64,
     pub bluff_freq: f64,
@@ -106,8 +117,11 @@ impl HeuristicBaseline {
         seed: u64,
         equity_samples: usize,
     ) -> Self {
+        let name = agent_name.into();
+        let tier = format!("baseline_{name}");
         Self {
-            name: agent_name.into(),
+            name,
+            tier,
             vpip_threshold,
             aggression,
             bluff_freq,
@@ -188,24 +202,29 @@ impl PokerAgent for HeuristicBaseline {
 
     fn act(&mut self, state: &GameState) -> Result<DecisionResponse> {
         let t0 = Instant::now();
-        let c1 = card_from_str(&state.hole_cards[0])?;
-        let c2 = card_from_str(&state.hole_cards[1])?;
+        let c1 = fast_card_from_str(&state.hole_cards[0])?;
+        let c2 = fast_card_from_str(&state.hole_cards[1])?;
         state.try_hero()?;
         let to_call = state.to_call();
         let pot = state.big_blind.max(state.pot());
         let strength = if state.street == Street::Preflop {
             preflop_strength_score(c1, c2)
         } else {
-            let board = state.board.iter().map(|c| card_from_str(c)).collect::<Result<Vec<_>>>()?;
-            let n_opp = state.active_seats().len().saturating_sub(1).max(1);
-            estimate_equity((c1, c2), &board, None, n_opp, self.equity_samples, &mut self.rng)
+            let mut board = [0u8; 5];
+            let mut board_len = 0usize;
+            for c in state.board.iter().take(5) {
+                board[board_len] = fast_card_from_str(c)?;
+                board_len += 1;
+            }
+            let n_opp = state.seats.iter().filter(|s| s.in_hand).count().saturating_sub(1).max(1);
+            fast_estimate_equity_random((c1, c2), &board[..board_len], n_opp, self.equity_samples, &mut self.rng)
         };
         let (act, amount) = self.pick_action(state, &state.legal_actions, strength, to_call, pot);
         Ok(simple_response(
             state,
             act,
             amount,
-            format!("baseline_{}", self.name),
+            self.tier.clone(),
             t0.elapsed().as_secs_f64() * 1000.0,
             true,
         ))
@@ -215,6 +234,7 @@ impl PokerAgent for HeuristicBaseline {
 /// Tight for the first `switch_after_hands` hands, then maniacal tilt.
 pub struct NonStationaryTiltBaseline {
     switch: usize,
+    last_hand_id: String,
     seen_hands: HashSet<String>,
     nit: HeuristicBaseline,
     maniac: HeuristicBaseline,
@@ -225,6 +245,7 @@ impl NonStationaryTiltBaseline {
     pub fn new(switch_after_hands: usize, seed: u64, equity_samples: usize) -> Self {
         Self {
             switch: switch_after_hands,
+            last_hand_id: String::new(),
             seen_hands: HashSet::new(),
             nit: HeuristicBaseline::nit(seed, equity_samples),
             maniac: HeuristicBaseline::new("Tilted_Maniac", 0.18, 0.95, 0.48, 0.18, seed + 1, equity_samples),
@@ -237,7 +258,12 @@ impl PokerAgent for NonStationaryTiltBaseline {
         "NonStationary_Tilt_Baseline".into()
     }
     fn act(&mut self, state: &GameState) -> Result<DecisionResponse> {
-        self.seen_hands.insert(state.hand_id.clone());
+        if self.last_hand_id != state.hand_id {
+            self.last_hand_id.clone_from(&state.hand_id);
+            if self.seen_hands.len() <= self.switch && !self.seen_hands.contains(&state.hand_id) {
+                self.seen_hands.insert(state.hand_id.clone());
+            }
+        }
         if self.seen_hands.len() <= self.switch {
             self.nit.act(state)
         } else {
@@ -263,13 +289,16 @@ impl PokerAgent for RandomLegalBaseline {
         "RandomLegal_Baseline".into()
     }
     fn act(&mut self, state: &GameState) -> Result<DecisionResponse> {
-        let la = choice(&mut self.rng, &state.legal_actions)?.clone();
-        let amt = if la.action.is_aggressive() {
-            py_round(la.min_amount + self.rng.gen::<f64>() * (la.max_amount - la.min_amount).max(0.0), 4)
+        let la = choice(&mut self.rng, &state.legal_actions)?;
+        let action = la.action;
+        let min_amount = la.min_amount;
+        let max_amount = la.max_amount;
+        let amt = if action.is_aggressive() {
+            py_round(min_amount + self.rng.gen::<f64>() * (max_amount - min_amount).max(0.0), 4)
         } else {
-            la.min_amount
+            min_amount
         };
-        Ok(simple_response(state, la.action, amt, "baseline_random".into(), 0.0, false))
+        Ok(simple_response(state, action, amt, "baseline_random".into(), 0.0, false))
     }
 }
 

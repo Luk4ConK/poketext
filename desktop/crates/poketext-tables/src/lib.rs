@@ -69,6 +69,7 @@
 
 pub mod baselines;
 pub mod custom_table;
+pub(crate) mod fast_eval;
 pub mod match_runner;
 pub mod stats;
 pub mod table_session;

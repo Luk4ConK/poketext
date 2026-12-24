@@ -25,6 +25,7 @@ pub struct HandOutcome {
 }
 
 impl HandOutcome {
+    #[inline]
     pub fn aivat_net_bb(&self) -> f64 {
         self.hero_net_bb - self.aivat_control_bb
     }
@@ -122,11 +123,13 @@ impl MatchSummary {
     }
 }
 
+#[inline]
 fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
 
 /// `np.std(v, ddof=1)`.
+#[inline]
 fn std_ddof1(v: &[f64]) -> f64 {
     let n = v.len();
     if n < 2 {
@@ -185,28 +188,68 @@ pub fn hands_required_for_significance(edge_bb_per_100: f64, std_bb_per_100: f64
     (100.0 * (z * std_bb_per_100 / edge_bb_per_100).powi(2)).ceil() as i64
 }
 
+struct DealSlot<'a> {
+    first: Option<&'a HandOutcome>,
+    second: Option<&'a HandOutcome>,
+    count: u8,
+}
+
 pub fn summarize_match(outcomes: &[HandOutcome], hero_name: &str, villain_name: &str) -> MatchSummary {
-    let raw_arr: Vec<f64> = outcomes.iter().map(|o| o.hero_net_bb).collect();
-    let aiev_arr: Vec<f64> = outcomes.iter().map(|o| o.all_in_ev_bb).collect();
-    let aivat_arr: Vec<f64> = outcomes.iter().map(|o| o.aivat_net_bb()).collect();
+    let n = outcomes.len();
+    let mut raw_arr = Vec::with_capacity(n);
+    let mut aiev_arr = Vec::with_capacity(n);
+    let mut aivat_arr = Vec::with_capacity(n);
+    let mut by_deal: indexmap::IndexMap<i64, DealSlot<'_>> = indexmap::IndexMap::with_capacity(n / 2 + 1);
+    let mut all_lat: Vec<f64> = Vec::with_capacity(n * 2);
+    let mut tier_counts: Vec<(String, i64)> = Vec::new();
+    let mut by_street: Vec<(String, f64, usize)> = Vec::with_capacity(4);
+
+    for o in outcomes {
+        let aivat = o.aivat_net_bb();
+        raw_arr.push(o.hero_net_bb);
+        aiev_arr.push(o.all_in_ev_bb);
+        aivat_arr.push(aivat);
+
+        by_deal
+            .entry(o.deal_id)
+            .and_modify(|slot| {
+                slot.count = slot.count.saturating_add(1);
+                if slot.count == 2 {
+                    slot.second = Some(o);
+                }
+            })
+            .or_insert(DealSlot { first: Some(o), second: None, count: 1 });
+
+        all_lat.extend_from_slice(&o.hero_latencies_ms);
+        for t in &o.tiers_used {
+            match tier_counts.iter_mut().find(|(k, _)| k == t) {
+                Some((_, c)) => *c += 1,
+                None => tier_counts.push((t.clone(), 1)),
+            }
+        }
+        match by_street.iter_mut().find(|(k, _, _)| *k == o.final_street) {
+            Some((_, sum, cnt)) => {
+                *sum += aivat;
+                *cnt += 1;
+            }
+            None => by_street.push((o.final_street.clone(), aivat, 1)),
+        }
+    }
 
     let raw_est = estimate_from_per_hand(&raw_arr);
     let aiev_est = estimate_from_per_hand(&aiev_arr);
     let aivat_est = estimate_from_per_hand(&aivat_arr);
 
-    // Group duplicate pairs by deal_id (insertion order).
-    let mut by_deal: indexmap::IndexMap<i64, Vec<&HandOutcome>> = indexmap::IndexMap::new();
-    for o in outcomes {
-        by_deal.entry(o.deal_id).or_default().push(o);
-    }
-    let mut paired_raw = Vec::new();
-    let mut paired_aivat = Vec::new();
-    for pair in by_deal.values() {
-        if pair.len() == 2 {
-            let (a, b) = (pair[0].seat_assignment, pair[1].seat_assignment);
-            if (a == 0 && b == 1) || (a == 1 && b == 0) {
-                paired_raw.push(0.5 * (pair[0].hero_net_bb + pair[1].hero_net_bb));
-                paired_aivat.push(0.5 * (pair[0].aivat_net_bb() + pair[1].aivat_net_bb()));
+    let mut paired_raw = Vec::with_capacity(by_deal.len());
+    let mut paired_aivat = Vec::with_capacity(by_deal.len());
+    for slot in by_deal.values() {
+        if slot.count == 2 {
+            if let (Some(p0), Some(p1)) = (slot.first, slot.second) {
+                let (a, b) = (p0.seat_assignment, p1.seat_assignment);
+                if (a == 0 && b == 1) || (a == 1 && b == 0) {
+                    paired_raw.push(0.5 * (p0.hero_net_bb + p1.hero_net_bb));
+                    paired_aivat.push(0.5 * (p0.aivat_net_bb() + p1.aivat_net_bb()));
+                }
             }
         }
     }
@@ -223,31 +266,15 @@ pub fn summarize_match(outcomes: &[HandOutcome], hero_name: &str, villain_name: 
         _ => None,
     };
 
-    let mut all_lat: Vec<f64> = Vec::new();
-    let mut tier_counts: Vec<(String, i64)> = Vec::new();
-    let mut by_street: Vec<(String, Vec<f64>)> = Vec::new();
-    for o in outcomes {
-        all_lat.extend_from_slice(&o.hero_latencies_ms);
-        for t in &o.tiers_used {
-            match tier_counts.iter_mut().find(|(k, _)| k == t) {
-                Some((_, c)) => *c += 1,
-                None => tier_counts.push((t.clone(), 1)),
-            }
-        }
-        match by_street.iter_mut().find(|(k, _)| *k == o.final_street) {
-            Some((_, v)) => v.push(o.aivat_net_bb()),
-            None => by_street.push((o.final_street.clone(), vec![o.aivat_net_bb()])),
-        }
-    }
-    all_lat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    all_lat.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n_lat = all_lat.len();
     let p50 = if n_lat > 0 { all_lat[n_lat / 2] } else { 0.0 };
     let p95 = if n_lat > 0 { all_lat[(n_lat - 1).min((0.95 * n_lat as f64) as usize)] } else { 0.0 };
 
     let ev_by_street = by_street
         .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| (k, 100.0 * mean(&v)))
+        .filter(|(_, _, cnt)| *cnt > 0)
+        .map(|(k, sum, cnt)| (k, 100.0 * (sum / cnt as f64)))
         .collect();
 
     MatchSummary {
