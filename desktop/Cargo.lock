@@ -2317,11 +2317,13 @@ name = "poketext-study"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "memchr",
  "once_cell",
  "parking_lot",
  "poketext-core",
  "poketext-storage",
  "poketext-tables",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

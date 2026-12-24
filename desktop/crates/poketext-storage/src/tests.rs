@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use poketext_core::{HandRecord, HandStore, OpponentModel};
+use poketext_core::{HandRecord, HandStore, OpponentModel, TableRecord};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::{json, Value};
@@ -2278,4 +2278,239 @@ fn rnr_guidance_is_monotone_in_opponent_deviation_and_kl() {
     assert!(p_low.rnr_p > 0.0 && p_low.rnr_p < p_def.rnr_p);
     assert!(p_low.reason.contains("kl_budget_scaled"));
     approx(p_low.rnr_p, p_def.rnr_p * (0.10 / 0.25));
+}
+
+// ---------------------------------------------------------------------------
+// Batch ingest and modeler caches
+// ---------------------------------------------------------------------------
+
+/// Hands exercising every branch of the aggregate rules (odd casing, missing keys, repeated ids,
+/// non-string player ids, players that only appear as winners, ...).
+fn messy_hands(n: usize, seed: u64) -> Vec<HandRecord> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let pids = ["hero", "v1", "v2", "v3", "Ñandú", "", "v'4\"", "with space "];
+    let nodes = ["preflop_rfi", "flop_cbet", "flop_vs_cbet", "turn_barrel", "river_vs_bet", "custom_node"];
+    let acts = ["fold", "check", "call", "limp", "bet_33p", "BET", " Raise ", "raise_60p", "all_in", "shove"];
+    let streets = [json!("preflop"), json!("Flop "), json!("turn"), json!("river"), Value::Null];
+    let mut out: Vec<HandRecord> = Vec::new();
+    for i in 0..n {
+        let pid = |rng: &mut StdRng| match rng.gen_range(0..12) {
+            11 => json!(rng.gen_range(0..2)),
+            k => json!(pids[k % pids.len()]),
+        };
+        let actions = (0..rng.gen_range(0..9))
+            .map(|_| {
+                let mut a = json!({
+                    "player_id": pid(&mut rng),
+                    "node_key": nodes[rng.gen_range(0..nodes.len())],
+                    "action": acts[rng.gen_range(0..acts.len())],
+                    "bet_frac_pot": ([0.0, 0.33, 0.6, 1.0, 1.7][rng.gen_range(0..5)]),
+                    "decision_time_ms": ([0.0, 350.5, 1200.25][rng.gen_range(0..3)]),
+                    "is_hero": rng.gen_bool(0.3),
+                    "caused_fold": rng.gen_bool(0.4),
+                });
+                if rng.gen_bool(0.8) {
+                    a["street"] = streets[rng.gen_range(0..streets.len())].clone();
+                }
+                a
+            })
+            .collect();
+        let showdowns = (0..rng.gen_range(0..4))
+            .map(|_| {
+                json!({
+                    "player_id": pid(&mut rng),
+                    "hole_cards": "AhKd",
+                    "strength_bucket": (["air", "Medium-Value", "nuts", "??"][rng.gen_range(0..4)]),
+                    "final_bet_frac": ([0.0, 0.5, 0.9][rng.gen_range(0..3)]),
+                    "final_bet_bucket": (["small", "overbet", "bogus"][rng.gen_range(0..3)]),
+                })
+            })
+            .collect();
+        let names = |rng: &mut StdRng| {
+            rng.gen_bool(0.5).then(|| (0..rng.gen_range(0..3)).map(|_| pids[rng.gen_range(0..8)].to_string()).collect())
+        };
+        out.push(HandRecord {
+            // One hand in ten repeats an earlier id.
+            hand_id: if i > 0 && rng.gen_bool(0.1) { out[rng.gen_range(0..i)].hand_id.clone() } else { format!("m{seed}_{i}") },
+            table_id: ["", "t1", "t2"][rng.gen_range(0..3)].into(),
+            deal_id: i as i64,
+            board: ["As", "Kd", "7c", "2s", "9♥"][..rng.gen_range(0..=5)].iter().map(|c| c.to_string()).collect(),
+            pot_bb: rng.gen_range(1.0..90.0),
+            rake_bb: rng.gen_range(0.0..2.0),
+            final_street: ["preflop", " FLOP", "turn", "river", ""][rng.gen_range(0..5)].into(),
+            went_to_showdown: rng.gen_bool(0.5),
+            hero_id: ["hero", ""][rng.gen_bool(0.1) as usize].into(),
+            villain_id: pids[rng.gen_range(1..6)].into(),
+            hero_net_bb: [0.0, rng.gen_range(-60.0..60.0)][rng.gen_bool(0.9) as usize],
+            all_in_ev_bb: 1.5,
+            aivat_net_bb: -1.5,
+            actions,
+            showdowns: rng.gen_bool(0.8).then_some(showdowns),
+            saw_flop_players: names(&mut rng),
+            won_showdown_players: names(&mut rng),
+        });
+    }
+    out
+}
+
+/// Every row of every gameplay table, bit-exact, without the wall-clock columns.
+fn dump_rows(path: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut out = Vec::new();
+    for (table, order) in [
+        ("tables", "table_id"),
+        ("hands", "rowid"),
+        ("actions", "id"),
+        ("player_showdowns", "id"),
+        ("player_sizing_events", "player_id, sizing_bucket"),
+        ("player_node_stats", "player_id, node_key, action_group"),
+        ("player_sessions", "player_id"),
+    ] {
+        let mut st = conn.prepare(&format!("SELECT * FROM {table} ORDER BY {order}")).unwrap();
+        let names: Vec<String> = st.column_names().iter().map(|c| c.to_string()).collect();
+        let mut rows = st.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            let mut line = table.to_string();
+            for (i, name) in names.iter().enumerate() {
+                if !matches!(name.as_str(), "created_at" | "updated_at" | "last_updated") {
+                    line += &format!("|{:?}", r.get_ref(i).unwrap());
+                }
+            }
+            out.push(line);
+        }
+    }
+    out
+}
+
+#[test]
+fn record_hands_batch_writes_exactly_the_rows_of_record_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    for seed in 0..6u64 {
+        let hands = messy_hands(250, seed);
+        let (one, many) = (dir.path().join(format!("one{seed}.db")), dir.path().join(format!("many{seed}.db")));
+        let (db1, db2) = (PoketextDb::open(&one).unwrap(), PoketextDb::open(&many).unwrap());
+        for h in &hands {
+            db1.record_hand(h).unwrap();
+        }
+        let mut rng = StdRng::seed_from_u64(seed + 100);
+        let (mut i, mut inserted) = (0, 0);
+        while i < hands.len() {
+            let end = (i + rng.gen_range(1..90)).min(hands.len());
+            // Mix batches with single hands on the same handle.
+            if rng.gen_bool(0.3) {
+                let before = db2.hand_exists(&hands[i].hand_id).unwrap();
+                db2.record_hand(&hands[i]).unwrap();
+                inserted += !before as usize;
+                i += 1;
+            } else {
+                inserted += db2.record_hands_batch(&hands[i..end]).unwrap();
+                i = end;
+            }
+        }
+        assert_eq!(db2.record_hands_batch(&hands).unwrap(), 0, "everything is a duplicate now");
+        for p in ["hero", "v1", "v2", "v3", "Ñandú", "nobody"] {
+            assert_eq!(
+                db1.player_recent_big_pots_lost(p).unwrap().to_bits(),
+                db2.player_recent_big_pots_lost(p).unwrap().to_bits()
+            );
+            assert_eq!(db1.player_table_meta(p).unwrap(), db2.player_table_meta(p).unwrap());
+        }
+        db1.close();
+        db2.close();
+        let (a, b) = (dump_rows(&one), dump_rows(&many));
+        assert_eq!(a.iter().filter(|l| l.starts_with("hands|")).count(), inserted);
+        assert_eq!(a, b, "seed {seed}");
+    }
+}
+
+#[test]
+fn record_hands_batch_rolls_back_completely_on_error() {
+    let db = mem_db();
+    db.record_hand(&rec("before", "v")).unwrap();
+    let modeler = OpponentModeler::new(db.clone());
+    let profile = modeler.get_profile("v");
+    let mut bad = rec("bad", "v");
+    bad.actions = vec![json!({"player_id": "v", "node_key": "flop_cbet", "action": "teleport"})];
+    assert!(db.record_hands_batch(&[rec("good", "v"), bad]).is_err());
+    assert!(!db.hand_exists("good").unwrap() && !db.hand_exists("bad").unwrap());
+    assert_eq!(modeler.get_profile("v"), profile);
+    assert_eq!(db.record_hands_batch(&[]).unwrap(), 0);
+    assert_eq!(db.record_hands_batch(&[rec("good", "v"), rec("good", "v")]).unwrap(), 1);
+    assert_eq!(db.get_player_snapshot("v").unwrap()["hands_played"], 2);
+}
+
+#[test]
+fn batch_keeps_sql_semantics_for_non_numeric_counters() {
+    // Hand-edited databases may hold NULL counters; SQL arithmetic keeps them NULL.
+    let dir = tempfile::tempdir().unwrap();
+    let hands = messy_hands(60, 42);
+    let dumps: Vec<_> = [false, true]
+        .into_iter()
+        .map(|batch| {
+            let path = dir.path().join(format!("null_{batch}.db"));
+            let db = PoketextDb::open(&path).unwrap();
+            db.record_hands_batch(&hands[..30]).unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "UPDATE player_node_stats SET count_ewma = NULL WHERE player_id = 'v1';
+                     UPDATE player_sizing_events SET total_bets = NULL WHERE player_id = 'hero';",
+                )
+                .unwrap();
+            if batch {
+                db.record_hands_batch(&hands[30..]).unwrap();
+            } else {
+                hands[30..].iter().for_each(|h| db.record_hand(h).unwrap());
+            }
+            db.close();
+            dump_rows(&path)
+        })
+        .collect();
+    assert_eq!(dumps[0], dumps[1]);
+}
+
+#[test]
+fn cached_profiles_never_go_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let db = Arc::new(PoketextDb::open(&path).unwrap());
+    let mut modeler = OpponentModeler::new(db.clone());
+    // A modeler without any warm cache, on its own connection, is the reference.
+    let fresh = |pid: &str| OpponentModeler::new(Arc::new(PoketextDb::open(&path).unwrap())).get_profile(pid);
+    db.upsert_table(&default_table_record("t1")).unwrap();
+    let mut hands = messy_hands(120, 7);
+    // Reopened handles infer the last table differently when hands lack a table_id.
+    hands.iter_mut().for_each(|h| h.table_id = "t1".into());
+    for (i, chunk) in hands.chunks(6).enumerate() {
+        if i % 2 == 0 {
+            db.record_hands_batch(chunk).unwrap();
+        } else {
+            chunk.iter().for_each(|h| db.record_hand(h).unwrap());
+        }
+        for pid in ["hero", "v1", "v2"] {
+            let warm = modeler.get_profile(pid);
+            assert_eq!(warm, modeler.get_profile(pid));
+            let mut cold = fresh(pid);
+            // The reopened handle only backfills an approximation of the tilt score.
+            cold["drift_alert"] = warm["drift_alert"].clone();
+            assert_eq!(warm, cold, "{pid} after chunk {i}");
+        }
+    }
+    // Written by another connection.
+    let other = PoketextDb::open(&path).unwrap();
+    let before = modeler.profile("v1").unwrap();
+    other.record_hand(&rec("external", "v1")).unwrap();
+    assert_eq!(modeler.profile("v1").unwrap().hands_played, before.hands_played + 1);
+    // Table metadata and parameters are part of the key.
+    db.record_hand(&HandRecord { table_id: "t1".into(), ..rec("last", "v1") }).unwrap();
+    let no_rake = modeler.profile("v1").unwrap();
+    db.upsert_table(&TableRecord { rake_pct: 0.05, rake_cap_bb: 2.0, ..default_table_record("t1") }).unwrap();
+    let raked = modeler.profile("v1").unwrap();
+    assert_eq!(raked.table_rake, TableRake::new(0.05, 2.0));
+    assert_ne!(raked.archetype_probs, no_rake.archetype_probs);
+    modeler.prior_strength = 500.0;
+    assert_ne!(modeler.profile("v1").unwrap().node_posteriors, raked.node_posteriors);
+    // A closed database still answers with an error, not with cached data.
+    db.close();
+    assert!(modeler.get_profile("v1").get("error").is_some());
 }

@@ -2,10 +2,8 @@
 //!
 //! Port of `src/poketext/study/compare.py`.
 
-use once_cell::sync::Lazy;
 use poketext_core::schema::round_to;
 use poketext_core::{PoketextError, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 pub const HERO_ACTIONS: [&str; 6] = ["fold", "check", "call", "bet", "raise", "all_in"];
@@ -24,11 +22,14 @@ pub fn verdict_label(verdict: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-static SIZED_KEY_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(bet|raise)_(\d+)p$").unwrap());
-
+/// Pot fraction of a `bet_<percent>p` / `raise_<percent>p` strategy key.
 fn key_fraction(key: &str) -> Option<f64> {
-    let caps = SIZED_KEY_RE.captures(key)?;
-    let pct: u64 = caps[2].parse().ok()?;
+    let size = key.strip_prefix("bet_").or_else(|| key.strip_prefix("raise_"))?;
+    let digits = size.strip_suffix('p')?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pct: u64 = digits.parse().ok()?;
     Some(pct as f64 / 100.0)
 }
 
@@ -208,10 +209,11 @@ pub fn compare_with_strategy(
     action_evs: Option<&Value>,
     big_blind: f64,
 ) -> Result<Value> {
-    let mut strat: Vec<(String, f64)> = Vec::new();
+    let mut strat: Vec<(&str, f64)> = Vec::new();
     if let Some(map) = strategy.as_object() {
+        strat.reserve(map.len());
         for (k, v) in map {
-            strat.push((k.clone(), value_as_f64(v)?));
+            strat.push((k, value_as_f64(v)?));
         }
     }
     if strat.is_empty() {
@@ -220,16 +222,15 @@ pub fn compare_with_strategy(
         ));
     }
 
-    let mut best_key = strat[0].0.as_str();
-    let mut best_freq = strat[0].1;
+    let (mut best_key, mut best_freq) = strat[0];
     for (k, v) in &strat[1..] {
         if *v > best_freq {
-            best_key = k.as_str();
+            best_key = k;
             best_freq = *v;
         }
     }
 
-    let hero_entry = strat.iter().find(|(k, _)| k == hero_key);
+    let hero_entry = strat.iter().find(|(k, _)| *k == hero_key);
     let hero_freq = hero_entry.map(|(_, v)| *v).unwrap_or(0.0);
 
     let tied_for_best = hero_entry.is_some()
@@ -248,12 +249,12 @@ pub fn compare_with_strategy(
 
     let mut ev_loss_bb: Option<f64> = None;
     if let Some(ev_map) = action_evs.and_then(Value::as_object) {
-        let mut evs: Vec<(String, f64)> = Vec::with_capacity(ev_map.len());
+        let mut evs: Vec<(&str, f64)> = Vec::with_capacity(ev_map.len());
         for (k, v) in ev_map {
-            evs.push((k.clone(), value_as_f64(v)?));
+            evs.push((k, value_as_f64(v)?));
         }
         if !evs.is_empty() && big_blind.is_finite() && big_blind > 0.0 {
-            if let Some((_, hero_ev)) = evs.iter().find(|(k, _)| k == hero_key) {
+            if let Some((_, hero_ev)) = evs.iter().find(|(k, _)| *k == hero_key) {
                 let max_ev = evs
                     .iter()
                     .map(|(_, v)| *v)

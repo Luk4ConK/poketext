@@ -145,18 +145,10 @@ pub fn reconstruct_street_actions(
         }
         final_bets.push(f);
     }
-    let status: Vec<String> = seats
+    // Only "folded" and "all_in" matter below; anything else plays as active.
+    let status: Vec<&str> = seats
         .iter()
-        .map(|s| {
-            s.get("status")
-                .and_then(|v| match v {
-                    Value::String(st) if !st.is_empty() => Some(st.clone()),
-                    Value::Null => None,
-                    Value::String(_) => None,
-                    other => Some(other.to_string()),
-                })
-                .unwrap_or_else(|| "active".to_string())
-        })
+        .map(|s| s.get("status").and_then(Value::as_str).unwrap_or("active"))
         .collect();
 
     let mut cur = committed.iter().copied().fold(0.0_f64, f64::max);

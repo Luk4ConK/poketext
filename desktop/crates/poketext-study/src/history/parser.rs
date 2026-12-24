@@ -5,16 +5,24 @@
 //! Supported dialects: PokerStars and GGPoker (PokerStars-like) text exports, plus
 //! tolerant handling of close variants (chips without currency, `$`/`€`/`£`,
 //! thousands separators, dead blinds, antes, straddles, run-it-twice, ...).
+//!
+//! The regexes below define the accepted syntax. Lines written exactly the way the sites print
+//! them are recognised first by the scanners in [`super::scan`], which either return precisely
+//! what the regex would capture or decline, in which case the regex decides.
+//! [`parse_hand_with_regexes_only`] keeps the scanners out for differential tests.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use once_cell::sync::Lazy;
 use poketext_core::PoketextError;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+
+use super::scan;
 
 /// Raised when a single hand cannot be parsed or is not supported.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -226,35 +234,37 @@ pub fn parse_amount(raw: &str) -> Result<f64, HandHistoryParseError> {
     Ok(round6(val))
 }
 
-static CARD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(10|[2-9TJQKAtjqka])([shdcSHDC♠♥♦♣])$").unwrap());
-
 /// Normalize a card token to rank (`AKQJT98765432`) + lowercase suit (`shdc`).
 pub fn normalize_card(token: &str) -> Result<String, HandHistoryParseError> {
-    let trimmed = token.trim();
-    let Some(caps) = CARD_RE.captures(trimmed) else {
-        return Err(HandHistoryParseError::new(format!("invalid card {token:?}")));
+    let invalid = || HandHistoryParseError::new(format!("invalid card {token:?}"));
+    let card = token.trim();
+    let (rank, suit) = match card.strip_prefix("10") {
+        Some(suit) => ('T', suit),
+        None => {
+            let mut chars = card.chars();
+            let rank = chars.next().ok_or_else(invalid)?.to_ascii_uppercase();
+            (rank, chars.as_str())
+        }
     };
-    let rank_raw = &caps[1];
-    let suit_raw = &caps[2];
-    let rank = if rank_raw == "10" {
-        "T".to_string()
-    } else {
-        rank_raw.to_ascii_uppercase()
+    let suit = match suit {
+        "s" | "S" | "♠" => 's',
+        "h" | "H" | "♥" => 'h',
+        "d" | "D" | "♦" => 'd',
+        "c" | "C" | "♣" => 'c',
+        _ => return Err(invalid()),
     };
-    let suit = match suit_raw {
-        "♠" => "s".to_string(),
-        "♥" => "h".to_string(),
-        "♦" => "d".to_string(),
-        "♣" => "c".to_string(),
-        other => other.to_ascii_lowercase(),
-    };
-    Ok(format!("{rank}{suit}"))
+    if !matches!(rank, '2'..='9' | 'T' | 'J' | 'Q' | 'K' | 'A') {
+        return Err(invalid());
+    }
+    let mut out = String::with_capacity(2);
+    out.push(rank);
+    out.push(suit);
+    Ok(out)
 }
 
 fn parse_cards(text: &str) -> Result<Vec<String>, HandHistoryParseError> {
-    text.replace(',', " ")
-        .split_whitespace()
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
         .map(normalize_card)
         .collect()
 }
@@ -312,8 +322,6 @@ static RE_HEADER_ANTE: Lazy<Regex> =
     Lazy::new(|| Regex::new(&format!(r"(?i)\bAnte\s+(?P<a>{AMT})")).unwrap());
 static RE_DATE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(\d{4})[/-](\d{2})[/-](\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})").unwrap());
-static RE_TABLE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^Table\s+'(?P<name>.*)'(?P<rest>.*)$").unwrap());
 static RE_MAX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\d+)-max").unwrap());
 static RE_BUTTON: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)Seat\s+#(\d+)\s+is\s+the\s+button").unwrap());
@@ -332,12 +340,6 @@ static RE_SEAT: Lazy<Regex> = Lazy::new(|| {
 static RE_SITTING_OUT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)sitting out|out of hand|sits out").unwrap());
 static RE_SEAT_BUTTON: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\(button\)").unwrap());
-static RE_MARKER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^\*{3}\s*(?P<title>[^*]*?)\s*\*{3}(?P<rest>.*)$").unwrap());
-static RE_STREET_TITLE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?:(?P<ord>FIRST|SECOND|THIRD)\s+)?(?P<street>FLOP|TURN|RIVER|BOARD)$").unwrap()
-});
-static RE_BRACKETS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]*)\]").unwrap());
 static RE_DEALT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^Dealt to\s+(?P<name>.+?)\s*\[(?P<cards>[^\]]*)\]\s*$").unwrap());
 static RE_CHAT: Lazy<Regex> = Lazy::new(|| Regex::new(r#"^.+?\s+said,\s+""#).unwrap());
@@ -398,7 +400,6 @@ static RE_POST_STRADDLE: Lazy<Regex> = Lazy::new(|| {
     ))
     .unwrap()
 });
-static RE_SHOWS: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\[(?P<c>[^\]]+)\]").unwrap());
 static RE_TOTAL_POT: Lazy<Regex> =
     Lazy::new(|| Regex::new(&format!(r"(?i)\bTotal\s+pot\s+(?P<a>{AMT})")).unwrap());
 static RE_RAKE: Lazy<Regex> =
@@ -414,7 +415,6 @@ static RE_SUMMARY_SHOWED: Lazy<Regex> = Lazy::new(|| {
 });
 static RE_CASHOUT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)cash(?:ed)?[\s-]*out").unwrap());
-static RE_SHOWDOWN_TITLE: Lazy<Regex> = Lazy::new(|| Regex::new(r"SHOW\s?DOWN").unwrap());
 
 // ------------------------------------------------------------------- splitting
 
@@ -428,25 +428,18 @@ pub fn split_hands(text: &str) -> Vec<String> {
     if norm.trim().is_empty() {
         return Vec::new();
     }
-    let mut starts: Vec<usize> = RE_HEADER_LINE_MULTI
-        .find_iter(&norm)
-        .map(|m| m.start())
-        .collect();
+    hand_chunks(&norm).into_iter().map(ToString::to_string).collect()
+}
+
+/// The trimmed, non-empty chunks of [`split_hands`] as slices of the normalized text.
+fn hand_chunks(norm: &str) -> Vec<&str> {
+    let mut starts = scan::header_line_starts(norm)
+        .unwrap_or_else(|| RE_HEADER_LINE_MULTI.find_iter(norm).map(|m| m.start()).collect());
     if starts.is_empty() {
-        return RE_BLANK_SPLIT
-            .split(&norm)
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(ToString::to_string)
-            .collect();
+        return RE_BLANK_SPLIT.split(norm).map(str::trim).filter(|c| !c.is_empty()).collect();
     }
     starts.push(norm.len());
-    starts
-        .windows(2)
-        .map(|w| norm[w[0]..w[1]].trim())
-        .filter(|h| !h.is_empty())
-        .map(ToString::to_string)
-        .collect()
+    starts.windows(2).map(|w| norm[w[0]..w[1]].trim()).filter(|h| !h.is_empty()).collect()
 }
 
 // -------------------------------------------------------------------- header
@@ -473,19 +466,47 @@ fn site_of(label: &str) -> &'static str {
 }
 
 fn peek_hand_id_normalized(chunk: &str) -> Option<String> {
-    for line in chunk.split('\n') {
-        if let Some(caps) = RE_HEADER.captures(line) {
-            let site = site_of(&caps["label"]);
-            return Some(format!("{}-{}", site_prefix(site), &caps["id"]));
-        }
-    }
-    None
+    chunk.split('\n').find_map(|line| {
+        let (label, id, _) = split_header(line, true)?;
+        Some(format!("{}-{}", site_prefix(site_of(label)), id))
+    })
 }
 
-fn parse_header(caps: &regex::Captures<'_>) -> Result<Header, HandHistoryParseError> {
-    let site = site_of(&caps["label"]);
-    let hand_id = format!("{}-{}", site_prefix(site), &caps["id"]);
-    let rest = &caps["rest"];
+/// `(label, id, rest)` of a `<Site> Hand #<id>: ...` line.
+fn split_header(line: &str, fast: bool) -> Option<(&str, &str, &str)> {
+    if fast {
+        if let Some(parts) = scan::header_line(line) {
+            return Some(parts);
+        }
+    }
+    let caps = RE_HEADER.captures(line)?;
+    let group = |name| caps.name(name).map_or("", |m| m.as_str());
+    Some((group("label"), group("id"), group("rest")))
+}
+
+fn parse_header(
+    (label, id, rest): (&str, &str, &str),
+    fast: bool,
+) -> Result<Header, HandHistoryParseError> {
+    let site = site_of(label);
+    let hand_id = format!("{}-{}", site_prefix(site), id);
+
+    if let Some(g) = fast.then(|| scan::game_info(rest)).flatten() {
+        let currency = [g.sb_symbol, g.bb_symbol]
+            .into_iter()
+            .find(|c| !c.is_empty())
+            .or_else(|| code_to_symbol(g.code))
+            .map(ToString::to_string);
+        return Ok(Header {
+            site: site.to_string(),
+            hand_id,
+            started_at: Some(g.started_at),
+            currency,
+            small_blind: parse_amount(g.sb)?,
+            big_blind: parse_amount(g.bb)?,
+            ante: 0.0,
+        });
+    }
 
     if RE_TOURNAMENT.is_match(rest) {
         return Err(HandHistoryParseError::new(
@@ -577,12 +598,33 @@ struct HandParser<'a> {
     total_pot: Option<f64>,
     rake: Option<f64>,
     warnings: Vec<String>,
-    committed: HashMap<String, f64>,
-    warned: HashSet<&'static str>,
+    /// Chips each player has put in on the current street.
+    committed: Vec<(&'a str, f64)>,
+    warned: Vec<&'static str>,
+    /// Try the [`scan`] functions before the regexes.
+    fast: bool,
+}
+
+/// `totals[name] += amount`, rounded to micro-units.
+fn add_amount(
+    totals: &mut BTreeMap<String, f64>,
+    name: &str,
+    amount: &str,
+) -> Result<(), HandHistoryParseError> {
+    let amount = parse_amount(amount)?;
+    let entry = totals.entry(name.to_string()).or_insert(0.0);
+    *entry = round6(*entry + amount);
+    Ok(())
+}
+
+/// Trimmed `(name, verb, rest)` groups of [`RE_ACTION`] / [`RE_ACTION_GREEDY`].
+fn action_groups<'t>(caps: &regex::Captures<'t>) -> (&'t str, &'static str, &'t str) {
+    let group = |name| caps.name(name).map_or("", |m| m.as_str());
+    (group("name").trim(), scan::verb(group("verb")), group("rest").trim())
 }
 
 impl<'a> HandParser<'a> {
-    fn new(header: Header, body: &'a str) -> Self {
+    fn new(header: Header, body: &'a str, fast: bool) -> Self {
         Self {
             h: header,
             body,
@@ -605,8 +647,9 @@ impl<'a> HandParser<'a> {
             total_pot: None,
             rake: None,
             warnings: Vec::new(),
-            committed: HashMap::new(),
-            warned: HashSet::new(),
+            committed: Vec::new(),
+            warned: Vec::new(),
+            fast,
         }
     }
 
@@ -616,9 +659,10 @@ impl<'a> HandParser<'a> {
 
     fn warn(&mut self, msg: impl Into<String>, once_key: Option<&'static str>) {
         if let Some(key) = once_key {
-            if !self.warned.insert(key) {
+            if self.warned.contains(&key) {
                 return;
             }
+            self.warned.push(key);
         }
         self.warnings.push(msg.into());
     }
@@ -634,34 +678,38 @@ impl<'a> HandParser<'a> {
         self.finish()
     }
 
-    fn line(&mut self, line: &str) -> Result<(), HandHistoryParseError> {
+    fn line(&mut self, line: &'a str) -> Result<(), HandHistoryParseError> {
         let bytes = line.as_bytes();
-        if bytes.starts_with(b"***") {
-            if let Some(mk) = RE_MARKER.captures(line) {
-                let title = mk["title"].trim().to_ascii_uppercase();
-                let rest = &mk["rest"];
-                return self.marker(&title, rest);
-            }
+        let fast = self.fast;
+        if let Some((title, rest)) = scan::marker(line) {
+            return self.marker(title, rest);
         }
         if self.street == "summary" {
             return self.summary_line(line);
         }
         if self.street == "setup" && bytes.starts_with(b"Seat ") {
+            if let Some((no, name, stack, tail)) = fast.then(|| scan::seat(line)).flatten() {
+                return self.seat(no, name, stack, tail);
+            }
             if let Some(ms) = RE_SEAT_IN_CHIPS.captures(line).or_else(|| RE_SEAT.captures(line)) {
-                return self.seat(&ms);
+                return self.seat(&ms["no"], &ms["name"], &ms["stack"], &ms["tail"]);
             }
         }
         if bytes.starts_with(b"Dealt to ") {
-            if let Some(md) = RE_DEALT.captures(line) {
-                return self.dealt(&md);
+            if let Some((name, cards)) = fast.then(|| scan::dealt(line)).flatten() {
+                return self.dealt(name, cards);
+            }
+            // The pattern ends with the closing bracket of the cards.
+            if !fast || bytes.ends_with(b"]") {
+                if let Some(md) = RE_DEALT.captures(line) {
+                    return self.dealt(&md["name"], &md["cards"]);
+                }
             }
             return Ok(());
         }
-        if bytes.starts_with(b"Table '") {
-            if let Some(mt) = RE_TABLE.captures(line) {
-                self.table(&mt);
-                return Ok(());
-            }
+        if let Some((name, rest)) = scan::table(line) {
+            self.table(name, rest);
+            return Ok(());
         }
         if bytes.contains(&b'"') && line.contains("said, \"") && RE_CHAT.is_match(line) {
             return Ok(());
@@ -680,40 +728,40 @@ impl<'a> HandParser<'a> {
             }
         }
         if bytes[0].eq_ignore_ascii_case(&b'u') {
+            if let Some((amount, name)) = fast.then(|| scan::uncalled(line)).flatten() {
+                return add_amount(&mut self.uncalled, name, amount);
+            }
             if let Some(mu) = RE_UNCALLED.captures(line) {
-                let name = mu["name"].to_string();
-                let amt = parse_amount(&mu["a"])?;
-                let entry = self.uncalled.entry(name).or_insert(0.0);
-                *entry = round6(*entry + amt);
-                return Ok(());
+                return add_amount(&mut self.uncalled, &mu["name"], &mu["a"]);
             }
         }
         if bytes.contains(&b':') {
-            if let Some(ma) = RE_ACTION.captures(line) {
-                let mut name = ma["name"].trim().to_string();
-                let mut verb = ma["verb"].to_ascii_lowercase();
-                let mut rest = ma["rest"].trim().to_string();
-                if !self.has_seat(&name) {
-                    if let Some(mg) = RE_ACTION_GREEDY.captures(line) {
-                        let gname = mg["name"].trim();
-                        if self.has_seat(gname) {
-                            name = gname.to_string();
-                            verb = mg["verb"].to_ascii_lowercase();
-                            rest = mg["rest"].trim().to_string();
+            let found = match if fast { scan::action(line) } else { scan::Scan::Unsure } {
+                scan::Scan::Found(m) => Some(m),
+                scan::Scan::Absent => None,
+                scan::Scan::Unsure => RE_ACTION.captures(line).map(|c| action_groups(&c)),
+            };
+            if let Some((mut name, mut verb, mut rest)) = found {
+                if !self.has_seat(name) {
+                    if let Some(c) = RE_ACTION_GREEDY.captures(line) {
+                        let greedy = action_groups(&c);
+                        if self.has_seat(greedy.0) {
+                            (name, verb, rest) = greedy;
                         }
                     }
                 }
-                return self.action(&name, &verb, &rest, line);
+                return self.action(name, verb, rest, line);
             }
         }
-        if let Some(mc) = RE_COLLECTED.captures(line) {
-            let name = mc["name"].to_string();
-            let amt = parse_amount(&mc["a"])?;
-            let entry = self.collected.entry(name).or_insert(0.0);
-            *entry = round6(*entry + amt);
-            return Ok(());
+        if !fast || scan::contains_ignore_case(line, "collected") {
+            if let Some((name, amount)) = fast.then(|| scan::collected(line)).flatten() {
+                return add_amount(&mut self.collected, name, amount);
+            }
+            if let Some(mc) = RE_COLLECTED.captures(line) {
+                return add_amount(&mut self.collected, &mc["name"], &mc["a"]);
+            }
         }
-        if bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"cash")) && RE_CASHOUT.is_match(line) {
+        if scan::contains_ignore_case(line, "cash") && RE_CASHOUT.is_match(line) {
             self.warn(
                 "Cash Out / EV Cashout detected: collected amounts may differ from the showdown result",
                 Some("cashout"),
@@ -723,6 +771,7 @@ impl<'a> HandParser<'a> {
     }
 
     fn marker(&mut self, title: &str, rest: &str) -> Result<(), HandHistoryParseError> {
+        let title = title.to_ascii_uppercase();
         if title == "HOLE CARDS" || title == "DEALING" {
             self.street = "preflop";
             return Ok(());
@@ -731,15 +780,13 @@ impl<'a> HandParser<'a> {
             self.street = "summary";
             return Ok(());
         }
-        if RE_SHOWDOWN_TITLE.is_match(title) {
+        if scan::is_showdown_title(&title) {
             self.street = "showdown";
             return Ok(());
         }
-        let Some(ms) = RE_STREET_TITLE.captures(title) else {
+        let Some((ordinal, raw_street)) = scan::street_title(&title) else {
             return Ok(());
         };
-        let ordinal = ms.name("ord").map(|m| m.as_str());
-        let raw_street = &ms["street"];
         if ordinal.is_some() {
             self.warn(
                 "Run-it-twice detected: only the first board was kept (later boards are ignored)",
@@ -750,10 +797,7 @@ impl<'a> HandParser<'a> {
             self.street = "ignored";
             return Ok(());
         }
-        let groups: Vec<&str> = RE_BRACKETS
-            .captures_iter(rest)
-            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-            .collect();
+        let groups = scan::bracket_groups(rest);
         let mut cards = Vec::new();
         for g in &groups {
             cards.extend(parse_cards(g)?);
@@ -802,46 +846,50 @@ impl<'a> HandParser<'a> {
         Ok(())
     }
 
-    fn table(&mut self, mt: &regex::Captures<'_>) {
-        self.table_name = mt["name"].to_string();
-        let rest = &mt["rest"];
-        if let Some(mm) = RE_MAX.captures(rest) {
-            if let Ok(v) = mm[1].parse::<i64>() {
-                self.max_seats = Some(v);
-            }
+    fn table(&mut self, name: &str, rest: &str) {
+        self.table_name = name.to_string();
+        let (max, button) = match self.fast.then(|| scan::table_info(rest)).flatten() {
+            Some((max, button)) => (Some(max.to_string()), Some(button.to_string())),
+            None => (
+                RE_MAX.captures(rest).map(|m| m[1].to_string()),
+                RE_BUTTON.captures(rest).map(|m| m[1].to_string()),
+            ),
+        };
+        if let Some(v) = max.and_then(|v| v.parse::<i64>().ok()) {
+            self.max_seats = Some(v);
         }
-        if let Some(mb) = RE_BUTTON.captures(rest) {
-            if let Ok(v) = mb[1].parse::<i64>() {
-                self.button = Some(v);
-            }
+        if let Some(v) = button.and_then(|v| v.parse::<i64>().ok()) {
+            self.button = Some(v);
         }
     }
 
-    fn seat(&mut self, ms: &regex::Captures<'_>) -> Result<(), HandHistoryParseError> {
-        let tail = &ms["tail"];
-        let stack_tok = &ms["stack"];
+    fn seat(
+        &mut self,
+        no: &str,
+        name: &str,
+        stack: &str,
+        tail: &str,
+    ) -> Result<(), HandHistoryParseError> {
         if self.seat_currency.is_none() {
-            self.seat_currency = currency_of(stack_tok);
+            self.seat_currency = currency_of(stack);
         }
-        let sitting_out = RE_SITTING_OUT.is_match(tail);
-        let no: i64 = ms["no"]
+        let sitting_out = !tail.is_empty() && RE_SITTING_OUT.is_match(tail);
+        let no: i64 = no
             .parse()
-            .map_err(|_| HandHistoryParseError::new(format!("invalid seat number {:?}", &ms["no"])))?;
-        if RE_SEAT_BUTTON.is_match(tail) {
+            .map_err(|_| HandHistoryParseError::new(format!("invalid seat number {no:?}")))?;
+        if !tail.is_empty() && RE_SEAT_BUTTON.is_match(tail) {
             self.button_from_seat = Some(no);
         }
-        let name = ms["name"].trim().to_string();
         self.seats.push(HHSeat {
             seat_no: no,
-            name,
-            stack: parse_amount(stack_tok)?,
+            name: name.trim().to_string(),
+            stack: parse_amount(stack)?,
             sitting_out,
         });
         Ok(())
     }
 
-    fn dealt(&mut self, md: &regex::Captures<'_>) -> Result<(), HandHistoryParseError> {
-        let cards_raw = &md["cards"];
+    fn dealt(&mut self, name: &str, cards_raw: &str) -> Result<(), HandHistoryParseError> {
         let cards = parse_cards(cards_raw)?;
         if self.hero.is_some() {
             return Ok(());
@@ -852,54 +900,79 @@ impl<'a> HandParser<'a> {
                 cards.len()
             )));
         }
-        self.hero = Some(md["name"].trim().to_string());
+        self.hero = Some(name.trim().to_string());
         self.hero_cards = cards;
         Ok(())
     }
 
     fn summary_line(&mut self, line: &str) -> Result<(), HandHistoryParseError> {
-        if self.total_pot.is_none() {
-            if let Some(mt) = RE_TOTAL_POT.captures(line) {
+        let fast = self.fast;
+        if self.total_pot.is_none() && (!fast || scan::contains_ignore_case(line, "pot")) {
+            if let Some(a) = fast.then(|| scan::total_pot(line)).flatten() {
+                self.total_pot = Some(parse_amount(a)?);
+            } else if let Some(mt) = RE_TOTAL_POT.captures(line) {
                 self.total_pot = Some(parse_amount(&mt["a"])?);
             }
         }
-        if self.rake.is_none() {
-            if let Some(mr) = RE_RAKE.captures(line) {
+        if self.rake.is_none() && (!fast || scan::contains_ignore_case(line, "ra")) {
+            if let Some(a) = fast.then(|| scan::rake(line)).flatten() {
+                self.rake = Some(parse_amount(a)?);
+            } else if let Some(mr) = RE_RAKE.captures(line) {
                 self.rake = Some(parse_amount(&mr["a"])?);
             }
         }
-        if let Some(mb) = RE_SUMMARY_BOARD.captures(line) {
-            if mb.name("ord").is_some() {
-                self.warn(
-                    "Run-it-twice detected: only the first board was kept (later boards are ignored)",
-                    Some("rit"),
-                );
+        // A "Seat N: ..." line cannot be a board line.
+        if !fast || !line.starts_with("Seat ") {
+            if let Some(cards) = fast.then(|| scan::summary_board(line)).flatten() {
+                return self.summary_cards(false, cards);
             }
-            if self.summary_board.is_empty() {
-                self.summary_board = parse_cards(&mb["c"])?;
+            if let Some(mb) = RE_SUMMARY_BOARD.captures(line) {
+                return self.summary_cards(mb.name("ord").is_some(), &mb["c"]);
             }
-            return Ok(());
         }
-        if let Some(msh) = RE_SUMMARY_SHOWED.captures(line) {
-            let cards = parse_cards(&msh["c"])?;
-            let name = msh["name"].trim().to_string();
-            self.shown.entry(name).or_insert(cards);
+        // "howed" without the "s": case-insensitive matching also accepts U+017F for it.
+        if !fast || scan::contains_ignore_case(line, "howed") {
+            if let Some((name, cards)) = fast.then(|| scan::showed(line)).flatten() {
+                return self.summary_showed(name, cards);
+            }
+            if let Some(msh) = RE_SUMMARY_SHOWED.captures(line) {
+                return self.summary_showed(&msh["name"], &msh["c"]);
+            }
         }
+        Ok(())
+    }
+
+    fn summary_cards(&mut self, ordinal: bool, cards: &str) -> Result<(), HandHistoryParseError> {
+        if ordinal {
+            self.warn(
+                "Run-it-twice detected: only the first board was kept (later boards are ignored)",
+                Some("rit"),
+            );
+        }
+        if self.summary_board.is_empty() {
+            self.summary_board = parse_cards(cards)?;
+        }
+        Ok(())
+    }
+
+    fn summary_showed(&mut self, name: &str, cards: &str) -> Result<(), HandHistoryParseError> {
+        let cards = parse_cards(cards)?;
+        self.shown.entry(name.trim().to_string()).or_insert(cards);
         Ok(())
     }
 
     fn action(
         &mut self,
-        name: &str,
-        verb: &str,
+        name: &'a str,
+        verb: &'static str,
         rest: &str,
         line: &str,
     ) -> Result<(), HandHistoryParseError> {
         match verb {
             "posts" | "straddles" => self.post(name, verb, rest, line),
             "shows" => {
-                if let Some(ms) = RE_SHOWS.captures(rest) {
-                    let cards = parse_cards(&ms["c"])?;
+                if let Some(cards) = scan::shown_cards(rest) {
+                    let cards = parse_cards(cards)?;
                     self.shown.insert(name.to_string(), cards);
                 } else {
                     self.warn(format!("could not parse showdown line: {line:?}"), None);
@@ -915,8 +988,8 @@ impl<'a> HandParser<'a> {
 
     fn post(
         &mut self,
-        name: &str,
-        verb: &str,
+        name: &'a str,
+        verb: &'static str,
         rest: &str,
         line: &str,
     ) -> Result<(), HandHistoryParseError> {
@@ -928,6 +1001,9 @@ impl<'a> HandParser<'a> {
                 kind = Some("straddle");
                 amount = parse_amount(&mm["a"])?;
             }
+        } else if let Some((k, a)) = self.fast.then(|| scan::post(rest)).flatten() {
+            kind = Some(k);
+            amount = parse_amount(a)?;
         } else {
             let patterns: [(&Lazy<Regex>, &'static str); 6] = [
                 (&RE_POST_DEAD, "dead"),
@@ -1009,15 +1085,25 @@ impl<'a> HandParser<'a> {
         Ok(())
     }
 
-    fn commit(&mut self, name: &str, amount: f64) {
-        let entry = self.committed.entry(name.to_string()).or_insert(0.0);
-        *entry = round6(*entry + amount);
+    fn committed_by(&self, name: &str) -> f64 {
+        self.committed.iter().find(|(n, _)| *n == name).map_or(0.0, |(_, a)| *a)
+    }
+
+    fn set_committed(&mut self, name: &'a str, amount: f64) {
+        match self.committed.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, a)) => *a = amount,
+            None => self.committed.push((name, amount)),
+        }
+    }
+
+    fn commit(&mut self, name: &'a str, amount: f64) {
+        self.set_committed(name, round6(self.committed_by(name) + amount));
     }
 
     fn betting(
         &mut self,
-        name: &str,
-        verb: &str,
+        name: &'a str,
+        verb: &'static str,
         rest: &str,
         line: &str,
     ) -> Result<(), HandHistoryParseError> {
@@ -1034,9 +1120,6 @@ impl<'a> HandParser<'a> {
             }
             return Ok(());
         }
-        let all_in = RE_ALLIN.is_match(rest);
-        let committed = self.committed.get(name).copied().unwrap_or(0.0);
-
         if verb == "folds" || verb == "checks" {
             self.actions.push(HHAction {
                 street: street.to_string(),
@@ -1049,12 +1132,23 @@ impl<'a> HandParser<'a> {
             return Ok(());
         }
 
+        let fast = self.fast;
+        // Every spelling of "and is all-in" has a double "l".
+        let all_in = (fast && rest.ends_with(" and is all-in"))
+            || ((!fast || scan::contains_ignore_case(rest, "ll")) && RE_ALLIN.is_match(rest));
+        let committed = self.committed_by(name);
+
         if verb == "calls" || verb == "bets" {
-            let Some(mm) = RE_CALL.captures(rest) else {
-                self.warn(format!("could not parse action line: {line:?}"), None);
-                return Ok(());
+            let added = match fast.then(|| scan::amount(rest)).flatten() {
+                Some((a, _)) => parse_amount(a)?,
+                None => match RE_CALL.captures(rest) {
+                    Some(mm) => parse_amount(&mm["a"])?,
+                    None => {
+                        self.warn(format!("could not parse action line: {line:?}"), None);
+                        return Ok(());
+                    }
+                },
             };
-            let added = parse_amount(&mm["a"])?;
             let amount_to = round6(committed + added);
             self.actions.push(HHAction {
                 street: street.to_string(),
@@ -1064,16 +1158,21 @@ impl<'a> HandParser<'a> {
                 added,
                 all_in,
             });
-            self.committed.insert(name.to_string(), amount_to);
+            self.set_committed(name, amount_to);
             return Ok(());
         }
 
         // raises
-        let Some(mm) = RE_RAISE.captures(rest) else {
-            self.warn(format!("could not parse action line: {line:?}"), None);
-            return Ok(());
+        let amount_to = match fast.then(|| scan::raise_to(rest)).flatten() {
+            Some(a) => parse_amount(a)?,
+            None => match RE_RAISE.captures(rest) {
+                Some(mm) => parse_amount(&mm["to"])?,
+                None => {
+                    self.warn(format!("could not parse action line: {line:?}"), None);
+                    return Ok(());
+                }
+            },
         };
-        let amount_to = parse_amount(&mm["to"])?;
         let mut added = round6(amount_to - committed);
         if added < 0.0 {
             self.warn(
@@ -1090,7 +1189,7 @@ impl<'a> HandParser<'a> {
             added,
             all_in,
         });
-        self.committed.insert(name.to_string(), amount_to);
+        self.set_committed(name, amount_to);
         Ok(())
     }
 
@@ -1100,7 +1199,7 @@ impl<'a> HandParser<'a> {
         if seats.is_empty() {
             return Err(HandHistoryParseError::new("no seats found"));
         }
-        let names: HashSet<String> = seats.iter().map(|s| s.name.clone()).collect();
+        let seated = |name: &str| seats.iter().any(|s| s.name == name);
 
         let mut small = self.h.small_blind;
         let mut big = self.h.big_blind;
@@ -1156,11 +1255,8 @@ impl<'a> HandParser<'a> {
                 board.len()
             )));
         }
-        let mut seen_cards = HashSet::new();
-        let has_dup = board
-            .iter()
-            .chain(self.hero_cards.iter())
-            .any(|c| !seen_cards.insert(c.as_str()));
+        let known: Vec<&String> = board.iter().chain(&self.hero_cards).collect();
+        let has_dup = known.iter().enumerate().any(|(i, c)| known[..i].contains(c));
         if has_dup {
             self.warn(
                 "duplicate cards between the board and the hero's hole cards",
@@ -1169,7 +1265,7 @@ impl<'a> HandParser<'a> {
         }
 
         for a in &self.actions {
-            if !names.contains(&a.player) {
+            if !seated(&a.player) {
                 return Err(HandHistoryParseError::new(format!(
                     "action by unknown player {:?} (not seated)",
                     a.player
@@ -1177,7 +1273,7 @@ impl<'a> HandParser<'a> {
             }
         }
         for p in &self.posts {
-            if !names.contains(&p.player) {
+            if !seated(&p.player) {
                 return Err(HandHistoryParseError::new(format!(
                     "post by unknown player {:?} (not seated)",
                     p.player
@@ -1185,14 +1281,14 @@ impl<'a> HandParser<'a> {
             }
         }
         if let Some(ref hero) = self.hero {
-            if !names.contains(hero) {
+            if !seated(hero) {
                 self.warn(format!("hero {hero:?} is not in the seat list"), None);
             }
         }
         let collected_unknown: Vec<String> = self
             .collected
             .keys()
-            .filter(|p| !names.contains(*p))
+            .filter(|p| !seated(p))
             .cloned()
             .collect();
         for player in collected_unknown {
@@ -1204,7 +1300,7 @@ impl<'a> HandParser<'a> {
         let uncalled_unknown: Vec<String> = self
             .uncalled
             .keys()
-            .filter(|p| !names.contains(*p))
+            .filter(|p| !seated(p))
             .cloned()
             .collect();
         for player in uncalled_unknown {
@@ -1216,7 +1312,7 @@ impl<'a> HandParser<'a> {
         let shown_unknown: Vec<String> = self
             .shown
             .keys()
-            .filter(|p| !names.contains(*p))
+            .filter(|p| !seated(p))
             .cloned()
             .collect();
         for player in shown_unknown {
@@ -1299,43 +1395,54 @@ impl<'a> HandParser<'a> {
 
 // ----------------------------------------------------------------------- public
 
-fn parse_hand_normalized(norm: &str) -> Result<ParsedHand, HandHistoryParseError> {
-    let mut header_line: Option<(&str, usize)> = None;
-    let mut offset = 0usize;
-    for raw_line in norm.split('\n') {
-        let next_offset = (offset + raw_line.len() + 1).min(norm.len());
-        if raw_line.contains("Hand #") && RE_HEADER.is_match(raw_line) {
-            if header_line.is_none() {
-                header_line = Some((raw_line, next_offset));
-            } else {
+fn parse_hand_normalized(norm: &str, fast: bool) -> Result<ParsedHand, HandHistoryParseError> {
+    let mut header: Option<((&str, &str, &str), usize)> = None;
+    // Header lines contain "Hand" + "#"; `line_end` skips further hits on an inspected line.
+    let mut line_end = 0usize;
+    for hit in memchr::memmem::find_iter(norm.as_bytes(), "Hand #") {
+        if hit < line_end {
+            continue;
+        }
+        let start = norm[..hit].rfind('\n').map_or(0, |i| i + 1);
+        line_end = norm[hit..].find('\n').map_or(norm.len(), |i| hit + i);
+        if let Some(parts) = split_header(&norm[start..line_end], fast) {
+            if header.is_some() {
                 return Err(HandHistoryParseError::new(
                     "text contains more than one hand; use split_hands() / parse_hand_histories()",
                 ));
             }
+            header = Some((parts, (line_end + 1).min(norm.len())));
         }
-        offset = next_offset;
     }
-    let Some((hline, body_start)) = header_line else {
+    let Some((parts, body_start)) = header else {
         return Err(HandHistoryParseError::new(
             "no hand header found (expected e.g. 'PokerStars Hand #123: ...')",
         ));
     };
-    let caps = RE_HEADER
-        .captures(hline)
-        .expect("header line matched RE_HEADER");
-    let hand_id = format!("{}-{}", site_prefix(site_of(&caps["label"])), &caps["id"]);
-    let body = &norm[body_start..];
-    let res = parse_header(&caps).and_then(|header| HandParser::new(header, body).run());
-    res.map_err(|exc| HandHistoryParseError::new(format!("{hand_id}: {exc}")))
+    parse_header(parts, fast)
+        .and_then(|header| HandParser::new(header, &norm[body_start..], fast).run())
+        .map_err(|exc| {
+            let (label, id, _) = parts;
+            HandHistoryParseError::new(format!("{}-{id}: {exc}", site_prefix(site_of(label))))
+        })
 }
 
 /// Parse exactly one hand. Returns [`HandHistoryParseError`] with a clear message on failure.
 pub fn parse_hand(text: &str) -> Result<ParsedHand, HandHistoryParseError> {
-    let norm = normalize_text(text);
-    parse_hand_normalized(&norm)
+    parse_hand_normalized(&normalize_text(text), true)
 }
 
+/// [`parse_hand`] without the line scanners: the reference for differential tests.
+#[doc(hidden)]
+pub fn parse_hand_with_regexes_only(text: &str) -> Result<ParsedHand, HandHistoryParseError> {
+    parse_hand_normalized(&normalize_text(text), false)
+}
+
+/// Below this many hands, handing work to other threads costs more than it saves.
+const MIN_PARALLEL_HANDS: usize = 32;
+
 /// Parse a whole export. Returns `(parsed_hands, errors)`; one bad hand never aborts the rest.
+/// Large exports are parsed on all cores; both lists always follow the order of the file.
 ///
 /// Each error entry has JSON shape `{"index": usize, "hand_id": string | null, "error": string}`.
 pub fn parse_hand_histories(text: &str) -> (Vec<ParsedHand>, Vec<Value>) {
@@ -1343,29 +1450,18 @@ pub fn parse_hand_histories(text: &str) -> (Vec<ParsedHand>, Vec<Value>) {
     if norm.trim().is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut starts: Vec<usize> = RE_HEADER_LINE_MULTI
-        .find_iter(&norm)
-        .map(|m| m.start())
-        .collect();
-    let chunks: Vec<&str> = if starts.is_empty() {
-        RE_BLANK_SPLIT
-            .split(&norm)
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .collect()
+    let chunks = hand_chunks(&norm);
+    let parse = |chunk: &&str| parse_hand_normalized(chunk, true);
+    let results: Vec<_> = if chunks.len() >= MIN_PARALLEL_HANDS {
+        chunks.par_iter().with_min_len(8).map(parse).collect()
     } else {
-        starts.push(norm.len());
-        starts
-            .windows(2)
-            .map(|w| norm[w[0]..w[1]].trim())
-            .filter(|h| !h.is_empty())
-            .collect()
+        chunks.iter().map(parse).collect()
     };
 
     let mut parsed = Vec::with_capacity(chunks.len());
     let mut errors = Vec::new();
-    for (index, chunk) in chunks.into_iter().enumerate() {
-        match parse_hand_normalized(chunk) {
+    for (index, (chunk, result)) in chunks.iter().zip(results).enumerate() {
+        match result {
             Ok(hand) => parsed.push(hand),
             Err(exc) => errors.push(json!({
                 "index": index,

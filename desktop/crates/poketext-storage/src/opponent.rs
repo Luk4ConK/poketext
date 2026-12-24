@@ -12,15 +12,17 @@
 //! * Level 3: a bounded RNR weight `rnr_p in [0, p_max]`, damped under gear-shifts and capped by a
 //!   KL budget.
 
+use std::collections::HashMap;
 use std::ops::Index;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::Mutex;
 use poketext_core::schema::json_f64;
 use poketext_core::{OpponentModel, PoketextError, Result};
 use serde_json::{json, Map, Value};
 
 use crate::db::{
-    py_round, NodeCount, PlayerModelData, PoketextDb, SessionRow, SizingEvent, TableMeta,
+    py_round, NodeCount, PlayerModelData, PlayerRows, PoketextDb, SessionRow, SizingEvent, TableMeta,
     CANONICAL_NODES, SIZING_BUCKETS,
 };
 
@@ -764,7 +766,7 @@ impl Dist {
 
     /// `{k: round(v, digits)}` as a JSON object.
     pub fn to_value(&self, digits: usize) -> Value {
-        let mut m = Map::new();
+        let mut m = Map::with_capacity(self.0.len());
         for (k, v) in &self.0 {
             m.insert((*k).to_string(), json_f64(py_round(*v, digits)));
         }
@@ -919,11 +921,11 @@ impl OpponentProfile {
     }
 
     pub fn to_value(&self) -> Value {
-        let mut nodes = Map::new();
+        let mut nodes = Map::with_capacity(self.node_posteriors.len());
         for n in &self.node_posteriors {
             nodes.insert(n.node_key.to_string(), n.to_value());
         }
-        let mut tells = Map::new();
+        let mut tells = Map::with_capacity(self.sizing_tells.len());
         for s in &self.sizing_tells {
             tells.insert(s.sizing_bucket.clone(), s.to_value());
         }
@@ -1081,6 +1083,36 @@ fn node_index(node_key: &str) -> Option<usize> {
 /// Reference KL budget corresponding to full `p_max` RNR exploitation.
 const DEFAULT_KL_BUDGET: f64 = 0.25;
 
+/// Everything a computed profile depends on (`f64`s by bit pattern, rows by identity).
+#[derive(Clone)]
+struct ProfileKey {
+    rows: Arc<PlayerRows>,
+    format: TableFormat,
+    floats: [u64; 5],
+}
+
+impl PartialEq for ProfileKey {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.rows, &o.rows) && self.format == o.format && self.floats == o.floats
+    }
+}
+
+/// A computed profile and, once somebody asked for it, its JSON form.
+struct CachedProfile {
+    key: ProfileKey,
+    profile: OpponentProfile,
+    json: OnceLock<Value>,
+}
+
+impl CachedProfile {
+    fn json(&self) -> Value {
+        self.json.get_or_init(|| self.profile.to_value()).clone()
+    }
+}
+
+/// Profiles kept by a modeler; the cache is simply emptied when it fills up.
+const MAX_CACHED_PROFILES: usize = 1024;
+
 /// 3-Level Hierarchical Bayesian Opponent Modeler with Confidence-Scheduled RNR.
 pub struct OpponentModeler {
     db: Arc<PoketextDb>,
@@ -1091,6 +1123,8 @@ pub struct OpponentModeler {
     pub default_format: TableFormat,
     /// Rake assumed when the player's table has no `tables` row (default: no rake).
     pub default_rake: TableRake,
+    /// Last computed profile per player, valid while its [`ProfileKey`] matches.
+    profiles: Mutex<HashMap<String, Arc<CachedProfile>>>,
 }
 
 impl OpponentModeler {
@@ -1106,6 +1140,7 @@ impl OpponentModeler {
             archetype_concentration: 60.0,
             default_format: TableFormat::SixMax,
             default_rake: TableRake::NONE,
+            profiles: Mutex::default(),
         }
     }
 
@@ -1136,6 +1171,7 @@ impl OpponentModeler {
             archetype_concentration,
             default_format: TableFormat::SixMax,
             default_rake: TableRake::NONE,
+            profiles: Mutex::default(),
         })
     }
 
@@ -1216,12 +1252,18 @@ impl OpponentModeler {
     ) -> (Dist, &'static str) {
         let kappa = self.archetype_concentration;
         let mut log_posts = [0.0f64; 6];
+        // Per node: observation count and the archetype-independent likelihood term.
+        let lgamma_kappa = lgamma(kappa);
+        let node_terms: [(f64, f64); 9] = std::array::from_fn(|i| {
+            let n_node = node_counts[i].0.sum();
+            (n_node, if n_node > 0.0 { lgamma_kappa - lgamma(kappa + n_node) } else { 0.0 })
+        });
 
         for (arch_idx, (&arch, nodes)) in ARCHETYPE_NAMES.iter().zip(table.iter()).enumerate() {
             let mut ll = (1e-12f64.max(archetype_prior(arch))).ln();
             for (i, node_key) in CANONICAL_NODES.iter().enumerate() {
                 let totals = &node_counts[i].0;
-                let n_node = totals.sum();
+                let (n_node, node_term) = node_terms[i];
                 if n_node <= 0.0 {
                     continue;
                 }
@@ -1229,7 +1271,7 @@ impl OpponentModeler {
                 let actions = node_actions(node_key).unwrap_or(&[]);
                 // Exact Dirichlet-Multinomial marginal log-likelihood (Polya distribution),
                 // omitting the data-only multinomial coefficient that cancels across archetypes.
-                ll += lgamma(kappa) - lgamma(kappa + n_node);
+                ll += node_term;
                 for (a_idx, a) in actions.iter().enumerate() {
                     let c_a = totals.get(a);
                     if c_a > 0.0 {
@@ -1698,7 +1740,7 @@ impl OpponentModeler {
     ) -> (Vec<NodeCounts>, Dist, &'static str, Vec<NodePosterior>, Vec<f64>) {
         let node_counts: Vec<NodeCounts> = CANONICAL_NODES
             .iter()
-            .map(|nk| Self::extract_node_counts_from(&data.node_stats, nk))
+            .map(|nk| Self::extract_node_counts_from(&data.rows.node_stats, nk))
             .collect();
 
         // 0%-rake tables are borrowed from compile-time statics (no per-call work); a raked table
@@ -1732,13 +1774,46 @@ impl OpponentModeler {
         (node_counts, archetype_probs, dominant_archetype, node_posteriors, drift_chi2s)
     }
 
+    /// Profile of `player_id` at an explicit or inferred format/rake, reusing the last computed
+    /// one while neither the player's rows, the table metadata nor the parameters changed.
+    fn cached_profile(
+        &self,
+        player_id: &str,
+        format: Option<TableFormat>,
+        rake: Option<TableRake>,
+    ) -> Result<Arc<CachedProfile>> {
+        let data = self.db.player_model_data(player_id)?;
+        let format = format.unwrap_or_else(|| self.resolve_format(data.table.as_ref()));
+        let rake = rake.unwrap_or_else(|| self.resolve_rake(data.table.as_ref()));
+        let key = ProfileKey {
+            rows: data.rows.clone(),
+            format,
+            floats: [
+                rake.rake_pct,
+                rake.rake_cap_bb,
+                data.recent_big_pots_lost,
+                self.prior_strength,
+                self.archetype_concentration,
+            ]
+            .map(f64::to_bits),
+        };
+        if let Some(hit) = self.profiles.lock().get(player_id).filter(|c| c.key == key) {
+            return Ok(hit.clone());
+        }
+        let profile = self.build_profile(player_id, &data, format, rake);
+        let entry = Arc::new(CachedProfile { key, profile, json: OnceLock::new() });
+        let mut profiles = self.profiles.lock();
+        if profiles.len() >= MAX_CACHED_PROFILES {
+            profiles.clear();
+        }
+        profiles.insert(player_id.to_string(), entry.clone());
+        Ok(entry)
+    }
+
     /// Python `get_profile`, typed. Automatically infers [`TableFormat`] and [`TableRake`] from
     /// the player's most recent `tables` row (`game_type`, `rake_pct`, `rake_cap_bb`).
     pub fn profile(&self, player_id: &str) -> Result<OpponentProfile> {
-        let data = self.db.player_model_data(player_id, true)?;
-        let format = self.resolve_format(data.table.as_ref());
-        let rake = self.resolve_rake(data.table.as_ref());
-        Ok(self.build_profile(player_id, &data, format, rake))
+        Ok(self.cached_profile(player_id, None, None)?.profile.clone())
     }
 
     /// Build an [`OpponentProfile`] using an explicit [`TableFormat`] (rake still inferred from
@@ -1748,9 +1823,7 @@ impl OpponentModeler {
         player_id: &str,
         format: TableFormat,
     ) -> Result<OpponentProfile> {
-        let data = self.db.player_model_data(player_id, true)?;
-        let rake = self.resolve_rake(data.table.as_ref());
-        Ok(self.build_profile(player_id, &data, format, rake))
+        Ok(self.cached_profile(player_id, Some(format), None)?.profile.clone())
     }
 
     /// Build an [`OpponentProfile`] using an explicit [`TableFormat`] and [`TableRake`].
@@ -1760,8 +1833,7 @@ impl OpponentModeler {
         format: TableFormat,
         rake: TableRake,
     ) -> Result<OpponentProfile> {
-        let data = self.db.player_model_data(player_id, true)?;
-        Ok(self.build_profile(player_id, &data, format, rake))
+        Ok(self.cached_profile(player_id, Some(format), Some(rake))?.profile.clone())
     }
 
     fn build_profile(
@@ -1776,18 +1848,18 @@ impl OpponentModeler {
         let archetype_confidence =
             archetype_probs.iter().map(|(_, v)| v).fold(f64::NEG_INFINITY, f64::max);
 
-        let hud_stats = Self::compute_hud_stats(&data.session, &node_counts, &node_posteriors);
-        let sizing_tells = Self::compute_sizing_tells(&data.sizing_events);
+        let hud_stats = Self::compute_hud_stats(&data.rows.session, &node_counts, &node_posteriors);
+        let sizing_tells = Self::compute_sizing_tells(&data.rows.sizing_events);
         let (drift_alert, max_drift_score) = Self::detect_drift(
             &node_posteriors,
             &drift_chi2s,
-            &data.session,
+            &data.rows.session,
             data.recent_big_pots_lost,
         );
 
         OpponentProfile {
             player_id: player_id.to_string(),
-            hands_played: data.session.hands_played,
+            hands_played: data.rows.session.hands_played,
             archetype_probs,
             dominant_archetype,
             archetype_confidence,
@@ -1796,10 +1868,10 @@ impl OpponentModeler {
             sizing_tells,
             drift_alert,
             max_drift_score,
-            session_net_bb: data.session.session_net_bb,
-            recent_net_bb_ewma: data.session.recent_net_bb_ewma,
-            big_pots_lost: data.session.big_pots_lost,
-            avg_decision_ms: data.session.avg_decision_ms,
+            session_net_bb: data.rows.session.session_net_bb,
+            recent_net_bb_ewma: data.rows.session.recent_net_bb_ewma,
+            big_pots_lost: data.rows.session.big_pots_lost,
+            avg_decision_ms: data.rows.session.avg_decision_ms,
             table_format: format,
             table_rake: rake,
         }
@@ -1813,10 +1885,8 @@ impl OpponentModeler {
         node_key: &str,
         kl_budget_remaining: Option<f64>,
     ) -> Result<RnrGuidance> {
-        let data = self.db.player_model_data(player_id, false)?;
-        let format = self.resolve_format(data.table.as_ref());
-        let rake = self.resolve_rake(data.table.as_ref());
-        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
+        let cached = self.cached_profile(player_id, None, None)?;
+        Ok(self.build_rnr_guidance(&cached.profile, node_key, kl_budget_remaining))
     }
 
     /// Compute [`RnrGuidance`] using an explicit [`TableFormat`] (rake still inferred from the
@@ -1828,9 +1898,8 @@ impl OpponentModeler {
         format: TableFormat,
         kl_budget_remaining: Option<f64>,
     ) -> Result<RnrGuidance> {
-        let data = self.db.player_model_data(player_id, false)?;
-        let rake = self.resolve_rake(data.table.as_ref());
-        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
+        let cached = self.cached_profile(player_id, Some(format), None)?;
+        Ok(self.build_rnr_guidance(&cached.profile, node_key, kl_budget_remaining))
     }
 
     /// Compute [`RnrGuidance`] using an explicit [`TableFormat`] and [`TableRake`].
@@ -1842,29 +1911,21 @@ impl OpponentModeler {
         rake: TableRake,
         kl_budget_remaining: Option<f64>,
     ) -> Result<RnrGuidance> {
-        let data = self.db.player_model_data(player_id, false)?;
-        Ok(self.build_rnr_guidance(player_id, node_key, kl_budget_remaining, &data, format, rake))
+        let cached = self.cached_profile(player_id, Some(format), Some(rake))?;
+        Ok(self.build_rnr_guidance(&cached.profile, node_key, kl_budget_remaining))
     }
 
     fn build_rnr_guidance(
         &self,
-        player_id: &str,
+        profile: &OpponentProfile,
         node_key: &str,
         kl_budget_remaining: Option<f64>,
-        data: &PlayerModelData,
-        format: TableFormat,
-        rake: TableRake,
     ) -> RnrGuidance {
-        let (_, _, dominant_archetype, node_posteriors, drift_chi2s) =
-            self.compute_core_posteriors(data, format, rake);
-        let (drift_alert, _) = Self::detect_drift(
-            &node_posteriors,
-            &drift_chi2s,
-            &data.session,
-            data.recent_big_pots_lost,
-        );
+        let player_id = &profile.player_id;
+        let dominant_archetype = profile.dominant_archetype;
+        let drift_alert = profile.drift_alert;
 
-        let node_post = match node_index(node_key).and_then(|idx| node_posteriors.get(idx)) {
+        let node_post = match node_index(node_key).and_then(|idx| profile.node_posteriors.get(idx)) {
             Some(n) => n,
             None => {
                 return RnrGuidance {
@@ -1977,8 +2038,8 @@ impl OpponentModel for OpponentModeler {
 
     /// `get_profile(player_id).to_dict()`; on a database error returns `{"player_id", "error"}`.
     fn get_profile(&self, player_id: &str) -> Value {
-        match self.profile(player_id) {
-            Ok(p) => p.to_value(),
+        match self.cached_profile(player_id, None, None) {
+            Ok(p) => p.json(),
             Err(e) => error_value(player_id, &e),
         }
     }

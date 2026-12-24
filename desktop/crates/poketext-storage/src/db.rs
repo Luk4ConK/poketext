@@ -5,15 +5,20 @@
 //! opens without migration. Every public method returns the same JSON shapes (key names,
 //! key order, number kinds) as the Python dicts, as `serde_json::Value` (`preserve_order`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use poketext_core::schema::json_f64;
 use poketext_core::{HandRecord, HandStore, PoketextError, Result, TableRecord};
-use rusqlite::{params, params_from_iter, types::ValueRef, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::ValueRef, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
+
+use crate::ingest::{
+    hand_id_exists, insert_hand, table_meta_of, upsert_table_row, Aggregates, CacheUpdate,
+};
 
 pub const EWMA_DECAY: f64 = 0.96;
 
@@ -44,8 +49,8 @@ pub const STRENGTH_SCORES: [(&str, f64); 4] = [
 /// Postflop nodes where the acting player is NOT facing a bet (all_in -> bet).
 pub const UNOPENED_BET_NODES: [&str; 3] = ["flop_cbet", "turn_barrel", "river_bet"];
 
-const SESSION_PNL_EWMA_DECAY: f64 = 0.90;
-const DECISION_MS_EWMA_DECAY: f64 = 0.90;
+pub(crate) const SESSION_PNL_EWMA_DECAY: f64 = 0.90;
+pub(crate) const DECISION_MS_EWMA_DECAY: f64 = 0.90;
 /// Exponential decay per hand for recent big-pot losses used as decaying tilt context
 /// (half-life ≈ 8.3 hands; a single big-pot loss fades below 0.35 after ~13 hands).
 pub const RECENT_BIG_POT_DECAY: f64 = 0.92;
@@ -145,7 +150,7 @@ fn py_repr_str(s: &str) -> String {
 }
 
 /// Python `str(value)` for the JSON scalars callers pass in.
-fn py_str(v: &Value) -> String {
+pub(crate) fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => "None".to_string(),
@@ -156,7 +161,7 @@ fn py_str(v: &Value) -> String {
 }
 
 /// Python truthiness of a JSON value.
-fn truthy(v: &Value) -> bool {
+pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -207,7 +212,7 @@ fn py_i64(v: &Value) -> Result<i64> {
 }
 
 /// `dict.get(key, default)` then `float(...)`; a JSON null counts as missing.
-fn get_f64(obj: &Value, key: &str, default: f64) -> Result<f64> {
+pub(crate) fn get_f64(obj: &Value, key: &str, default: f64) -> Result<f64> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => py_f64(v),
@@ -221,7 +226,7 @@ fn get_str(obj: &Value, key: &str, default: &str) -> String {
     }
 }
 
-fn required<'a>(obj: &'a Value, key: &str) -> Result<&'a Value> {
+pub(crate) fn required<'a>(obj: &'a Value, key: &str) -> Result<&'a Value> {
     obj.get(key)
         .ok_or_else(|| PoketextError::invalid(format!("KeyError: '{key}'")))
 }
@@ -264,7 +269,7 @@ fn dump(v: &Value, ascii: bool, out: &mut String) {
     }
 }
 
-fn dump_str(s: &str, ascii: bool, out: &mut String) {
+pub(crate) fn dump_str(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -288,7 +293,7 @@ fn dump_str(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
 }
 
-trait DbExt<T> {
+pub(crate) trait DbExt<T> {
     fn db(self) -> Result<T>;
 }
 
@@ -306,7 +311,7 @@ fn closed_err() -> PoketextError {
 
 // Lenient column readers: existing databases hold whatever Python's sqlite3 wrote
 // (INTEGER/REAL/TEXT/NULL), so convert by storage class instead of failing.
-fn col_i64(row: &rusqlite::Row<'_>, i: usize) -> i64 {
+pub(crate) fn col_i64(row: &rusqlite::Row<'_>, i: usize) -> i64 {
     match row.get_ref(i) {
         Ok(ValueRef::Integer(v)) => v,
         Ok(ValueRef::Real(v)) => v as i64,
@@ -319,7 +324,7 @@ fn col_i64(row: &rusqlite::Row<'_>, i: usize) -> i64 {
     }
 }
 
-fn col_f64(row: &rusqlite::Row<'_>, i: usize) -> f64 {
+pub(crate) fn col_f64(row: &rusqlite::Row<'_>, i: usize) -> f64 {
     match row.get_ref(i) {
         Ok(ValueRef::Integer(v)) => v as f64,
         Ok(ValueRef::Real(v)) => v,
@@ -669,16 +674,25 @@ pub struct TableMeta {
     pub rake_cap_bb: f64,
 }
 
-/// Lightweight modeler input snapshot (omits unused `player_showdowns` query).
-#[derive(Debug, Clone)]
-pub(crate) struct PlayerModelData {
+/// Rows of one player the modeler reads, shared between calls until the player changes.
+#[derive(Debug, Default)]
+pub(crate) struct PlayerRows {
     pub session: SessionRow,
     pub node_stats: Vec<(String, Vec<(String, NodeCount)>)>,
     pub sizing_events: Vec<(String, SizingEvent)>,
+}
+
+/// Lightweight modeler input snapshot (omits unused `player_showdowns` query).
+#[derive(Debug, Clone)]
+pub(crate) struct PlayerModelData {
+    pub rows: Arc<PlayerRows>,
     /// Metadata of the player's most recent table (`None` when no `tables` row is known).
     pub table: Option<TableMeta>,
     pub recent_big_pots_lost: f64,
 }
+
+/// Players kept in `DbCache::rows`; the cache is simply emptied when it fills up.
+const MAX_CACHED_PLAYERS: usize = 1024;
 
 #[derive(Default)]
 struct DbCache {
@@ -689,6 +703,30 @@ struct DbCache {
     player_last_table: HashMap<String, Option<String>>,
     /// `player_id -> exponentially decayed recent big pots lost`.
     recent_big_pots_lost: HashMap<String, f64>,
+    /// Modeler rows per player. Our own writes drop the affected players ([`DbCache::apply`]);
+    /// writes by any other connection are noticed through `PRAGMA data_version`.
+    rows: HashMap<String, Arc<PlayerRows>>,
+    /// `PRAGMA data_version` when `rows` was filled.
+    data_version: i64,
+}
+
+impl DbCache {
+    /// Apply the effects of committed hands, in recording order.
+    fn apply(&mut self, updates: Vec<CacheUpdate>) {
+        for u in updates {
+            self.rows.remove(&u.player_id);
+            if let Some(v) = self.recent_big_pots_lost.get_mut(&u.player_id) {
+                *v = *v * RECENT_BIG_POT_DECAY + u.lost_big_pot as f64;
+            } else if u.hands_played <= 1 {
+                self.recent_big_pots_lost.insert(u.player_id.clone(), u.lost_big_pot as f64);
+            }
+            // If hands_played > 1 and not yet cached (reopened DB), leave uncached so the
+            // next read lazily backfills from the last RECENT_BIG_POT_LOOKBACK hands.
+            if !u.table_id.is_empty() {
+                self.player_last_table.insert(u.player_id, Some(u.table_id));
+            }
+        }
+    }
 }
 
 struct DbInner {
@@ -750,6 +788,8 @@ impl PoketextDb {
             Connection::open(&path).db()?
         };
         conn.busy_timeout(Duration::from_secs(30)).db()?;
+        // More distinct hot statements than rusqlite's default of 16: avoid re-preparing them.
+        conn.set_prepared_statement_cache_capacity(64);
         let db = PoketextDb {
             inner: Mutex::new(DbInner { conn: Some(conn), cache: DbCache::default() }),
             ewma_decay,
@@ -778,7 +818,9 @@ impl PoketextDb {
         if !self.is_memory {
             // journal_mode returns a row; query it so rusqlite does not complain.
             conn.query_row("PRAGMA journal_mode=WAL;", [], |_| Ok(())).db()?;
-            conn.execute_batch("PRAGMA synchronous=NORMAL;").db()?;
+            // Every checkpoint syncs the file to disk. At the default 1000 pages that happens
+            // about every 50 recorded hands; 4000 (a WAL of at most ~16 MB) makes it 4x rarer.
+            conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4000;").db()?;
         }
         conn.execute_batch("PRAGMA foreign_keys=ON;").db()?;
         conn.execute_batch(SCHEMA).db()?;
@@ -810,44 +852,9 @@ impl PoketextDb {
 
     /// Python `upsert_table(...)`.
     pub fn upsert_table(&self, t: &TableRecord) -> Result<()> {
-        let now = unix_now();
         self.with_inner(|conn, cache| {
-            conn.execute(
-                "INSERT INTO tables (
-                    table_id, game_type, small_blind, big_blind, ante,
-                    rake_pct, rake_cap_bb, no_flop_no_drop, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(table_id) DO UPDATE SET
-                    game_type = excluded.game_type,
-                    small_blind = excluded.small_blind,
-                    big_blind = excluded.big_blind,
-                    ante = excluded.ante,
-                    rake_pct = excluded.rake_pct,
-                    rake_cap_bb = excluded.rake_cap_bb,
-                    no_flop_no_drop = excluded.no_flop_no_drop,
-                    updated_at = excluded.updated_at",
-                params![
-                    t.table_id,
-                    t.game_type,
-                    t.small_blind,
-                    t.big_blind,
-                    t.ante,
-                    t.rake_pct,
-                    t.rake_cap_bb,
-                    t.no_flop_no_drop as i64,
-                    now
-                ],
-            )
-            .db()?;
-            cache.table_meta.insert(
-                t.table_id.clone(),
-                Some(TableMeta {
-                    game_type: Some(t.game_type.clone()),
-                    rake_pct: t.rake_pct,
-                    rake_cap_bb: t.rake_cap_bb,
-                }),
-            );
+            upsert_table_row(conn, t)?;
+            cache.table_meta.insert(t.table_id.clone(), Some(table_meta_of(t)));
             Ok(())
         })
     }
@@ -884,391 +891,56 @@ impl PoketextDb {
     /// Persist a completed hand and atomically update all behavioral aggregates
     /// (Python `record_hand`). A hand_id that already exists is ignored.
     pub fn record_hand(&self, rec: &HandRecord) -> Result<()> {
-        let now = unix_now();
-        let board_list: Vec<String> = rec.board.clone();
-        let final_street_norm = rec.final_street.trim().to_lowercase();
-        let showdown_list: &[Value] = rec.showdowns.as_deref().unwrap_or(&[]);
-        let showdown_player_ids: HashSet<String> = showdown_list
-            .iter()
-            .filter_map(|sd| {
-                let p = sd.get("player_id")?;
-                truthy(p).then(|| py_str(p))
-            })
-            .collect();
-        let decay = self.ewma_decay;
-        let hero_id = rec.hero_id.as_str();
-        let villain_id = rec.villain_id.as_str();
-        let went_to_showdown = rec.went_to_showdown;
-
         self.with_inner(|conn, cache| {
-            let existing = conn
-                .prepare_cached("SELECT 1 FROM hands WHERE hand_id = ?")
-                .db()?
-                .query_row([&rec.hand_id], |_| Ok(()))
-                .optional()
-                .db()?;
-            if existing.is_some() {
+            if hand_id_exists(conn, &rec.hand_id)? {
                 return Ok(());
             }
-
             let tx = conn.transaction().db()?;
-
-            let board_json = py_json_dumps(
-                &Value::Array(board_list.iter().map(|c| Value::String(c.clone())).collect()),
-                true,
-            );
-            tx.execute(
-                "INSERT INTO hands (
-                    hand_id, table_id, deal_id, board, pot_bb, rake_bb,
-                    final_street, went_to_showdown, hero_id, villain_id,
-                    hero_net_bb, all_in_ev_bb, aivat_net_bb, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    rec.hand_id,
-                    rec.table_id,
-                    rec.deal_id,
-                    board_json,
-                    rec.pot_bb,
-                    rec.rake_bb,
-                    final_street_norm,
-                    went_to_showdown as i64,
-                    rec.hero_id,
-                    rec.villain_id,
-                    rec.hero_net_bb,
-                    rec.all_in_ev_bb,
-                    rec.aivat_net_bb,
-                    now
-                ],
-            )
-            .db()?;
-
-            let mut participants: HashSet<String> = HashSet::new();
-            if !hero_id.is_empty() {
-                participants.insert(hero_id.to_string());
-            }
-            if !villain_id.is_empty() {
-                participants.insert(villain_id.to_string());
-            }
-
-            let mut preflop_folders: HashSet<String> = HashSet::new();
-            let mut all_folders: HashSet<String> = HashSet::new();
-            let mut postflop_actors: HashSet<String> = HashSet::new();
-            let mut decision_times: HashMap<String, Vec<f64>> = HashMap::new();
-            let mut hand_bet_buckets_seen: HashSet<(String, String)> = HashSet::new();
-
-            for act in &rec.actions {
-                let pid = py_str(required(act, "player_id")?);
-                let street = get_str(act, "street", "preflop").trim().to_lowercase();
-                let node_key = py_str(required(act, "node_key")?);
-                let raw_action = py_str(required(act, "action")?).trim().to_lowercase();
-                let action_group = normalize_action_group(&raw_action, &node_key)?;
-                let bet_frac_pot = get_f64(act, "bet_frac_pot", 0.0)?;
-                let effective_spr = get_f64(act, "effective_spr", 0.0)?;
-                let decision_time_ms = get_f64(act, "decision_time_ms", 0.0)?;
-                let is_hero = act.get("is_hero").map(truthy).unwrap_or(false) as i64;
-                let caused_fold = act.get("caused_fold").map(truthy).unwrap_or(false);
-
-                participants.insert(pid.clone());
-                if street != "preflop" {
-                    postflop_actors.insert(pid.clone());
-                }
-                if action_group == "fold" {
-                    all_folders.insert(pid.clone());
-                    if street == "preflop" {
-                        preflop_folders.insert(pid.clone());
-                    }
-                }
-                if decision_time_ms > 0.0 {
-                    decision_times.entry(pid.clone()).or_default().push(decision_time_ms);
-                }
-
-                tx.prepare_cached(
-                    "INSERT INTO actions (
-                        hand_id, player_id, street, node_key, action,
-                        bet_frac_pot, effective_spr, decision_time_ms, is_hero
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .db()?
-                .execute(params![
-                    rec.hand_id,
-                    pid,
-                    street,
-                    node_key,
-                    raw_action,
-                    bet_frac_pot,
-                    effective_spr,
-                    decision_time_ms,
-                    is_hero
-                ])
-                .db()?;
-
-                // EWMA update: decay all existing action groups at (player_id, node_key),
-                // then add 1.0 to the observed action_group.
-                tx.prepare_cached(
-                    "UPDATE player_node_stats
-                     SET count_ewma = count_ewma * ?
-                     WHERE player_id = ? AND node_key = ?",
-                )
-                .db()?
-                .execute(params![decay, pid, node_key])
-                .db()?;
-                tx.prepare_cached(
-                    "INSERT INTO player_node_stats (
-                        player_id, node_key, action_group, count_total, count_ewma
-                    )
-                    VALUES (?, ?, ?, 1.0, 1.0)
-                    ON CONFLICT(player_id, node_key, action_group) DO UPDATE SET
-                        count_total = count_total + 1.0,
-                        count_ewma = count_ewma + 1.0",
-                )
-                .db()?
-                .execute(params![pid, node_key, action_group])
-                .db()?;
-
-                // Track bet sizing events and showdown censoring.
-                if (action_group == "bet" || action_group == "raise") && bet_frac_pot > 0.0 {
-                    let bucket = sizing_bucket_for_frac(bet_frac_pot);
-                    hand_bet_buckets_seen.insert((pid.clone(), bucket.to_string()));
-                    let is_censored = (caused_fold
-                        && (!went_to_showdown || !showdown_player_ids.contains(&pid)))
-                        as i64;
-                    tx.prepare_cached(
-                        "INSERT INTO player_sizing_events (
-                            player_id, sizing_bucket, total_bets,
-                            shown_count, censored_count, strength_sum
-                        )
-                        VALUES (?, ?, 1, 0, ?, 0.0)
-                        ON CONFLICT(player_id, sizing_bucket) DO UPDATE SET
-                            total_bets = total_bets + 1,
-                            censored_count = censored_count + excluded.censored_count",
-                    )
-                    .db()?
-                    .execute(params![pid, bucket, is_censored])
-                    .db()?;
-                }
-            }
-
-            for sd in showdown_list {
-                let pid = py_str(required(sd, "player_id")?);
-                participants.insert(pid.clone());
-                let hole_cards = get_str(sd, "hole_cards", "");
-                let strength_bucket =
-                    normalize_strength_bucket(&get_str(sd, "strength_bucket", "bluff_catcher"));
-                let final_bet_frac = get_f64(sd, "final_bet_frac", 0.0)?;
-                let final_bet_bucket: String = match sd.get("final_bet_bucket") {
-                    Some(Value::String(b)) if SIZING_BUCKETS.contains(&b.as_str()) => b.clone(),
-                    _ if final_bet_frac > 0.0 => sizing_bucket_for_frac(final_bet_frac).to_string(),
-                    _ => String::new(),
-                };
-
-                tx.prepare_cached(
-                    "INSERT INTO player_showdowns (
-                        hand_id, player_id, hole_cards, strength_bucket,
-                        final_bet_bucket, final_bet_frac, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)",
-                )
-                .db()?
-                .execute(params![
-                    rec.hand_id,
-                    pid,
-                    hole_cards,
-                    strength_bucket,
-                    final_bet_bucket,
-                    final_bet_frac,
-                    now
-                ])
-                .db()?;
-
-                if SIZING_BUCKETS.contains(&final_bet_bucket.as_str()) {
-                    let score = strength_score(strength_bucket).unwrap_or(0.4);
-                    let key = (pid.clone(), final_bet_bucket.clone());
-                    let add_total: i64 = if hand_bet_buckets_seen.contains(&key) { 0 } else { 1 };
-                    hand_bet_buckets_seen.insert(key);
-                    tx.prepare_cached(
-                        "INSERT INTO player_sizing_events (
-                            player_id, sizing_bucket, total_bets,
-                            shown_count, censored_count, strength_sum
-                        )
-                        VALUES (?, ?, ?, 1, 0, ?)
-                        ON CONFLICT(player_id, sizing_bucket) DO UPDATE SET
-                            total_bets = total_bets + excluded.total_bets,
-                            shown_count = shown_count + 1,
-                            strength_sum = strength_sum + excluded.strength_sum",
-                    )
-                    .db()?
-                    .execute(params![pid, final_bet_bucket, add_total, score])
-                    .db()?;
-                }
-            }
-
-            // Determine saw_flop, showdown, and won_showdown sets for player_sessions.
-            let saw_flop_set: HashSet<String> = match &rec.saw_flop_players {
-                Some(list) => {
-                    let s: HashSet<String> = list.iter().cloned().collect();
-                    participants.extend(s.iter().cloned());
-                    s
-                }
-                None => {
-                    if matches!(final_street_norm.as_str(), "flop" | "turn" | "river")
-                        || board_list.len() >= 3
-                    {
-                        let mut s: HashSet<String> =
-                            participants.difference(&preflop_folders).cloned().collect();
-                        s.extend(postflop_actors.iter().cloned());
-                        s
-                    } else {
-                        HashSet::new()
-                    }
-                }
-            };
-
-            let mut showdown_set: HashSet<String> = showdown_player_ids.clone();
-            if went_to_showdown {
-                for pid in &participants {
-                    if !all_folders.contains(pid) {
-                        showdown_set.insert(pid.clone());
-                    }
-                }
-            }
-
-            let won_sd_set: HashSet<String> = match &rec.won_showdown_players {
-                Some(list) => {
-                    let s: HashSet<String> = list.iter().cloned().collect();
-                    participants.extend(s.iter().cloned());
-                    s
-                }
-                None => {
-                    let mut s = HashSet::new();
-                    if went_to_showdown {
-                        if rec.hero_net_bb > 0.0 && !hero_id.is_empty() {
-                            s.insert(hero_id.to_string());
-                        } else if rec.hero_net_bb < 0.0 && !villain_id.is_empty() {
-                            s.insert(villain_id.to_string());
-                        }
-                    }
-                    s
-                }
-            };
-
-            // Update player_sessions for each participating player.
-            let mut cache_updates: Vec<(String, i64, i64)> = Vec::with_capacity(participants.len());
-            for pid in &participants {
-                let net_bb = if pid == hero_id {
-                    rec.hero_net_bb
-                } else if pid == villain_id {
-                    -rec.hero_net_bb - rec.rake_bb
-                } else {
-                    0.0
-                };
-
-                let lost_big_pot: i64 =
-                    (net_bb <= -25.0 || (rec.pot_bb >= 50.0 && net_bb <= -15.0)) as i64;
-                let hand_avg_ms = match decision_times.get(pid) {
-                    Some(t) if !t.is_empty() => t.iter().sum::<f64>() / t.len() as f64,
-                    _ => 0.0,
-                };
-
-                let row = tx
-                    .prepare_cached(
-                        "SELECT hands_played, showdowns, saw_flop, won_showdown,
-                                session_net_bb, recent_net_bb_ewma, big_pots_lost,
-                                avg_decision_ms
-                         FROM player_sessions
-                         WHERE player_id = ?",
-                    )
-                    .db()?
-                    .query_row([pid], |r| {
-                        Ok((
-                            col_i64(r, 0),
-                            col_i64(r, 1),
-                            col_i64(r, 2),
-                            col_i64(r, 3),
-                            col_f64(r, 4),
-                            col_f64(r, 5),
-                            col_i64(r, 6),
-                            col_f64(r, 7),
-                        ))
-                    })
-                    .optional()
-                    .db()?;
-
-                let in_sd = showdown_set.contains(pid) as i64;
-                let in_sf = saw_flop_set.contains(pid) as i64;
-                let in_won = won_sd_set.contains(pid) as i64;
-
-                let (hands_played, sd_cnt, sf_cnt, wsd_cnt, sess_net, rec_ewma, big_lost, avg_ms) =
-                    match row {
-                        None => (1, in_sd, in_sf, in_won, net_bb, net_bb, lost_big_pot, hand_avg_ms),
-                        Some((hp, sd, sf, wsd, sn, re, bl, old_ms)) => {
-                            let avg_ms = if hand_avg_ms > 0.0 {
-                                if old_ms <= 0.0 {
-                                    hand_avg_ms
-                                } else {
-                                    DECISION_MS_EWMA_DECAY * old_ms
-                                        + (1.0 - DECISION_MS_EWMA_DECAY) * hand_avg_ms
-                                }
-                            } else {
-                                old_ms
-                            };
-                            (
-                                hp + 1,
-                                sd + in_sd,
-                                sf + in_sf,
-                                wsd + in_won,
-                                sn + net_bb,
-                                SESSION_PNL_EWMA_DECAY * re + net_bb,
-                                bl + lost_big_pot,
-                                avg_ms,
-                            )
-                        }
-                    };
-
-                tx.prepare_cached(
-                    "INSERT INTO player_sessions (
-                        player_id, hands_played, showdowns, saw_flop, won_showdown,
-                        session_net_bb, recent_net_bb_ewma, big_pots_lost,
-                        avg_decision_ms, last_updated
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(player_id) DO UPDATE SET
-                        hands_played = excluded.hands_played,
-                        showdowns = excluded.showdowns,
-                        saw_flop = excluded.saw_flop,
-                        won_showdown = excluded.won_showdown,
-                        session_net_bb = excluded.session_net_bb,
-                        recent_net_bb_ewma = excluded.recent_net_bb_ewma,
-                        big_pots_lost = excluded.big_pots_lost,
-                        avg_decision_ms = excluded.avg_decision_ms,
-                        last_updated = excluded.last_updated",
-                )
-                .db()?
-                .execute(params![
-                    pid, hands_played, sd_cnt, sf_cnt, wsd_cnt, sess_net, rec_ewma, big_lost,
-                    avg_ms, now
-                ])
-                .db()?;
-                cache_updates.push((pid.clone(), hands_played, lost_big_pot));
-            }
-
+            let mut updates = Vec::new();
+            insert_hand(&tx, rec, self.ewma_decay, &mut Aggregates::Sql, &mut updates)?;
             tx.commit().db()?;
-
-            let table_id_opt = (!rec.table_id.is_empty()).then(|| rec.table_id.clone());
-            for (pid, hands_played, lost_big_pot) in cache_updates {
-                if table_id_opt.is_some() {
-                    cache.player_last_table.insert(pid.clone(), table_id_opt.clone());
-                }
-                if let Some(v) = cache.recent_big_pots_lost.get_mut(&pid) {
-                    *v = *v * RECENT_BIG_POT_DECAY + lost_big_pot as f64;
-                } else if hands_played <= 1 {
-                    cache.recent_big_pots_lost.insert(pid, lost_big_pot as f64);
-                }
-                // If hands_played > 1 and not yet cached (reopened DB), leave uncached so the
-                // next read lazily backfills from the last RECENT_BIG_POT_LOOKBACK hands.
-            }
+            cache.apply(updates);
             Ok(())
+        })
+    }
+
+    /// Persist many completed hands in **one** transaction; returns how many were new (hands whose
+    /// `hand_id` already exists, or repeats inside `recs`, are ignored like in [`Self::record_hand`]).
+    ///
+    /// The resulting rows are identical to calling `record_hand` for each record in order. The
+    /// batch is all-or-nothing: any error rolls back every hand of the batch.
+    pub fn record_hands_batch(&self, recs: &[HandRecord]) -> Result<usize> {
+        self.record_tables_and_hands(&[], recs)
+    }
+
+    /// [`Self::record_hands_batch`] that first upserts `tables`, all in the same transaction.
+    pub fn record_tables_and_hands(&self, tables: &[TableRecord], recs: &[HandRecord]) -> Result<usize> {
+        if tables.is_empty() && recs.is_empty() {
+            return Ok(0);
+        }
+        self.with_inner(|conn, cache| {
+            // IMMEDIATE: the aggregates are read before they are written back, so no other
+            // connection may write in between.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            for t in tables {
+                upsert_table_row(&tx, t)?;
+            }
+            let mut agg = Aggregates::Memory(HashMap::new());
+            let mut updates = Vec::new();
+            let mut inserted = 0;
+            for rec in recs {
+                if !hand_id_exists(&tx, &rec.hand_id)? {
+                    insert_hand(&tx, rec, self.ewma_decay, &mut agg, &mut updates)?;
+                    inserted += 1;
+                }
+            }
+            agg.flush(&tx)?;
+            tx.commit().db()?;
+            for t in tables {
+                cache.table_meta.insert(t.table_id.clone(), Some(table_meta_of(t)));
+            }
+            cache.apply(updates);
+            Ok(inserted)
         })
     }
 
@@ -1424,106 +1096,116 @@ impl PoketextDb {
         self.with_inner(|conn, cache| Self::lookup_recent_big_pots_lost(conn, cache, player_id))
     }
 
-    /// Fast-path snapshot loader for `OpponentModeler` (skips unused `player_showdowns` and
-    /// optionally skips `player_sizing_events` for `rnr_guidance`).
-    pub(crate) fn player_model_data(
-        &self,
-        player_id: &str,
-        include_sizing: bool,
-    ) -> Result<PlayerModelData> {
-        self.with_inner(|conn, cache| {
-            let sess_row: Option<SessionRow> = conn
-                .prepare_cached(
-                    "SELECT hands_played, showdowns, saw_flop, won_showdown, session_net_bb,
-                            recent_net_bb_ewma, big_pots_lost, avg_decision_ms, last_updated
-                     FROM player_sessions WHERE player_id = ?",
-                )
-                .db()?
-                .query_row([player_id], |r| Ok(session_from_row(r, 0)))
-                .optional()
-                .db()?;
+    fn load_player_rows(conn: &Connection, player_id: &str) -> Result<PlayerRows> {
+        let sess_row: Option<SessionRow> = conn
+            .prepare_cached(
+                "SELECT hands_played, showdowns, saw_flop, won_showdown, session_net_bb,
+                        recent_net_bb_ewma, big_pots_lost, avg_decision_ms, last_updated
+                 FROM player_sessions WHERE player_id = ?",
+            )
+            .db()?
+            .query_row([player_id], |r| Ok(session_from_row(r, 0)))
+            .optional()
+            .db()?;
 
-            let mut node_stats: Vec<(String, Vec<(String, NodeCount)>)> = Vec::with_capacity(9);
-            {
-                let mut st = conn
-                    .prepare_cached(
-                        "SELECT node_key, action_group, count_total, count_ewma
-                         FROM player_node_stats WHERE player_id = ?",
-                    )
-                    .db()?;
-                let rows = st
-                    .query_map([player_id], |r| {
-                        Ok((col_str(r, 0), col_str(r, 1), col_f64(r, 2), col_f64(r, 3)))
-                    })
-                    .db()?;
-                for r in rows {
-                    let (nk, ag, total, ewma) = r.db()?;
-                    let count = NodeCount { count_total: total, count_ewma: ewma };
-                    match node_stats.iter_mut().find(|(k, _)| *k == nk) {
-                        Some((_, groups)) => match groups.iter_mut().find(|(a, _)| *a == ag) {
-                            Some((_, c)) => *c = count,
-                            None => groups.push((ag, count)),
-                        },
-                        None => node_stats.push((nk, vec![(ag, count)])),
-                    }
+        let mut node_stats: Vec<(String, Vec<(String, NodeCount)>)> = Vec::with_capacity(9);
+        {
+            let mut st = conn
+                .prepare_cached(
+                    "SELECT node_key, action_group, count_total, count_ewma
+                     FROM player_node_stats WHERE player_id = ?",
+                )
+                .db()?;
+            let rows = st
+                .query_map([player_id], |r| {
+                    Ok((col_str(r, 0), col_str(r, 1), col_f64(r, 2), col_f64(r, 3)))
+                })
+                .db()?;
+            for r in rows {
+                let (nk, ag, total, ewma) = r.db()?;
+                let count = NodeCount { count_total: total, count_ewma: ewma };
+                match node_stats.iter_mut().find(|(k, _)| *k == nk) {
+                    Some((_, groups)) => match groups.iter_mut().find(|(a, _)| *a == ag) {
+                        Some((_, c)) => *c = count,
+                        None => groups.push((ag, count)),
+                    },
+                    None => node_stats.push((nk, vec![(ag, count)])),
                 }
             }
+        }
 
-            let sizing_events = if include_sizing {
-                let mut se: Vec<(String, SizingEvent)> = SIZING_BUCKETS
-                    .iter()
-                    .map(|b| (b.to_string(), SizingEvent::default()))
-                    .collect();
-                let mut st = conn
-                    .prepare_cached(
-                        "SELECT sizing_bucket, total_bets, shown_count, censored_count, strength_sum
-                         FROM player_sizing_events WHERE player_id = ?",
-                    )
+        let mut sizing_events: Vec<(String, SizingEvent)> = SIZING_BUCKETS
+            .iter()
+            .map(|b| (b.to_string(), SizingEvent::default()))
+            .collect();
+        let mut st = conn
+            .prepare_cached(
+                "SELECT sizing_bucket, total_bets, shown_count, censored_count, strength_sum
+                 FROM player_sizing_events WHERE player_id = ?",
+            )
+            .db()?;
+        let rows = st
+            .query_map([player_id], |r| {
+                Ok((
+                    col_str(r, 0),
+                    SizingEvent {
+                        total_bets: col_i64(r, 1),
+                        shown_count: col_i64(r, 2),
+                        censored_count: col_i64(r, 3),
+                        strength_sum: col_f64(r, 4),
+                    },
+                ))
+            })
+            .db()?;
+        for r in rows {
+            let (b, ev) = r.db()?;
+            match sizing_events.iter_mut().find(|(k, _)| *k == b) {
+                Some((_, e)) => *e = ev,
+                None => sizing_events.push((b, ev)),
+            }
+        }
+
+        Ok(PlayerRows { session: sess_row.unwrap_or_default(), node_stats, sizing_events })
+    }
+
+    /// Fast-path snapshot loader for `OpponentModeler` (skips unused `player_showdowns`). Rows are
+    /// cached per player until that player is written to by this handle or the database file is
+    /// changed by another connection.
+    pub(crate) fn player_model_data(&self, player_id: &str) -> Result<PlayerModelData> {
+        self.with_inner(|conn, cache| {
+            if !self.is_memory {
+                let version = conn
+                    .prepare_cached("PRAGMA data_version")
+                    .db()?
+                    .query_row([], |r| Ok(col_i64(r, 0)))
                     .db()?;
-                let rows = st
-                    .query_map([player_id], |r| {
-                        Ok((
-                            col_str(r, 0),
-                            SizingEvent {
-                                total_bets: col_i64(r, 1),
-                                shown_count: col_i64(r, 2),
-                                censored_count: col_i64(r, 3),
-                                strength_sum: col_f64(r, 4),
-                            },
-                        ))
-                    })
-                    .db()?;
-                for r in rows {
-                    let (b, ev) = r.db()?;
-                    match se.iter_mut().find(|(k, _)| *k == b) {
-                        Some((_, e)) => *e = ev,
-                        None => se.push((b, ev)),
-                    }
+                if version != cache.data_version {
+                    cache.rows.clear();
+                    cache.data_version = version;
                 }
-                se
-            } else {
-                Vec::new()
+            }
+            let rows = match cache.rows.get(player_id) {
+                Some(rows) => rows.clone(),
+                None => {
+                    let rows = Arc::new(Self::load_player_rows(conn, player_id)?);
+                    if cache.rows.len() >= MAX_CACHED_PLAYERS {
+                        cache.rows.clear();
+                    }
+                    cache.rows.insert(player_id.to_string(), rows.clone());
+                    rows
+                }
             };
-
-            let session = sess_row.unwrap_or_default();
-            let table = if session.hands_played > 0 || !node_stats.is_empty() {
+            let table = if rows.session.hands_played > 0 || !rows.node_stats.is_empty() {
                 Self::lookup_player_table_meta(conn, cache, player_id)?
             } else {
                 None
             };
-            let recent_big_pots_lost = if session.big_pots_lost > 0 {
+            let recent_big_pots_lost = if rows.session.big_pots_lost > 0 {
                 Self::lookup_recent_big_pots_lost(conn, cache, player_id)?
             } else {
                 0.0
             };
-
-            Ok(PlayerModelData {
-                session,
-                node_stats,
-                sizing_events,
-                table,
-                recent_big_pots_lost,
-            })
+            Ok(PlayerModelData { rows, table, recent_big_pots_lost })
         })
     }
 
@@ -1662,7 +1344,7 @@ impl PoketextDb {
     pub fn list_players(&self) -> Result<Value> {
         self.with_conn(|conn| {
             let mut st = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT player_id, hands_played, showdowns, saw_flop, won_showdown,
                             session_net_bb, recent_net_bb_ewma, big_pots_lost,
                             avg_decision_ms, last_updated
@@ -1843,23 +1525,15 @@ impl PoketextDb {
     // -- study journal --------------------------------------------------------
 
     pub fn hand_exists(&self, hand_id: &str) -> Result<bool> {
-        self.with_conn(|conn| {
-            Ok(conn
-                .query_row("SELECT 1 FROM hands WHERE hand_id = ?", [hand_id], |_| Ok(()))
-                .optional()
-                .db()?
-                .is_some())
-        })
+        self.with_conn(|conn| hand_id_exists(conn, hand_id))
     }
 
     pub fn study_review_exists(&self, source: &str, source_ref: &str) -> Result<bool> {
         self.with_conn(|conn| {
             Ok(conn
-                .query_row(
-                    "SELECT 1 FROM study_reviews WHERE source = ? AND source_ref = ?",
-                    [source, source_ref],
-                    |_| Ok(()),
-                )
+                .prepare_cached("SELECT 1 FROM study_reviews WHERE source = ? AND source_ref = ?")
+                .db()?
+                .query_row([source, source_ref], |_| Ok(()))
                 .optional()
                 .db()?
                 .is_some())
@@ -1881,7 +1555,7 @@ impl PoketextDb {
             STUDY_COLUMNS.iter().map(|_| "?").collect::<Vec<_>>().join(", ")
         );
         self.with_conn(|conn| {
-            conn.execute(&sql, params_from_iter(values.iter())).db()?;
+            conn.prepare_cached(&sql).db()?.execute(params_from_iter(values.iter())).db()?;
             Ok(conn.last_insert_rowid())
         })
     }
@@ -1955,78 +1629,56 @@ impl PoketextDb {
     /// Python `study_summary()`.
     pub fn study_summary(&self) -> Result<Value> {
         self.with_conn(|conn| {
-            let total: i64 = conn
-                .query_row("SELECT COUNT(*) FROM study_reviews", [], |r| Ok(col_i64(r, 0)))
+            // The rows are wide (three JSON columns): read the table once for all groupings.
+            let mut st = conn
+                .prepare_cached(
+                    "WITH r AS MATERIALIZED (
+                         SELECT verdict, street, hero_action, hero_freq, ev_loss_bb,
+                                CASE WHEN verdict IN ('principal', 'mixta') THEN 1 ELSE 0 END AS ok
+                         FROM study_reviews
+                     )
+                     SELECT 0, NULL, COUNT(*), NULL, NULL, NULL FROM r
+                     UNION ALL
+                     SELECT * FROM (SELECT 1, verdict, COUNT(*), NULL, NULL, NULL
+                                    FROM r GROUP BY verdict)
+                     UNION ALL
+                     SELECT * FROM (SELECT 2, street, COUNT(*), SUM(ok), AVG(hero_freq), AVG(ev_loss_bb)
+                                    FROM r GROUP BY street)
+                     UNION ALL
+                     SELECT * FROM (SELECT 3, hero_action, COUNT(*), SUM(ok), AVG(hero_freq), NULL
+                                    FROM r GROUP BY hero_action)",
+                )
                 .db()?;
-
+            let mut total = 0;
             let mut by_verdict = Map::new();
-            {
-                let mut st = conn
-                    .prepare("SELECT verdict, COUNT(*) AS n FROM study_reviews GROUP BY verdict")
-                    .db()?;
-                let rows = st
-                    .query_map([], |r| Ok((col_str(r, 0), col_i64(r, 1))))
-                    .db()?;
-                for r in rows {
-                    let (v, n) = r.db()?;
-                    by_verdict.insert(v, json!(n));
-                }
-            }
-
             let mut by_street = Vec::new();
-            {
-                let mut st = conn
-                    .prepare(
-                        "SELECT street, COUNT(*) AS n, AVG(hero_freq) AS avg_freq,
-                                SUM(CASE WHEN verdict IN ('principal', 'mixta') THEN 1 ELSE 0 END) AS ok,
-                                AVG(ev_loss_bb) AS avg_ev_loss
-                         FROM study_reviews GROUP BY street",
-                    )
-                    .db()?;
-                let rows = st
-                    .query_map([], |r| {
-                        let n = col_i64(r, 1);
-                        let ok = col_i64(r, 3);
-                        Ok(json!({
-                            "street": col_str(r, 0),
-                            "n": n,
-                            "agree_pct": json_f64(py_round(100.0 * ok as f64 / n.max(1) as f64, 1)),
-                            "avg_hero_freq": json_f64(py_round(col_f64(r, 2), 3)),
-                            "avg_ev_loss_bb": match col_opt_f64(r, 4) {
-                                None => Value::Null,
-                                Some(x) => json_f64(py_round(x, 3)),
-                            },
-                        }))
-                    })
-                    .db()?;
-                for r in rows {
-                    by_street.push(r.db()?);
-                }
-            }
-
             let mut by_action = Vec::new();
-            {
-                let mut st = conn
-                    .prepare(
-                        "SELECT hero_action, COUNT(*) AS n, AVG(hero_freq) AS avg_freq,
-                                SUM(CASE WHEN verdict IN ('principal', 'mixta') THEN 1 ELSE 0 END) AS ok
-                         FROM study_reviews GROUP BY hero_action",
-                    )
-                    .db()?;
-                let rows = st
-                    .query_map([], |r| {
-                        let n = col_i64(r, 1);
-                        let ok = col_i64(r, 3);
-                        Ok(json!({
-                            "hero_action": col_str(r, 0),
-                            "n": n,
-                            "agree_pct": json_f64(py_round(100.0 * ok as f64 / n.max(1) as f64, 1)),
-                            "avg_hero_freq": json_f64(py_round(col_f64(r, 2), 3)),
-                        }))
-                    })
-                    .db()?;
-                for r in rows {
-                    by_action.push(r.db()?);
+            let mut rows = st.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                let (key, n) = (col_str(r, 1), col_i64(r, 2));
+                let agree_pct = || json_f64(py_round(100.0 * col_i64(r, 3) as f64 / n.max(1) as f64, 1));
+                let avg_hero_freq = || json_f64(py_round(col_f64(r, 4), 3));
+                match col_i64(r, 0) {
+                    0 => total = n,
+                    1 => {
+                        by_verdict.insert(key, json!(n));
+                    }
+                    2 => by_street.push(json!({
+                        "street": key,
+                        "n": n,
+                        "agree_pct": agree_pct(),
+                        "avg_hero_freq": avg_hero_freq(),
+                        "avg_ev_loss_bb": match col_opt_f64(r, 5) {
+                            None => Value::Null,
+                            Some(x) => json_f64(py_round(x, 3)),
+                        },
+                    })),
+                    _ => by_action.push(json!({
+                        "hero_action": key,
+                        "n": n,
+                        "agree_pct": agree_pct(),
+                        "avg_hero_freq": avg_hero_freq(),
+                    })),
                 }
             }
 

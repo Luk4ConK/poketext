@@ -124,6 +124,7 @@
 //!    `"kl_budget_exhausted"`).
 
 pub mod db;
+mod ingest;
 pub mod opponent;
 
 pub use db::{default_table_record, PoketextDb, TableMeta};

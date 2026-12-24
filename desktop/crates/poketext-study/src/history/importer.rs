@@ -5,6 +5,12 @@
 //! The engine validates every action, so a hand that cannot be reproduced faithfully is reported
 //! and skipped instead of polluting the database. Optionally each hero decision is compared with
 //! the RTA (`review_hero_decisions`) and stored in the study journal.
+//!
+//! The client imports a file in chunks and sends the full text every time, so the parsed export is
+//! kept between chunks. Without reviews, the hands of a chunk are written in one transaction.
+
+use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use thiserror::Error;
@@ -12,7 +18,8 @@ use thiserror::Error;
 use crate::history::parser::{parse_hand_histories, HHSeat, ParsedHand};
 use crate::study::service::{short_id, StudyService};
 use crate::study::service_helpers::{
-    evaluate_decision, review_record, value_as_f64_or, value_as_i64_or, value_truthy, StudyError,
+    evaluate_decision, review_record, value_as_f64_or, value_as_i64_or, value_to_string_lossy,
+    value_truthy, StudyError,
 };
 use poketext_core::PoketextError;
 
@@ -445,12 +452,50 @@ pub fn replay_hand(svc: &StudyService, hand: &ParsedHand, opts: &ImportOptions) 
     Ok(Value::Object(result))
 }
 
+/// A parsed export together with the text it came from.
+pub(crate) struct ParsedExport {
+    text: String,
+    hands: Vec<ParsedHand>,
+    errors: Vec<Value>,
+    /// Distinct heroes and sites, sorted.
+    heroes: Vec<String>,
+    sites: Vec<String>,
+}
+
+impl ParsedExport {
+    fn new(text: &str) -> Self {
+        let (hands, errors) = parse_hand_histories(text);
+        let distinct = |names: &mut dyn Iterator<Item = &String>| {
+            let set: std::collections::BTreeSet<&String> = names.collect();
+            set.into_iter().cloned().collect()
+        };
+        Self {
+            heroes: distinct(&mut hands.iter().filter_map(|h| h.hero.as_ref()).filter(|h| !h.is_empty())),
+            sites: distinct(&mut hands.iter().map(|h| &h.site)),
+            text: text.to_string(),
+            hands,
+            errors,
+        }
+    }
+}
+
+/// The parsed form of `text`, reused while a client imports the same export chunk by chunk.
+fn parsed_export(svc: &StudyService, text: &str) -> Arc<ParsedExport> {
+    if let Some(hit) = svc.parsed_export.lock().as_ref().filter(|e| e.text == text) {
+        return hit.clone();
+    }
+    let parsed = Arc::new(ParsedExport::new(text));
+    *svc.parsed_export.lock() = Some(parsed.clone());
+    parsed
+}
+
 /// Import one chunk of hands (`POST /v1/history/import`). The client loops with `next_offset`.
 pub fn import_hand_histories(svc: &StudyService, payload: &Value) -> Result<Value, StudyError> {
     let db = svc.require_db()?;
     let text = match payload.get("text") {
-        Some(v) if value_truthy(Some(v), false) => crate::study::service_helpers::value_to_string_lossy(v),
-        _ => String::new(),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) if value_truthy(Some(v), false) => Cow::Owned(value_to_string_lossy(v)),
+        _ => Cow::Borrowed(""),
     };
     if text.trim().is_empty() {
         return Err(StudyError::new("El archivo está vacío."));
@@ -463,26 +508,32 @@ pub fn import_hand_histories(svc: &StudyService, payload: &Value) -> Result<Valu
         rake_cap_bb: value_as_f64_or(payload.get("rake_cap_bb"), 3.0).max(0.0),
     };
 
-    let (hands, parse_errors) = parse_hand_histories(&text);
+    let export = parsed_export(svc, &text);
+    let hands = &export.hands;
     let start = offset.min(hands.len());
     let end = (offset.saturating_add(limit)).min(hands.len());
     let chunk = &hands[start..end];
+
+    // Reviews ask the RTA, which may look up opponents in the database: every hand has to be
+    // there before the next one is reviewed, so only plain imports are batched.
+    let batch = svc.import_store.as_ref().filter(|_| !opts.review_hero_decisions).map(|s| s.begin_batch());
     let mut results: Vec<Value> = Vec::with_capacity(chunk.len());
     for hand in chunk {
-        if db.hand_exists(&hand.hand_id)? {
+        if batch.as_ref().is_some_and(|b| b.contains_hand(&hand.hand_id)) || db.hand_exists(&hand.hand_id)? {
             results.push(json!({"hand_id": hand.hand_id, "status": "duplicate", "reviews": 0, "warnings": []}));
             continue;
         }
         results.push(replay_hand(svc, hand, &opts)?);
     }
+    if let Some(batch) = batch {
+        batch.commit()?;
+    }
 
     let next_offset = offset.saturating_add(chunk.len());
-    let mut heroes: Vec<&str> = hands.iter().filter_map(|h| h.hero.as_deref()).filter(|h| !h.is_empty()).collect();
-    heroes.sort_unstable();
-    heroes.dedup();
-    let mut sites: Vec<&str> = hands.iter().map(|h| h.site.as_str()).collect();
-    sites.sort_unstable();
-    sites.dedup();
+    if next_offset >= hands.len() {
+        // Last chunk: do not keep the export in memory.
+        *svc.parsed_export.lock() = None;
+    }
     let count = |status: &str| results.iter().filter(|r| r["status"] == status).count();
     let reviews_created: i64 = results.iter().map(|r| r["reviews"].as_i64().unwrap_or(0)).sum();
 
@@ -490,9 +541,9 @@ pub fn import_hand_histories(svc: &StudyService, payload: &Value) -> Result<Valu
         "total_hands": hands.len(),
         "offset": offset,
         "next_offset": if next_offset < hands.len() { json!(next_offset) } else { Value::Null },
-        "parse_errors": if offset == 0 { Value::Array(parse_errors) } else { json!([]) },
-        "heroes": heroes,
-        "sites": sites,
+        "parse_errors": if offset == 0 { Value::Array(export.errors.clone()) } else { json!([]) },
+        "heroes": export.heroes,
+        "sites": export.sites,
         "imported": count("imported"),
         "duplicates": count("duplicate"),
         "failed": count("failed"),

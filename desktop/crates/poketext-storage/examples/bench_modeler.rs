@@ -226,4 +226,35 @@ fn main() {
     println!("profile (5%/2bb)  : mean={prof5_mean:8.2} us  p50={prof5_p50:7.2} us  p95={prof5_p95:7.2} us");
     println!("rnr_guidance 5%   : mean={rnr5_mean:8.2} us  p50={rnr5_p50:7.2} us  p95={rnr5_p95:7.2} us");
     println!("(sink={sink:.4})");
+
+    // The calls above repeat on unchanged data, so they can be answered from caches. These two cannot:
+    // a fresh modeler computes the profile again, and a recorded hand changes the player's counters.
+    let (fresh_mean, fresh_p50, fresh_p95) = bench_us(iters, || {
+        let p = OpponentModeler::new(db.clone()).profile(pid).unwrap();
+        std::hint::black_box(p.max_drift_score);
+    });
+    println!("profile, fresh modeler: mean={fresh_mean:8.2} us  p50={fresh_p50:7.2} us  p95={fresh_p95:7.2} us");
+    let live = Arc::new(PoketextDb::open_memory().unwrap());
+    populate_db(&live, pid, 1500, 2026);
+    let live_modeler = OpponentModeler::new(live.clone());
+    let mut n = 0u32;
+    let (write_mean, write_p50, write_p95) = bench_us(iters, || {
+        n += 1;
+        live.record_hand(&HandRecord {
+            hand_id: format!("live_{n}"),
+            table_id: "bench_tbl".into(),
+            hero_id: "hero".into(),
+            villain_id: pid.into(),
+            final_street: "preflop".into(),
+            pot_bb: 1.5,
+            actions: vec![json!({
+                "player_id": pid, "street": "preflop", "node_key": "preflop_rfi", "action": "fold",
+                "bet_frac_pot": 0.0, "effective_spr": 20.0, "decision_time_ms": 650.0, "is_hero": false,
+            })],
+            ..Default::default()
+        })
+        .unwrap();
+        std::hint::black_box(live_modeler.profile(pid).unwrap().max_drift_score);
+    });
+    println!("record_hand + profile : mean={write_mean:8.2} us  p50={write_p50:7.2} us  p95={write_p95:7.2} us");
 }

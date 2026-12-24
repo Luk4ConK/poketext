@@ -14,6 +14,8 @@ use poketext_storage::db::PoketextDb;
 use poketext_tables::CustomTableManager;
 use serde_json::{json, Map, Value};
 
+use crate::history::importer::ParsedExport;
+use crate::history::store::{ImportModel, ImportStore};
 use crate::study::replay::reconstruct_street_actions;
 use crate::study::service_helpers::{
     build_create_payload, evaluate_decision, review_record, street_is_postflop, value_as_f64_or,
@@ -71,6 +73,11 @@ pub struct StudyService {
     /// Serialises multi-step replays (Python `router_lock`). Share one with the live managers
     /// via [`StudyService::with_lock`] when the decider is not safe to call concurrently.
     pub lock: Arc<Mutex<()>>,
+    /// The manager's store when built by [`StudyService::with_decider`]; lets the importer write
+    /// a whole chunk of hands in one transaction.
+    pub(crate) import_store: Option<Arc<ImportStore>>,
+    /// Last export being imported chunk by chunk (see `history::importer`).
+    pub(crate) parsed_export: Mutex<Option<Arc<ParsedExport>>>,
 }
 
 impl StudyService {
@@ -80,6 +87,8 @@ impl StudyService {
             manager,
             db,
             lock: Arc::new(Mutex::new(())),
+            import_store: None,
+            parsed_export: Mutex::new(None),
         }
     }
 
@@ -91,9 +100,16 @@ impl StudyService {
         opponent_model: Option<Arc<dyn OpponentModel>>,
         db: Option<Arc<PoketextDb>>,
     ) -> Self {
-        let store: Option<Arc<dyn HandStore>> = db.clone().map(|d| d as Arc<dyn HandStore>);
+        let import_store = db.clone().map(ImportStore::new).map(Arc::new);
+        let store = import_store.clone().map(|s| s as Arc<dyn HandStore>);
+        let opponent_model = match (opponent_model, &import_store) {
+            (Some(model), Some(store)) => {
+                Some(Arc::new(ImportModel { model, store: store.clone() }) as Arc<dyn OpponentModel>)
+            }
+            (model, _) => model,
+        };
         let manager = CustomTableManager::new(ai, advisor, opponent_model, store, STUDY_SEED);
-        Self::new(manager, db)
+        Self { import_store, ..Self::new(manager, db) }
     }
 
     /// Use an external lock (e.g. the app-wide router lock) instead of the private one.

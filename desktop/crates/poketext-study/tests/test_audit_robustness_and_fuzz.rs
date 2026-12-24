@@ -23,7 +23,8 @@ use std::time::Instant;
 use common::*;
 use poketext_study::history::importer::{import_hand_histories, replay_hand, ImportOptions};
 use poketext_study::history::parser::{
-    parse_amount, parse_hand, parse_hand_histories, split_hands, HHPost, HHSeat, ParsedHand,
+    normalize_card, parse_amount, parse_hand, parse_hand_histories, parse_hand_with_regexes_only,
+    split_hands, HHPost, HHSeat, ParsedHand,
 };
 use poketext_study::study::compare::{classify_hero_action, compare_with_strategy};
 use poketext_study::study::replay::{forced_bets, reconstruct_street_actions};
@@ -812,4 +813,187 @@ fn bench_parser_throughput_5000_hands() {
         hands_per_sec > min_hands_per_sec,
         "parser throughput regressed: {hands_per_sec:.0} hands/sec (min {min_hands_per_sec:.0})"
     );
+}
+
+// ------------------------------------------------------------------ scanners, parallelism, batching
+
+const CORPUS: [&str; 9] = [
+    PS_SHOWDOWN,
+    GG_ANTE_STRADDLE,
+    GG_SHOWDOWN,
+    PS_SIDE_POT,
+    PS_SITTING_OUT,
+    PS_DEAD_BLIND,
+    PS_RUN_IT_TWICE,
+    PS_TOURNAMENT,
+    PS_OMAHA,
+];
+
+/// Small edits aimed at the exact spots where a scanner could disagree with its regex.
+fn tweak_syntax(rng: &mut SplitMix64, text: &str) -> String {
+    const EDITS: [(&str, &str); 44] = [
+        (" ", "  "), (" ", "\t"), (" ", "\u{a0}"), (" ", ""), (":", " :"), (": ", ":"), (": ", ": : "),
+        ("(", "( "), ("(", "(("), (")", ""), (")", "))"), ("[", "[["), ("]", ""), ("]", "]]"), ("[", ""),
+        ("$", "$ "), ("$", "€"), ("$", ""), ("0", "٣"), ("0", ","), ("0", "0,000"), (".", ","), (".", "."),
+        ("s", "S"), ("s", "\u{17f}"), ("k", "\u{212a}"), ("***", "****"), ("***", "** *"), ("***", "******"),
+        ("Hero", "Hero: raises"), ("Hero", "Hero ($5 in chips)"), ("Hero", "collected Hero"),
+        ("Hero", "a: folds b"), ("Hero", "showed [Ah]"), ("Hero", "H]e[ro"), ("Alice", "Ali (button)"),
+        ("all-in", "ALL IN"), ("Rake", "rake"), ("Total pot", "total  Pot"), ("Hand", "Hand Hand"),
+        ("Hand #", "Hand\n#"), (" Hand", "\nHand"), ("Table '", "Table 'it's "), ("(button)", "(Button)"),
+    ];
+    let mut out = text.to_string();
+    for _ in 0..=rng.gen_range(3) {
+        let (from, to) = EDITS[rng.gen_range(EDITS.len())];
+        let hits: Vec<usize> = out.match_indices(from).map(|(i, _)| i).collect();
+        if !hits.is_empty() {
+            let at = hits[rng.gen_range(hits.len())];
+            out.replace_range(at..at + from.len(), to);
+        }
+    }
+    out
+}
+
+#[test]
+fn scanners_agree_with_the_regexes_on_altered_hands() {
+    let mut rng = SplitMix64::new(0x5CA9_2026);
+    let (mut ok, mut err) = (0, 0);
+    for i in 0..12_000 {
+        let base = CORPUS[i % CORPUS.len()];
+        let text = if i % 3 == 0 { mutate_hand(&mut rng, base) } else { tweak_syntax(&mut rng, base) };
+        let got = parse_hand(&text);
+        assert_eq!(got, parse_hand_with_regexes_only(&text), "input:\n{text}");
+        if got.is_ok() { ok += 1 } else { err += 1 }
+    }
+    assert!(ok > 2_000 && err > 1_000, "fuzz distribution unexpected: ok={ok} err={err}");
+}
+
+#[test]
+fn normalize_card_accepts_exactly_the_documented_tokens() {
+    let re = regex::Regex::new(r"^(10|[2-9TJQKAtjqka])([shdcSHDC♠♥♦♣])$").unwrap();
+    let alphabet: Vec<char> = "0123456789TJQKAtjqkashdcSHDC♠♥♦♣xſK \t".chars().collect();
+    for &a in &alphabet {
+        for &b in &alphabet {
+            for c in std::iter::once(None).chain(alphabet.iter().copied().map(Some)) {
+                let token: String = [Some(a), Some(b), c].into_iter().flatten().collect();
+                let expected = re.captures(token.trim()).map(|m| {
+                    let rank = if &m[1] == "10" { "T".to_string() } else { m[1].to_uppercase() };
+                    let suit = match &m[2] { "♠" => "s", "♥" => "h", "♦" => "d", "♣" => "c", s => s }.to_lowercase();
+                    rank + &suit
+                });
+                assert_eq!(normalize_card(&token).ok(), expected, "{token:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_parsing_keeps_hands_and_errors_in_file_order() {
+    let mut rng = SplitMix64::new(77);
+    for n in [31, 32, 33, 400, 1_501] {
+        let chunks: Vec<String> = (0..n)
+            .map(|i| {
+                let text = CORPUS[rng.gen_range(CORPUS.len())];
+                let (head, tail) = text.split_once(':').unwrap();
+                let (site, _) = head.split_once('#').unwrap();
+                // Different lengths, so the work is uneven across threads.
+                format!("{site}#{i}:{tail}{}", "\nnoise".repeat(rng.gen_range(40)))
+            })
+            .collect();
+        let export = chunks.join("\n\n\n");
+        assert_eq!(split_hands(&export), chunks);
+        let (mut hands, mut errors) = (Vec::new(), Vec::new());
+        for (i, c) in chunks.iter().enumerate() {
+            match parse_hand(c) {
+                Ok(h) => hands.push(h),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let id = msg.split(':').next().unwrap();
+                    errors.push(json!({"index": i, "hand_id": id, "error": msg}));
+                }
+            }
+        }
+        assert!(!errors.is_empty() && !hands.is_empty());
+        for _ in 0..3 {
+            assert_eq!(parse_hand_histories(&export), (hands.clone(), errors.clone()));
+        }
+    }
+}
+
+/// Everything the import stored, without wall-clock columns and random table ids.
+fn stored(db: &poketext_storage::PoketextDb) -> Value {
+    let mut hands = db.get_recent_hands(10_000).unwrap();
+    for h in hands.as_array_mut().unwrap() {
+        h["created_at"] = Value::Null;
+        h["table_id"] = Value::Null;
+    }
+    let mut players = db.list_players().unwrap();
+    for p in players.as_array_mut().unwrap() {
+        p["last_updated"] = Value::Null;
+    }
+    let snapshots: Vec<Value> = players
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let mut s = db.get_player_snapshot(p["player_id"].as_str().unwrap()).unwrap();
+            s["session"] = Value::Null;
+            for r in s["recent_showdowns"].as_array_mut().unwrap() {
+                r["created_at"] = Value::Null;
+            }
+            s
+        })
+        .collect();
+    json!({"hands": hands, "players": players, "snapshots": snapshots})
+}
+
+#[test]
+fn batched_import_equals_hand_by_hand_import() {
+    use poketext_study::study::service::{StudyService, STUDY_SEED};
+    let mut parts: Vec<String> = generate_synthetic_export(60).split("\n\n\n").map(String::from).collect();
+    parts.insert(3, parts[2].clone()); // duplicate inside one chunk
+    parts.insert(30, parts[1].clone()); // duplicate across chunks
+    parts.insert(10, PS_DEAD_BLIND.to_string()); // rejected by the simulator
+    parts.insert(20, PS_TOURNAMENT.to_string()); // rejected by the parser
+    let text = parts.join("\n\n\n");
+
+    let run = |svc: &StudyService| {
+        let (mut offset, mut out) = (json!(0), Vec::new());
+        while !offset.is_null() {
+            let r = import_hand_histories(svc, &json!({"text": text, "offset": offset, "limit": 7})).unwrap();
+            offset = r["next_offset"].clone();
+            out.push(r);
+        }
+        out
+    };
+    // Wired like the app: the simulator also has an opponent model.
+    let mut batched = Env::new();
+    let modeler = std::sync::Arc::new(poketext_storage::OpponentModeler::new(batched.db.clone()));
+    batched.svc = StudyService::with_decider(
+        std::sync::Arc::new(StubDecider),
+        None,
+        Some(modeler),
+        Some(batched.db.clone()),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(poketext_storage::PoketextDb::open(dir.path().join("plain.db")).unwrap());
+    // A manager that writes straight to the database: nothing is batched.
+    let manager = poketext_tables::CustomTableManager::new(
+        std::sync::Arc::new(StubDecider),
+        None,
+        None,
+        Some(db.clone()),
+        STUDY_SEED,
+    );
+    let plain = StudyService::new(manager, Some(db.clone()));
+
+    let (a, b) = (run(&batched.svc), run(&plain));
+    assert_eq!(a, b);
+    let total = |k: &str| a.iter().map(|r| r[k].as_i64().unwrap()).sum::<i64>();
+    assert_eq!((total("imported"), total("duplicates"), total("failed")), (60, 2, 1));
+    assert_eq!(a[0]["parse_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(stored(&batched.db), stored(&db));
+
+    // A different text right after must not be answered from the previous export.
+    let other = import_hand_histories(&batched.svc, &json!({"text": PS_SIDE_POT, "limit": 1})).unwrap();
+    assert_eq!((&other["total_hands"], &other["imported"]), (&json!(1), &json!(1)));
 }
