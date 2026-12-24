@@ -92,6 +92,57 @@ fn node_key_for_spot(street: &str, to_call_bb: f64) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandOutcomeKind {
+    Won,
+    Lost,
+    Folded,
+    Split,
+}
+
+impl HandOutcomeKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "won" | "win" | "ganamos" | "gane" | "gané" => Some(Self::Won),
+            "lost" | "lose" | "perdimos" | "perdi" | "perdí" => Some(Self::Lost),
+            "folded" | "fold" | "foldeamos" | "foldee" | "foldeé" | "retirarse" => Some(Self::Folded),
+            "split" | "tie" | "empate" | "empatamos" => Some(Self::Split),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Won => "won",
+            Self::Lost => "lost",
+            Self::Folded => "folded",
+            Self::Split => "split",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HandOutcomeRecord {
+    kind: HandOutcomeKind,
+    net_bb: f64,
+    went_to_showdown: bool,
+    villain_id: String,
+    note: String,
+    inferred_actions: Vec<Value>,
+}
+
+impl HandOutcomeRecord {
+    fn to_value(&self) -> Value {
+        json!({
+            "outcome": self.kind.as_str(),
+            "net_bb": round4(self.net_bb),
+            "went_to_showdown": self.went_to_showdown,
+            "villain_id": self.villain_id,
+            "note": self.note,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CaptureHistoryEntry {
     capture_index: usize,
@@ -109,7 +160,7 @@ struct CaptureHistoryEntry {
 }
 
 impl CaptureHistoryEntry {
-    fn to_value(&self) -> Value {
+    fn to_value(&self, outcome: Option<&HandOutcomeRecord>) -> Value {
         json!({
             "capture_index": self.capture_index,
             "hand_number": self.hand_number,
@@ -123,6 +174,7 @@ impl CaptureHistoryEntry {
             "recommended_amount_bb": round4(self.recommended_amount_bb),
             "engine_tier": self.engine_tier,
             "villain_id": self.villain_id,
+            "outcome": outcome.map(HandOutcomeRecord::to_value).unwrap_or(Value::Null),
         })
     }
 }
@@ -136,11 +188,16 @@ struct RecordedHand {
     street_rank: u8,
     final_street: String,
     pot_bb: f64,
+    hero_committed_bb: f64,
+    last_to_call_bb: f64,
     hero_id: String,
     villain_id: String,
+    active_opponents: Vec<String>,
     seen_streets: BTreeSet<String>,
     actions: Vec<Value>,
     saw_flop_players: BTreeSet<String>,
+    outcome: Option<HandOutcomeRecord>,
+    closed: bool,
 }
 
 struct ActiveQuickSession {
@@ -224,24 +281,72 @@ impl ActiveQuickSession {
 
     fn to_hand_record(&self, h: &RecordedHand) -> HandRecord {
         let saw_flop: Vec<String> = h.saw_flop_players.iter().cloned().collect();
+        let mut actions = h.actions.clone();
+        let mut went_to_showdown = false;
+        let mut hero_net_bb = 0.0;
+        let mut rake_bb = 0.0;
+        let mut won_showdown_players: Option<Vec<String>> = None;
+        let mut villain_id = h.villain_id.clone();
+
+        if let Some(oc) = &h.outcome {
+            hero_net_bb = oc.net_bb;
+            went_to_showdown = oc.went_to_showdown;
+            if !oc.villain_id.is_empty() {
+                villain_id = oc.villain_id.clone();
+            }
+            if h.final_street != "preflop" && self.rake_pct > 0.0 && h.pot_bb > 0.0 {
+                let raw_rake = h.pot_bb * self.rake_pct;
+                rake_bb = if self.rake_cap_bb > 0.0 {
+                    raw_rake.min(self.rake_cap_bb)
+                } else {
+                    raw_rake
+                };
+            }
+            if oc.kind == HandOutcomeKind::Folded {
+                // Mark the last non-hero aggressive action on the final street as causing a fold
+                // so showdown-censoring sizing tells stay accurate.
+                if let Some(agg) = actions.iter_mut().rev().find(|a| {
+                    a.get("street").and_then(Value::as_str) == Some(h.final_street.as_str())
+                        && !a.get("is_hero").and_then(Value::as_bool).unwrap_or(false)
+                        && matches!(
+                            a.get("action").and_then(Value::as_str),
+                            Some("bet" | "raise" | "all_in")
+                        )
+                }) {
+                    if let Some(obj) = agg.as_object_mut() {
+                        obj.insert("caused_fold".into(), json!(true));
+                    }
+                }
+            }
+            actions.extend(oc.inferred_actions.iter().cloned());
+            if went_to_showdown {
+                won_showdown_players = match oc.kind {
+                    HandOutcomeKind::Won => Some(vec![h.hero_id.clone()]),
+                    HandOutcomeKind::Lost => Some(vec![villain_id.clone()]),
+                    HandOutcomeKind::Split => Some(vec![h.hero_id.clone(), villain_id.clone()]),
+                    HandOutcomeKind::Folded => None,
+                };
+            }
+        }
+
         HandRecord {
             hand_id: h.hand_id.clone(),
             table_id: self.table_id.clone(),
             deal_id: h.deal_id,
             board: h.board.clone(),
             pot_bb: h.pot_bb,
-            rake_bb: 0.0,
+            rake_bb: round4(rake_bb),
             final_street: h.final_street.clone(),
-            went_to_showdown: false,
+            went_to_showdown,
             hero_id: h.hero_id.clone(),
-            villain_id: h.villain_id.clone(),
-            hero_net_bb: 0.0,
-            all_in_ev_bb: 0.0,
-            aivat_net_bb: 0.0,
-            actions: h.actions.clone(),
+            villain_id,
+            hero_net_bb: round4(hero_net_bb),
+            all_in_ev_bb: round4(hero_net_bb),
+            aivat_net_bb: round4(hero_net_bb),
+            actions,
             showdowns: None,
             saw_flop_players: (!saw_flop.is_empty()).then_some(saw_flop),
-            won_showdown_players: None,
+            won_showdown_players,
         }
     }
 
@@ -286,12 +391,67 @@ impl ActiveQuickSession {
                     "dominant_archetype": prof.get("dominant_archetype").cloned().unwrap_or(Value::Null),
                     "hud_stats": prof.get("hud_stats").cloned().unwrap_or(json!({})),
                     "drift_alert": prof.get("drift_alert").cloned().unwrap_or(Value::Null),
+                    "session_net_bb": prof.get("session_net_bb").cloned().unwrap_or(json!(0.0)),
+                    "big_pots_lost": prof.get("big_pots_lost").cloned().unwrap_or(json!(0)),
                     "table_format": prof.get("table_format").cloned().unwrap_or(json!("6max")),
                     "rnr_p": self.max_rnr_p(pid),
                 })
             })
             .collect::<Vec<_>>();
         Value::Array(enriched)
+    }
+
+    fn results_summary(&self) -> Value {
+        let mut won = 0usize;
+        let mut lost = 0usize;
+        let mut folded = 0usize;
+        let mut split = 0usize;
+        let mut showdowns = 0usize;
+        let mut net_bb = 0.0_f64;
+        for h in &self.hands {
+            if let Some(oc) = &h.outcome {
+                match oc.kind {
+                    HandOutcomeKind::Won => won += 1,
+                    HandOutcomeKind::Lost => lost += 1,
+                    HandOutcomeKind::Folded => folded += 1,
+                    HandOutcomeKind::Split => split += 1,
+                }
+                if oc.went_to_showdown {
+                    showdowns += 1;
+                }
+                net_bb += oc.net_bb;
+            }
+        }
+        let resolved_hands = won + lost + folded + split;
+        json!({
+            "resolved_hands": resolved_hands,
+            "won": won,
+            "lost": lost,
+            "folded": folded,
+            "split": split,
+            "showdowns": showdowns,
+            "net_bb": round4(net_bb),
+        })
+    }
+
+    fn current_hand_value(&self) -> Value {
+        let Some(last) = self.hands.last() else {
+            return Value::Null;
+        };
+        json!({
+            "hand_number": self.hands.len(),
+            "hand_id": last.hand_id,
+            "hero_id": last.hero_id,
+            "hero_cards": last.hero_cards,
+            "board": last.board,
+            "street": last.final_street,
+            "pot_bb": round4(last.pot_bb),
+            "hero_committed_bb": round4(last.hero_committed_bb),
+            "villain_id": last.villain_id,
+            "active_opponents": last.active_opponents,
+            "closed": last.closed,
+            "outcome": last.outcome.as_ref().map(HandOutcomeRecord::to_value).unwrap_or(Value::Null),
+        })
     }
 
     fn table_summary(&self) -> Value {
@@ -312,7 +472,14 @@ impl ActiveQuickSession {
             .iter()
             .rev()
             .take(10)
-            .map(CaptureHistoryEntry::to_value)
+            .map(|entry| {
+                let oc = entry
+                    .hand_number
+                    .checked_sub(1)
+                    .and_then(|idx| self.hands.get(idx))
+                    .and_then(|h| h.outcome.as_ref());
+                entry.to_value(oc)
+            })
             .collect()
     }
 
@@ -328,6 +495,8 @@ impl ActiveQuickSession {
             "table": self.table_summary(),
             "captures_count": self.captures_count,
             "hands_count": self.hands.len(),
+            "current_hand": self.current_hand_value(),
+            "results_summary": self.results_summary(),
             "players": self.players_summary(),
             "history": self.recent_history_values(),
         })
@@ -384,6 +553,16 @@ impl QuickSessionManager {
                 "table": Value::Null,
                 "captures_count": 0,
                 "hands_count": 0,
+                "current_hand": Value::Null,
+                "results_summary": {
+                    "resolved_hands": 0,
+                    "won": 0,
+                    "lost": 0,
+                    "folded": 0,
+                    "split": 0,
+                    "showdowns": 0,
+                    "net_bb": 0.0,
+                },
                 "players": [],
                 "history": [],
             }),
@@ -392,13 +571,233 @@ impl QuickSessionManager {
 
     pub fn end(&self) -> Value {
         let prev = self.active.lock().ok().and_then(|mut g| g.take());
+        let results_summary = prev
+            .as_ref()
+            .map(ActiveQuickSession::results_summary)
+            .unwrap_or_else(|| {
+                json!({
+                    "resolved_hands": 0,
+                    "won": 0,
+                    "lost": 0,
+                    "folded": 0,
+                    "split": 0,
+                    "showdowns": 0,
+                    "net_bb": 0.0,
+                })
+            });
         json!({
             "active": false,
             "ended_session_id": prev.as_ref().map(|s| s.session_id.clone()),
             "captures_count": prev.as_ref().map(|s| s.captures_count).unwrap_or(0),
             "hands_count": prev.as_ref().map(|s| s.hands.len()).unwrap_or(0),
+            "current_hand": Value::Null,
+            "results_summary": results_summary,
             "history": [],
         })
+    }
+
+    pub fn record_outcome(&self, body: &Value) -> Result<Value, StudyError> {
+        let raw_outcome = body
+            .get("outcome")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StudyError::new("Falta 'outcome' ('won', 'lost', 'folded' o 'split').")
+            })?;
+        let kind = HandOutcomeKind::parse(raw_outcome).ok_or_else(|| {
+            StudyError::new(format!(
+                "Resultado inválido '{raw_outcome}'. Usá 'won', 'lost', 'folded' o 'split'."
+            ))
+        })?;
+        let req_sid = body.get("session_id").and_then(Value::as_str);
+
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| StudyError::with_status("Error interno de bloqueo de sesión.", 500))?;
+        let sess = guard.as_mut().ok_or_else(|| {
+            StudyError::new("No hay una sesión activa. Tocá 'Iniciar sesión' primero.")
+        })?;
+        if let Some(sid) = req_sid.filter(|s| !s.is_empty()) {
+            if sid != sess.session_id {
+                return Err(StudyError::new(
+                    "La sesión indicada ya no está activa. Iniciá una nueva sesión.",
+                ));
+            }
+        }
+        if sess.hands.is_empty() {
+            return Err(StudyError::new(
+                "Todavía no hay ninguna mano analizada en esta sesión para registrar su resultado.",
+            ));
+        }
+
+        let hand_number = match body.get("hand_number").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let n = val_i64(Some(v), -1);
+                if n < 1 || (n as usize) > sess.hands.len() {
+                    return Err(StudyError::new(format!(
+                        "Número de mano inválido: {n} (hay {} manos en la sesión).",
+                        sess.hands.len()
+                    )));
+                }
+                n as usize
+            }
+            None => sess.hands.len(),
+        };
+
+        let explicit_net = body.get("net_bb").and_then(|v| {
+            if v.is_null() {
+                return None;
+            }
+            match v {
+                Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+                Value::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        t.parse::<f64>().ok().filter(|x| x.is_finite())
+                    }
+                }
+                _ => None,
+            }
+        });
+        let explicit_sd = body.get("went_to_showdown").and_then(Value::as_bool);
+        let req_villain = body
+            .get("villain_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let note = body
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(160)
+            .collect::<String>();
+
+        let hand = &mut sess.hands[hand_number - 1];
+        let villain_id = req_villain.unwrap_or_else(|| hand.villain_id.clone());
+        let went_to_showdown = match kind {
+            HandOutcomeKind::Folded => false,
+            HandOutcomeKind::Split => explicit_sd.unwrap_or(true),
+            HandOutcomeKind::Lost => explicit_sd.unwrap_or(true),
+            HandOutcomeKind::Won => explicit_sd.unwrap_or(false),
+        };
+
+        let net_bb = match kind {
+            HandOutcomeKind::Won => {
+                let est = (hand.pot_bb - hand.hero_committed_bb).max(0.5 * hand.pot_bb);
+                explicit_net.map(f64::abs).unwrap_or(est).max(0.0)
+            }
+            HandOutcomeKind::Lost => {
+                let est = hand.hero_committed_bb.max(0.5 * hand.pot_bb);
+                -explicit_net.map(f64::abs).unwrap_or(est).max(0.0)
+            }
+            HandOutcomeKind::Folded => {
+                let est = hand.hero_committed_bb.max(0.0);
+                -explicit_net.map(f64::abs).unwrap_or(est).max(0.0)
+            }
+            HandOutcomeKind::Split => explicit_net.unwrap_or(0.0),
+        };
+
+        let mut inferred_actions = Vec::new();
+        let street = hand.final_street.clone();
+        match kind {
+            HandOutcomeKind::Folded => {
+                // Record Hero's final fold so Hero's exit from the hand is explicit.
+                let hero_already_folded = hand.actions.iter().any(|a| {
+                    a.get("street").and_then(Value::as_str) == Some(street.as_str())
+                        && a.get("is_hero").and_then(Value::as_bool).unwrap_or(false)
+                        && a.get("action").and_then(Value::as_str) == Some("fold")
+                });
+                if !hero_already_folded {
+                    let nk = facing_node_key_for_hand(&street, &hand.actions);
+                    inferred_actions.push(json!({
+                        "player_id": hand.hero_id,
+                        "street": street,
+                        "node_key": nk,
+                        "action": "fold",
+                        "bet_frac_pot": 0.0,
+                        "effective_spr": 0.0,
+                        "decision_time_ms": 0.0,
+                        "is_hero": true,
+                    }));
+                }
+            }
+            HandOutcomeKind::Won if !went_to_showdown => {
+                // Hero won without showdown: villain folded to Hero's bet/raise on this street.
+                let villain_already_folded = hand.actions.iter().any(|a| {
+                    a.get("street").and_then(Value::as_str) == Some(street.as_str())
+                        && a.get("player_id").and_then(Value::as_str) == Some(villain_id.as_str())
+                        && a.get("action").and_then(Value::as_str) == Some("fold")
+                });
+                if !villain_id.is_empty() && !villain_already_folded {
+                    let nk = facing_node_key_for_hand(&street, &hand.actions);
+                    inferred_actions.push(json!({
+                        "player_id": villain_id,
+                        "street": street,
+                        "node_key": nk,
+                        "action": "fold",
+                        "bet_frac_pot": 0.0,
+                        "effective_spr": 0.0,
+                        "decision_time_ms": 0.0,
+                        "is_hero": false,
+                    }));
+                }
+            }
+            _ => {}
+        }
+
+        let outcome_rec = HandOutcomeRecord {
+            kind,
+            net_bb: round4(net_bb),
+            went_to_showdown,
+            villain_id: villain_id.clone(),
+            note,
+            inferred_actions,
+        };
+        let outcome_val = outcome_rec.to_value();
+        hand.outcome = Some(outcome_rec);
+        hand.closed = true;
+
+        let hand_street = hand.final_street.clone();
+        let hand_to_call = hand.last_to_call_bb;
+
+        // Rebuild the isolated session DB from all hands so updates/corrections never double-count.
+        sess.rebuild_db_from_hands()?;
+
+        let node_key = node_key_for_spot(&hand_street, hand_to_call);
+        let villain_prof = sess.model.get_profile(&villain_id);
+        let guidance = sess.model.rnr_guidance(&villain_id, node_key, None).ok();
+        let rnr_p = guidance.as_ref().map(|g| g.rnr_p).unwrap_or(0.0);
+        let rnr_reason = guidance.as_ref().map(|g| g.reason.clone()).unwrap_or_default();
+
+        let active_villain = json!({
+            "player_id": villain_id,
+            "hands_played": villain_prof.get("hands_played").cloned().unwrap_or(json!(0)),
+            "dominant_archetype": villain_prof.get("dominant_archetype").cloned().unwrap_or(Value::Null),
+            "hud_stats": villain_prof.get("hud_stats").cloned().unwrap_or(json!({})),
+            "drift_alert": villain_prof.get("drift_alert").cloned().unwrap_or(Value::Null),
+            "session_net_bb": villain_prof.get("session_net_bb").cloned().unwrap_or(json!(0.0)),
+            "big_pots_lost": villain_prof.get("big_pots_lost").cloned().unwrap_or(json!(0)),
+            "table_format": villain_prof
+                .get("table_format")
+                .cloned()
+                .unwrap_or_else(|| json!(table_format_from_game_type(&sess.game_type))),
+            "rnr_active": rnr_p > 1e-6,
+            "rnr_p": round4(rnr_p),
+            "rnr_reason": rnr_reason,
+            "node_key": node_key,
+        });
+
+        Ok(json!({
+            "hand_number": hand_number,
+            "outcome": outcome_val,
+            "active_villain": active_villain,
+            "session": sess.status_value(),
+        }))
     }
 
     pub fn analyze_draft(&self, body: &Value) -> Result<Value, StudyError> {
@@ -515,11 +914,17 @@ impl QuickSessionManager {
         let to_call_bb = val_f64(spot.get("to_call_bb"), 0.0);
         let effective_stack_bb = val_f64(spot.get("effective_stack_bb"), 0.0);
 
-        let (hero_id, villain_id, street_actions, flop_players) =
+        let (hero_id, villain_id, active_opponents, hero_committed_street_bb, street_actions, flop_players) =
             extract_observed_actions(&replayed_sess, &street, bb);
+        let pot_before_street = (pot_bb - sum_street_bets(&replayed_sess)).max(0.0);
+        let est_hero_committed_bb = if street == "preflop" {
+            hero_committed_street_bb
+        } else {
+            (0.5 * pot_before_street + hero_committed_street_bb).min(pot_bb)
+        };
 
         let continued_same_hand = sess.hands.last().is_some_and(|prev| {
-            if hero_cards.is_empty() || prev.hero_cards != hero_cards {
+            if prev.closed || hero_cards.is_empty() || prev.hero_cards != hero_cards {
                 return false;
             }
             let same_prefix = board.len() >= prev.board.len() && board.starts_with(&prev.board);
@@ -535,6 +940,14 @@ impl QuickSessionManager {
                 last.street_rank = s_rank;
                 last.final_street = street.clone();
                 last.pot_bb = pot_bb.max(last.pot_bb);
+                last.hero_committed_bb = last
+                    .hero_committed_bb
+                    .max(est_hero_committed_bb)
+                    .min(last.pot_bb);
+                last.last_to_call_bb = to_call_bb;
+                if !active_opponents.is_empty() {
+                    last.active_opponents = active_opponents.clone();
+                }
                 if last.seen_streets.contains(&street) {
                     // Same street revisited (e.g. Hero opened and now faces a 3-bet / check-raise):
                     // replace the earlier partial action snapshot for this street with the fuller one.
@@ -571,11 +984,16 @@ impl QuickSessionManager {
                 street_rank: s_rank,
                 final_street: street.clone(),
                 pot_bb,
+                hero_committed_bb: est_hero_committed_bb,
+                last_to_call_bb: to_call_bb,
                 hero_id,
                 villain_id: villain_id.clone(),
+                active_opponents,
                 seen_streets,
                 actions: street_actions,
                 saw_flop_players,
+                outcome: None,
+                closed: false,
             };
             let db_rec = sess.to_hand_record(&rec);
             sess.db.record_hand(&db_rec)?;
@@ -619,6 +1037,8 @@ impl QuickSessionManager {
             "dominant_archetype": villain_prof.get("dominant_archetype").cloned().unwrap_or(Value::Null),
             "hud_stats": villain_prof.get("hud_stats").cloned().unwrap_or(json!({})),
             "drift_alert": villain_prof.get("drift_alert").cloned().unwrap_or(Value::Null),
+            "session_net_bb": villain_prof.get("session_net_bb").cloned().unwrap_or(json!(0.0)),
+            "big_pots_lost": villain_prof.get("big_pots_lost").cloned().unwrap_or(json!(0)),
             "table_format": villain_prof
                 .get("table_format")
                 .cloned()
@@ -655,7 +1075,7 @@ impl QuickSessionManager {
             engine_tier,
             villain_id: active_villain_id,
         };
-        let history_entry_val = history_entry.to_value();
+        let history_entry_val = history_entry.to_value(None);
         sess.history.push(history_entry);
         if sess.history.len() > 20 {
             let excess = sess.history.len() - 20;
@@ -696,12 +1116,49 @@ fn string_vec(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn facing_node_key_for_hand(street: &str, actions: &[Value]) -> &'static str {
+    match street {
+        "preflop" => {
+            let raises = actions
+                .iter()
+                .filter(|a| {
+                    a.get("street").and_then(Value::as_str) == Some("preflop")
+                        && matches!(
+                            a.get("action").and_then(Value::as_str),
+                            Some("bet" | "raise" | "all_in")
+                        )
+                })
+                .count();
+            if raises >= 2 {
+                "preflop_vs_3bet"
+            } else {
+                "preflop_vs_open"
+            }
+        }
+        "flop" => "flop_vs_cbet",
+        "turn" => "turn_vs_bet",
+        _ => "river_vs_bet",
+    }
+}
+
+fn sum_street_bets(sess: &Value) -> f64 {
+    sess.get("seats")
+        .and_then(Value::as_array)
+        .map(|seats| {
+            seats
+                .iter()
+                .map(|s| val_f64(s.get("committed_street_bb"), 0.0).max(0.0))
+                .sum()
+        })
+        .unwrap_or(0.0)
+}
+
 /// Build canonical `PoketextDb::record_hand` action dicts from the replayed table session.
 fn extract_observed_actions(
     sess: &Value,
     street: &str,
     bb: f64,
-) -> (String, String, Vec<Value>, Vec<String>) {
+) -> (String, String, Vec<String>, f64, Vec<Value>, Vec<String>) {
     let empty = Vec::new();
     let seats = sess.get("seats").and_then(Value::as_array).unwrap_or(&empty);
     let hero_seat = sess.get("hero_seat").and_then(Value::as_i64).unwrap_or(0);
@@ -709,7 +1166,9 @@ fn extract_observed_actions(
     let mut seat_names = std::collections::HashMap::<i64, String>::new();
     let mut hero_id = "Hero".to_string();
     let mut villain_id = String::new();
+    let mut hero_committed_street_bb = 0.0_f64;
     let mut active_names = Vec::new();
+    let mut active_opponents = Vec::new();
     for s in seats {
         let idx = s.get("seat").and_then(Value::as_i64).unwrap_or(-1);
         let pid = s
@@ -717,13 +1176,20 @@ fn extract_observed_actions(
             .and_then(Value::as_str)
             .unwrap_or("Player")
             .to_string();
+        let in_hand = s.get("in_hand").and_then(Value::as_bool).unwrap_or(false);
         seat_names.insert(idx, pid.clone());
         if idx == hero_seat {
             hero_id = pid.clone();
-        } else if villain_id.is_empty() && s.get("in_hand").and_then(Value::as_bool).unwrap_or(true) {
-            villain_id = pid.clone();
+            hero_committed_street_bb = val_f64(s.get("committed_street_bb"), 0.0).max(0.0);
+        } else {
+            if villain_id.is_empty() && in_hand {
+                villain_id = pid.clone();
+            }
+            if in_hand {
+                active_opponents.push(pid.clone());
+            }
         }
-        if s.get("in_hand").and_then(Value::as_bool).unwrap_or(false) {
+        if in_hand {
             active_names.push(pid);
         }
     }
@@ -734,6 +1200,9 @@ fn extract_observed_actions(
             .and_then(|s| s.get("player_id").and_then(Value::as_str))
             .unwrap_or("Villain")
             .to_string();
+    }
+    if active_opponents.is_empty() && !villain_id.is_empty() {
+        active_opponents.push(villain_id.clone());
     }
 
     let actions_raw = sess.get("actions").and_then(Value::as_array).unwrap_or(&empty);
@@ -833,5 +1302,12 @@ fn extract_observed_actions(
         }
     }
 
-    (hero_id, villain_id, out, flop_seen.into_iter().collect())
+    (
+        hero_id,
+        villain_id,
+        active_opponents,
+        hero_committed_street_bb,
+        out,
+        flop_seen.into_iter().collect(),
+    )
 }

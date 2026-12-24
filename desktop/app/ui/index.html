@@ -1597,6 +1597,7 @@
             <button type="button" class="btn btn-ghost hidden" id="btn-qc-end">■ Finalizar sesión</button>
           </div>
           <div class="qc-toolbar-right">
+            <span class="pill pill-neutral mono hidden" id="qc-results-pill" title="Balance y resultados registrados en la sesión activa">—</span>
             <span class="pill pill-neutral mono hidden" id="qc-active-rake-pill" title="Configuración de rake propagada al modelador y solver de la sesión">—</span>
             <span class="status-pill status-neutral" id="qc-session-badge">
               <span class="status-dot"></span>
@@ -1732,6 +1733,38 @@
                   <div id="qc-strategy-bars" class="qc-strategy-bars"></div>
                 </div>
 
+                <!-- Resultado final de la mano (alimenta al modelador y cierra la mano) -->
+                <div class="qc-outcome-box hidden" id="qc-outcome-box">
+                  <div class="qc-outcome-head">
+                    <div>
+                      <div class="qc-section-title" id="qc-outcome-title">¿Cómo terminó la mano #1?</div>
+                      <p class="qc-outcome-sub">Avisale al programa el desenlace para actualizar WTSD, fold/tilt del rival y cerrar la mano.</p>
+                    </div>
+                    <span class="pill pill-neutral mono" id="qc-outcome-badge">Pendiente</span>
+                  </div>
+                  <div class="qc-outcome-btns" role="group" aria-label="Registrar resultado final de la mano">
+                    <button type="button" class="qc-outcome-btn is-won" data-qc-outcome="won" id="btn-qc-outcome-won">✓ Ganamos</button>
+                    <button type="button" class="qc-outcome-btn is-folded" data-qc-outcome="folded" id="btn-qc-outcome-folded">↩ Foldeamos</button>
+                    <button type="button" class="qc-outcome-btn is-lost" data-qc-outcome="lost" id="btn-qc-outcome-lost">✕ Perdimos</button>
+                    <button type="button" class="qc-outcome-btn is-split" data-qc-outcome="split" id="btn-qc-outcome-split">= Empate</button>
+                  </div>
+                  <div class="qc-outcome-opts">
+                    <label class="field-inline">
+                      <span class="field-label">Neto (bb)</span>
+                      <input type="number" id="qc-outcome-net" class="mono" min="0" step="0.5" placeholder="Auto" style="width:88px" title="Dejalo vacío para estimar automático según el pozo, o ingresá las BB exactas ganadas/perdidas">
+                    </label>
+                    <label class="field-inline hidden" id="qc-outcome-villain-wrap">
+                      <span class="field-label">Rival</span>
+                      <select id="qc-outcome-villain"></select>
+                    </label>
+                    <label class="qc-outcome-check" title="Marcá si la mano llegó al showdown (actualiza WTSD del rival; en Perdimos se asume showdown por defecto)">
+                      <input type="checkbox" id="qc-outcome-showdown">
+                      <span>Llegó al showdown</span>
+                    </label>
+                  </div>
+                  <div class="qc-outcome-feedback muted hidden" id="qc-outcome-feedback"></div>
+                </div>
+
                 <div id="qc-warnings-box" class="qc-warnings-box hidden"></div>
               </div>
             </div>
@@ -1754,6 +1787,7 @@
                       <th>Hero</th>
                       <th>Board</th>
                       <th>Acción RTA</th>
+                      <th>Resultado</th>
                     </tr>
                   </thead>
                   <tbody id="qc-history-body"></tbody>

@@ -1218,7 +1218,8 @@ fn e2e_ui_contract_every_frontend_route_is_wired() {
         ("POST", "/v1/custom-table/players/update"),
         ("POST", "/v1/study/review"), ("GET", "/v1/study/reviews"), ("POST", "/v1/study/reviews/delete"), ("POST", "/v1/history/import"),
         ("GET", "/v1/quick-session/status"), ("POST", "/v1/quick-session/start"),
-        ("POST", "/v1/quick-session/analyze-draft"), ("POST", "/v1/quick-session/end"),
+        ("POST", "/v1/quick-session/analyze-draft"), ("POST", "/v1/quick-session/outcome"),
+        ("POST", "/v1/quick-session/end"),
         ("POST", "/v1/vision/screenshot"), ("GET", "/v1/vision/folder/list"), ("POST", "/v1/vision/folder/select"),
         ("POST", "/v1/vision/folder/read"), ("GET", "/v1/settings/database"), ("POST", "/v1/settings/database"),
     ]
@@ -1328,14 +1329,14 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_tier_labeled(&r1["advisor"]["engine_tier"], "quick_session capture 1");
     assert_keys(
         &r1["active_villain"],
-        &["player_id", "hands_played", "dominant_archetype", "hud_stats", "drift_alert", "table_format", "rnr_active", "rnr_p", "rnr_reason", "node_key"],
+        &["player_id", "hands_played", "dominant_archetype", "hud_stats", "drift_alert", "session_net_bb", "big_pots_lost", "table_format", "rnr_active", "rnr_p", "rnr_reason", "node_key"],
         "r1.active_villain",
     );
     assert_eq!(r1["active_villain"]["player_id"], "Villain_Reg");
     assert_eq!(r1["active_villain"]["table_format"], "heads_up");
     assert_keys(
         &r1["history_entry"],
-        &["capture_index", "hand_number", "continued_same_hand", "street", "hero_cards", "board", "pot_bb", "effective_stack_bb", "recommended_action", "recommended_amount_bb", "engine_tier", "villain_id"],
+        &["capture_index", "hand_number", "continued_same_hand", "street", "hero_cards", "board", "pot_bb", "effective_stack_bb", "recommended_action", "recommended_amount_bb", "engine_tier", "villain_id", "outcome"],
         "r1.history_entry",
     );
     assert_eq!(r1["session"]["history"].as_array().unwrap().len(), 1);
@@ -1460,4 +1461,169 @@ fn e2e_quick_capture_session_accumulates_consecutive_hands_and_resets_cleanly() 
     assert_eq!(z_r1["session"]["table"]["rake_cap_bb"], 0.0);
     let (st, _) = env.post("/v1/quick-session/end", json!({}));
     assert_eq!(st, 200);
+}
+
+#[test]
+fn e2e_quick_capture_hand_outcomes_update_modeler_and_close_hands() {
+    let env = TempEnv::new("quick_session_outcomes");
+
+    // 1. Outcome without active session or before any hand fails cleanly with 400.
+    assert_eq!(
+        env.post("/v1/quick-session/outcome", json!({"outcome": "won"})).0,
+        400
+    );
+    let (st, started) = env.post(
+        "/v1/quick-session/start",
+        json!({"name": "Outcome Test HU", "rake_pct": 0.05, "rake_cap_bb": 2.0}),
+    );
+    assert_eq!(st, 200, "start failed: {started}");
+    let sid = started["session_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        env.post("/v1/quick-session/outcome", json!({"session_id": sid, "outcome": "won"})).0,
+        400
+    );
+
+    // 2. Analyze Hand 1 on the flop (Hero AhKs vs Villain_Tilt, pot 10bb).
+    let draft_flop = json!({
+        "street": "flop",
+        "small_blind": 0.5,
+        "big_blind": 1.0,
+        "button_seat": 0,
+        "hero_seat": 1,
+        "initial_board": "Ac7d2s",
+        "initial_pot_bb": 10.0,
+        "seats": [
+            {"player_id": "Villain_Tilt", "stack_bb": 95.0, "hole_cards": "", "street_bet_bb": 5.0, "status": "active"},
+            {"player_id": "Hero_Manual", "stack_bb": 95.0, "hole_cards": "AhKs", "street_bet_bb": 0.0, "status": "active"}
+        ]
+    });
+    let (st, r1) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_flop}),
+    );
+    assert_eq!(st, 200, "hand 1 flop failed: {r1}");
+    assert_eq!(r1["session"]["current_hand"]["hand_number"], 1);
+    assert_eq!(r1["session"]["current_hand"]["closed"], false);
+
+    // Invalid outcome string is rejected with 400.
+    assert_eq!(
+        env.post("/v1/quick-session/outcome", json!({"session_id": sid, "outcome": "invalid"})).0,
+        400
+    );
+
+    // 3. Report Hand 1 WON at showdown (+30bb big pot -> villain loses big pot, WTSD > 0).
+    let (st, o1) = env.post(
+        "/v1/quick-session/outcome",
+        json!({
+            "session_id": sid,
+            "hand_number": 1,
+            "outcome": "won",
+            "net_bb": 30.0,
+            "went_to_showdown": true
+        }),
+    );
+    assert_eq!(st, 200, "outcome won failed: {o1}");
+    assert_eq!(o1["hand_number"], 1);
+    assert_eq!(o1["outcome"]["outcome"], "won");
+    assert!((f64_of(&o1["outcome"]["net_bb"], "o1.net_bb") - 30.0).abs() < 1e-6);
+    assert_eq!(o1["outcome"]["went_to_showdown"], true);
+    assert_eq!(o1["session"]["current_hand"]["closed"], true);
+    assert_eq!(o1["session"]["results_summary"]["resolved_hands"], 1);
+    assert_eq!(o1["session"]["results_summary"]["won"], 1);
+    assert_eq!(o1["session"]["results_summary"]["showdowns"], 1);
+    assert!((f64_of(&o1["session"]["results_summary"]["net_bb"], "rs.net_bb") - 30.0).abs() < 1e-6);
+    assert_eq!(o1["active_villain"]["player_id"], "Villain_Tilt");
+    assert_eq!(o1["active_villain"]["hands_played"], 1);
+    assert_eq!(o1["active_villain"]["big_pots_lost"], 1);
+    assert!(f64_of(&o1["active_villain"]["session_net_bb"], "v.pnl") <= -30.0);
+    assert!(f64_of(&o1["active_villain"]["hud_stats"]["wtsd"], "v.wtsd") > 0.5);
+    assert_eq!(o1["session"]["history"][0]["outcome"]["outcome"], "won");
+
+    // 4. Correct Hand 1 to LOST (-12bb at showdown): DB rebuilds with zero duplicate hands.
+    let (st, o1_fix) = env.post(
+        "/v1/quick-session/outcome",
+        json!({
+            "session_id": sid,
+            "hand_number": 1,
+            "outcome": "lost",
+            "net_bb": 12.0,
+            "went_to_showdown": true
+        }),
+    );
+    assert_eq!(st, 200, "outcome correction failed: {o1_fix}");
+    assert_eq!(o1_fix["outcome"]["outcome"], "lost");
+    assert!((f64_of(&o1_fix["outcome"]["net_bb"], "o1_fix.net_bb") - (-12.0)).abs() < 1e-6);
+    assert_eq!(o1_fix["session"]["results_summary"]["won"], 0);
+    assert_eq!(o1_fix["session"]["results_summary"]["lost"], 1);
+    assert_eq!(o1_fix["active_villain"]["hands_played"], 1, "correction must never double-count hands");
+    assert_eq!(o1_fix["active_villain"]["big_pots_lost"], 0, "big_pots_lost must reset on correction");
+    assert!(f64_of(&o1_fix["active_villain"]["session_net_bb"], "v.pnl_fix") > 0.0);
+
+    // 5. Because Hand 1 is closed, even a capture with the same Hero cards (AhKs) on a Turn board
+    //    must start Hand #2 cleanly instead of merging into Hand #1.
+    let draft_turn_same_cards = json!({
+        "street": "turn",
+        "small_blind": 0.5,
+        "big_blind": 1.0,
+        "button_seat": 0,
+        "hero_seat": 1,
+        "initial_board": "Ac7d2s9h",
+        "initial_pot_bb": 14.0,
+        "seats": [
+            {"player_id": "Villain_Tilt", "stack_bb": 88.0, "hole_cards": "", "street_bet_bb": 7.0, "status": "active"},
+            {"player_id": "Hero_Manual", "stack_bb": 88.0, "hole_cards": "AhKs", "street_bet_bb": 0.0, "status": "active"}
+        ]
+    });
+    let (st, r2) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_turn_same_cards}),
+    );
+    assert_eq!(st, 200, "hand 2 failed: {r2}");
+    assert_eq!(r2["continued_same_hand"], false, "closed hand must force a brand new hand");
+    assert_eq!(r2["session"]["hands_count"], 2);
+    assert_eq!(r2["session"]["current_hand"]["hand_number"], 2);
+    assert_eq!(r2["session"]["current_hand"]["closed"], false);
+
+    // 6. Report Hand 2 FOLDED (auto-estimated net_bb <= 0, no showdown).
+    let (st, o2) = env.post(
+        "/v1/quick-session/outcome",
+        json!({"session_id": sid, "outcome": "folded"}),
+    );
+    assert_eq!(st, 200, "outcome folded failed: {o2}");
+    assert_eq!(o2["hand_number"], 2);
+    assert_eq!(o2["outcome"]["outcome"], "folded");
+    assert_eq!(o2["outcome"]["went_to_showdown"], false);
+    assert!(f64_of(&o2["outcome"]["net_bb"], "o2.net_bb") <= 0.0);
+    assert_eq!(o2["session"]["results_summary"]["resolved_hands"], 2);
+    assert_eq!(o2["session"]["results_summary"]["folded"], 1);
+    assert_eq!(o2["session"]["results_summary"]["lost"], 1);
+    assert_eq!(o2["session"]["results_summary"]["showdowns"], 1);
+
+    // 7. Hand 3 WON without showdown -> villain fold recorded cleanly, session ends with full summary.
+    let (st, r3) = env.post(
+        "/v1/quick-session/analyze-draft",
+        json!({"session_id": sid, "draft": draft_flop}),
+    );
+    assert_eq!(st, 200, "hand 3 failed: {r3}");
+    assert_eq!(r3["session"]["hands_count"], 3);
+    let (st, o3) = env.post(
+        "/v1/quick-session/outcome",
+        json!({"session_id": sid, "outcome": "won", "net_bb": 15.0, "went_to_showdown": false}),
+    );
+    assert_eq!(st, 200, "hand 3 won no-sd failed: {o3}");
+    assert_eq!(o3["outcome"]["went_to_showdown"], false);
+    assert_eq!(o3["session"]["results_summary"]["resolved_hands"], 3);
+    assert_eq!(o3["session"]["results_summary"]["won"], 1);
+    assert_eq!(o3["session"]["results_summary"]["showdowns"], 1);
+
+    // Main SQLite DB remains isolated and untouched.
+    assert_eq!(env.get("/v1/players").1["players"].as_array().unwrap().len(), 0);
+
+    let (st, ended) = env.post("/v1/quick-session/end", json!({}));
+    assert_eq!(st, 200);
+    assert_eq!(ended["results_summary"]["resolved_hands"], 3);
+    let (st, after) = env.get("/v1/quick-session/status");
+    assert_eq!(st, 200);
+    assert_eq!(after["results_summary"]["resolved_hands"], 0);
+    assert!(after["current_hand"].is_null());
 }

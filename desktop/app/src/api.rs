@@ -355,6 +355,12 @@ impl Services for NativeServices {
                     Err(e) => (e.status, error_body(&e)),
                 });
             }
+            ("POST", "/v1/quick-session/outcome") => {
+                return Some(match self.quick_session.record_outcome(&body) {
+                    Ok(v) => (200, v),
+                    Err(e) => (e.status, error_body(&e)),
+                });
+            }
             ("POST", "/v1/quick-session/end") => Some(self.quick_session.end()),
             ("POST", "/v1/vision/screenshot") => match poketext_vision::read_screenshot_payload(&body) {
                 Ok(value) => return Some((200, value)), Err(error) => return Some((error.http_status(), json!({"error":error.to_string()}))),
@@ -672,6 +678,7 @@ fn is_known_route(method: &str, path: &str) -> bool {
             | "/v1/study/reviews/delete"
             | "/v1/quick-session/start"
             | "/v1/quick-session/analyze-draft"
+            | "/v1/quick-session/outcome"
             | "/v1/quick-session/end"
             | "/v1/history/import"
             | "/v1/custom-table/create"

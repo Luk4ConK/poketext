@@ -5961,8 +5961,26 @@
     sessionId: null,
     image: null,
     busy: false,
+    outcomeBusy: false,
     history: [],
+    currentHand: null,
+    selectedHandNumber: null,
+    lastSession: null,
   };
+
+  function formatQcOutcomeMeta(oc) {
+    if (!oc || !oc.outcome) {
+      return { label: "En curso", pill: "pill-neutral", cls: "" };
+    }
+    const k = String(oc.outcome).toLowerCase();
+    const net = Number(oc.net_bb || 0);
+    const netStr = Math.abs(net) > 1e-6 ? ` ${fmtSigned(net, 1)} bb` : "";
+    const sdTag = oc.went_to_showdown ? " · SD" : "";
+    if (k === "won") return { label: `✓ Ganamos${netStr}${sdTag}`, pill: "pill-emerald", cls: "outcome-won" };
+    if (k === "lost") return { label: `✕ Perdimos${netStr}${sdTag}`, pill: "pill-crimson", cls: "outcome-lost" };
+    if (k === "folded") return { label: `↩ Foldeamos${netStr}`, pill: "pill-cyan", cls: "outcome-folded" };
+    return { label: `= Empate${netStr}${sdTag}`, pill: "pill-neutral", cls: "outcome-split" };
+  }
 
   function setQcStatus(msg, kind = "") {
     const el = $("qc-status-msg");
@@ -6012,22 +6030,43 @@
     document.querySelectorAll("#qc-rake-presets .qc-rake-chip").forEach((btn) => {
       btn.disabled = lockStartFields;
     });
+    const outcomeDisabled = !quickCapture.active || quickCapture.busy || quickCapture.outcomeBusy || !quickCapture.selectedHandNumber;
+    document.querySelectorAll("#qc-outcome-box .qc-outcome-btn").forEach((btn) => {
+      btn.disabled = outcomeDisabled;
+    });
   }
 
   function renderQcSessionBadge(sess) {
     const badge = $("qc-session-badge");
     const text = $("qc-session-badge-text");
     const rakePill = $("qc-active-rake-pill");
+    const resultsPill = $("qc-results-pill");
     if (!badge || !text) return;
+    quickCapture.lastSession = sess && sess.active ? sess : null;
     if (sess && sess.active) {
       quickCapture.active = true;
       quickCapture.sessionId = sess.session_id;
+      quickCapture.currentHand = sess.current_hand || null;
+      if (!quickCapture.selectedHandNumber && sess.current_hand && sess.current_hand.hand_number) {
+        quickCapture.selectedHandNumber = sess.current_hand.hand_number;
+      }
       badge.className = "status-pill status-ok";
       const nPlayers = (sess.players || []).length;
       const fmtCode = sess.table_format || (sess.table && sess.table.table_format) || "";
       const fmtMeta = TABLE_FORMAT_META[String(fmtCode).toLowerCase()];
       const fmtTag = fmtMeta ? ` · ${fmtMeta.label}` : "";
       text.textContent = `${sess.name || "Sesión"}${fmtTag} · ${sess.captures_count || 0} capturas · ${sess.hands_count || 0} manos · ${nPlayers} jugadores`;
+      if (resultsPill) {
+        const rs = sess.results_summary || {};
+        if (Number(rs.resolved_hands || 0) > 0) {
+          const net = Number(rs.net_bb || 0);
+          resultsPill.textContent = `G:${rs.won || 0} · F:${rs.folded || 0} · P:${rs.lost || 0} · ${fmtSigned(net, 1)} bb`;
+          resultsPill.className = `pill mono ${net > 1e-6 ? "pill-emerald" : net < -1e-6 ? "pill-crimson" : "pill-neutral"}`;
+          resultsPill.classList.remove("hidden");
+        } else {
+          resultsPill.classList.add("hidden");
+        }
+      }
       if (rakePill) {
         const rPct = sess.rake_pct != null ? sess.rake_pct : (sess.table && sess.table.rake_pct) || 0;
         const rCap = sess.rake_cap_bb != null ? sess.rake_cap_bb : (sess.table && sess.table.rake_cap_bb) || 0;
@@ -6044,11 +6083,175 @@
     } else {
       quickCapture.active = false;
       quickCapture.sessionId = null;
+      quickCapture.currentHand = null;
+      quickCapture.selectedHandNumber = null;
       badge.className = "status-pill status-neutral";
       text.textContent = "Sin sesión activa";
       if (rakePill) rakePill.classList.add("hidden");
+      if (resultsPill) resultsPill.classList.add("hidden");
     }
     updateQcControls();
+  }
+
+  function renderQcOutcomePanel(sess, feedbackMsg = null, isError = false) {
+    const box = $("qc-outcome-box");
+    const titleEl = $("qc-outcome-title");
+    const badgeEl = $("qc-outcome-badge");
+    const netEl = $("qc-outcome-net");
+    const sdEl = $("qc-outcome-showdown");
+    const villainWrap = $("qc-outcome-villain-wrap");
+    const villainSel = $("qc-outcome-villain");
+    const fbEl = $("qc-outcome-feedback");
+    if (!box) return;
+
+    const handsCount = Number((sess && sess.hands_count) || 0);
+    if (!sess || !sess.active || handsCount <= 0) {
+      box.classList.add("hidden");
+      return;
+    }
+
+    const cur = sess.current_hand || null;
+    const handNum = quickCapture.selectedHandNumber && quickCapture.selectedHandNumber <= handsCount
+      ? quickCapture.selectedHandNumber
+      : (cur && cur.hand_number) || handsCount;
+    quickCapture.selectedHandNumber = handNum;
+
+    // Resolve outcome for selected hand (either current_hand or from history list).
+    let handOutcome = null;
+    let estPot = cur ? Number(cur.pot_bb || 0) : 0;
+    let handVillain = cur ? cur.villain_id : "";
+    let activeOpps = cur && Array.isArray(cur.active_opponents) ? cur.active_opponents : [];
+    if (cur && cur.hand_number === handNum) {
+      handOutcome = cur.outcome || null;
+    } else {
+      const match = (sess.history || []).find((e) => Number(e.hand_number) === handNum);
+      if (match) {
+        handOutcome = match.outcome || null;
+        estPot = Number(match.pot_bb || 0);
+        handVillain = match.villain_id || "";
+      }
+    }
+
+    box.classList.remove("hidden");
+    const meta = formatQcOutcomeMeta(handOutcome);
+    box.className = `qc-outcome-box${handOutcome ? ` has-outcome ${meta.cls}` : ""}`;
+    if (titleEl) {
+      titleEl.textContent = handOutcome
+        ? `Resultado registrado · Mano #${handNum}`
+        : `¿Cómo terminó la mano #${handNum}?`;
+    }
+    if (badgeEl) {
+      badgeEl.textContent = handOutcome ? meta.label : "Pendiente";
+      badgeEl.className = `pill ${handOutcome ? meta.pill : "pill-neutral"} mono`;
+    }
+    if (netEl) {
+      netEl.placeholder = estPot > 0 ? `Auto (~${fmt(estPot, 1)})` : "Auto";
+    }
+    if (sdEl && handOutcome) {
+      sdEl.checked = Boolean(handOutcome.went_to_showdown);
+    }
+    if (villainWrap && villainSel) {
+      const oppList = activeOpps.length > 1
+        ? activeOpps
+        : (sess.players || [])
+            .map((p) => p.player_id)
+            .filter((pid) => pid && pid !== (cur && cur.hero_id));
+      const uniqueOpps = [...new Set(oppList.filter(Boolean))];
+      if (uniqueOpps.length > 1) {
+        const chosen = (handOutcome && handOutcome.villain_id) || handVillain || uniqueOpps[0];
+        villainSel.innerHTML = uniqueOpps
+          .map((pid) => `<option value="${esc(pid)}"${pid === chosen ? " selected" : ""}>${esc(pid)}</option>`)
+          .join("");
+        villainWrap.classList.remove("hidden");
+      } else {
+        villainWrap.classList.add("hidden");
+      }
+    }
+
+    const activeKey = handOutcome ? String(handOutcome.outcome).toLowerCase() : "";
+    document.querySelectorAll("#qc-outcome-box .qc-outcome-btn").forEach((btn) => {
+      btn.classList.toggle("is-selected", btn.dataset.qcOutcome === activeKey);
+    });
+
+    if (fbEl) {
+      if (feedbackMsg) {
+        fbEl.textContent = feedbackMsg;
+        fbEl.className = `qc-outcome-feedback ${isError ? "error" : "muted"}`;
+        fbEl.classList.remove("hidden");
+      } else if (!handOutcome) {
+        fbEl.classList.add("hidden");
+      }
+    }
+    updateQcControls();
+  }
+
+  async function submitQcOutcome(outcomeKind) {
+    if (!quickCapture.active || !quickCapture.sessionId || quickCapture.outcomeBusy) return;
+    const handNum = quickCapture.selectedHandNumber || (quickCapture.currentHand && quickCapture.currentHand.hand_number);
+    if (!handNum) return;
+
+    quickCapture.outcomeBusy = true;
+    updateQcControls();
+    try {
+      const payload = {
+        session_id: quickCapture.sessionId,
+        hand_number: handNum,
+        outcome: outcomeKind,
+      };
+      const rawNet = ($("qc-outcome-net")?.value || "").trim();
+      if (rawNet !== "") {
+        const parsedNet = Number(rawNet);
+        if (!Number.isFinite(parsedNet)) {
+          throw new Error("El monto neto en BB debe ser un número válido.");
+        }
+        payload.net_bb = parsedNet;
+      }
+      const sdEl = $("qc-outcome-showdown");
+      if (outcomeKind === "folded") {
+        payload.went_to_showdown = false;
+      } else if (outcomeKind === "won") {
+        payload.went_to_showdown = Boolean(sdEl && sdEl.checked);
+      } else if (outcomeKind === "lost") {
+        payload.went_to_showdown = sdEl ? (sdEl.dataset.touched === "1" ? sdEl.checked : true) : true;
+      } else if (outcomeKind === "split") {
+        payload.went_to_showdown = true;
+      }
+      const villainWrap = $("qc-outcome-villain-wrap");
+      const villainSel = $("qc-outcome-villain");
+      if (villainWrap && !villainWrap.classList.contains("hidden") && villainSel && villainSel.value) {
+        payload.villain_id = villainSel.value;
+      }
+
+      const res = await apiFetch("/v1/quick-session/outcome", {
+        method: "POST",
+        body: payload,
+      });
+      if ($("qc-outcome-net")) $("qc-outcome-net").value = "";
+      if (sdEl) delete sdEl.dataset.touched;
+
+      const sess = res.session || {};
+      renderQcSessionBadge(sess);
+      renderQcPlayers(sess.players || []);
+      renderQcHistory(sess.history || []);
+      if (res.active_villain) {
+        renderQcActiveVillain(res.active_villain, null, sess);
+      }
+
+      const oc = res.outcome || {};
+      const meta = formatQcOutcomeMeta(oc);
+      const vName = oc.villain_id || (res.active_villain && res.active_villain.player_id) || "el rival";
+      const detail = outcomeKind === "folded"
+        ? `Mano #${res.hand_number} cerrada (${meta.label}). Se registró el fold y la próxima captura iniciará una mano nueva.`
+        : `Mano #${res.hand_number} cerrada (${meta.label}). Perfil de ${vName} actualizado (WTSD, balance y detección de tilt).`;
+      renderQcOutcomePanel(sess, detail, false);
+      setQcStatus(detail);
+    } catch (err) {
+      renderQcOutcomePanel(quickCapture.lastSession, err.message || String(err), true);
+      setQcStatus(err.message || String(err), "error");
+    } finally {
+      quickCapture.outcomeBusy = false;
+      updateQcControls();
+    }
   }
 
   function renderQcHistory(entries) {
@@ -6084,8 +6287,10 @@
           ? `${recEs} ${fmt(amt, 1)}bb`
           : recEs;
         const actColor = getActionColor(recKey);
+        const ocMeta = formatQcOutcomeMeta(entry.outcome);
+        const isSel = Number(entry.hand_number) === Number(quickCapture.selectedHandNumber);
         return `
-          <tr>
+          <tr data-qc-hand="${entry.hand_number}" class="${isSel ? "is-selected-hand" : ""}" title="Clic para seleccionar la mano #${entry.hand_number} y cargar o editar su resultado">
             <td class="mono">${handTag}</td>
             <td class="mono">${esc(formatStreetEs(entry.street))}</td>
             <td>${heroHtml}</td>
@@ -6093,10 +6298,22 @@
             <td>
               <span class="pill pill-compact mono" style="border-color:${actColor};color:${actColor};background:rgba(15,23,42,0.75)">${esc(recLabel)}</span>
             </td>
+            <td>
+              <span class="pill ${ocMeta.pill} pill-compact mono">${esc(ocMeta.label)}</span>
+            </td>
           </tr>
         `;
       })
       .join("");
+    body.querySelectorAll("tr[data-qc-hand]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const hn = Number(tr.dataset.qcHand);
+        if (!Number.isFinite(hn) || hn < 1) return;
+        quickCapture.selectedHandNumber = hn;
+        renderQcHistory(quickCapture.history);
+        renderQcOutcomePanel(quickCapture.lastSession);
+      });
+    });
   }
 
   function renderQcPlayers(players) {
@@ -6129,6 +6346,11 @@
         const driftBadge = p.drift_alert
           ? `<span class="pill pill-crimson pill-compact" title="${esc(p.drift_alert)}">⚡ DRIFT</span>`
           : "";
+        const wtsd = hud.wtsd != null ? `${Math.round(hud.wtsd * 100)}%` : "—";
+        const pnl = Number(p.session_net_bb || 0);
+        const pnlHtml = Math.abs(pnl) > 1e-6
+          ? ` · <span class="${signClass(pnl)}">${fmtSigned(pnl, 1)}bb</span>`
+          : "";
         return `<div class="qc-player-row">
           <div class="qc-player-left">
             <strong>${esc(p.player_id)}</strong>
@@ -6138,7 +6360,7 @@
             ${driftBadge}
           </div>
           <div class="qc-player-right mono">
-            <span>VPIP ${vpip} · PFR ${pfr} · 3B ${threeBet}</span>
+            <span>VPIP ${vpip} · PFR ${pfr} · 3B ${threeBet} · WTSD ${wtsd}${pnlHtml}</span>
             ${rnrBadge}
           </div>
         </div>`;
@@ -6170,6 +6392,11 @@
     const driftBadge = v.drift_alert
       ? `<span class="pill pill-crimson" title="${esc(v.drift_alert)}">⚡ ${esc(v.drift_alert === "tilt_aggression_spike" ? "TILT" : "DRIFT")}</span>`
       : "";
+    const wtsd = hud.wtsd != null ? `${Math.round(hud.wtsd * 100)}%` : "—";
+    const vPnl = Number(v.session_net_bb || 0);
+    const vPnlPart = Math.abs(vPnl) > 1e-6
+      ? ` · PnL <strong class="${signClass(vPnl)}">${fmtSigned(vPnl, 1)} bb</strong>`
+      : "";
 
     card.className = `qc-villain-card${rnrActive ? " is-rnr-active" : ""}`;
     card.innerHTML = `
@@ -6187,7 +6414,7 @@
         </div>
       </div>
       <div class="qc-villain-hud-row mono">
-        <span>HUD · VPIP <strong>${vpip}</strong> · PFR <strong>${pfr}</strong> · 3B <strong>${threeBet}</strong></span>
+        <span>HUD · VPIP <strong>${vpip}</strong> · PFR <strong>${pfr}</strong> · 3B <strong>${threeBet}</strong> · WTSD <strong>${wtsd}</strong>${vPnlPart}</span>
         ${v.rnr_reason ? `<span class="muted">${esc(v.rnr_reason)}</span>` : ""}
       </div>
     `;
@@ -6274,9 +6501,11 @@
       renderQcSessionBadge(data);
       renderQcPlayers(data.players || []);
       renderQcHistory(data.history || []);
+      renderQcOutcomePanel(data);
     } catch (_) {
       renderQcSessionBadge(null);
       renderQcHistory([]);
+      renderQcOutcomePanel(null);
     }
   }
 
@@ -6292,6 +6521,7 @@
       renderQcSessionBadge(sess);
       renderQcPlayers([]);
       renderQcHistory([]);
+      renderQcOutcomePanel(sess);
       $("qc-decision-empty")?.classList.remove("hidden");
       $("qc-decision-body")?.classList.add("hidden");
       $("qc-tier-pill")?.classList.add("hidden");
@@ -6309,6 +6539,7 @@
       renderQcSessionBadge(null);
       renderQcPlayers([]);
       renderQcHistory([]);
+      renderQcOutcomePanel(null);
       clearQcImage();
       $("qc-decision-empty")?.classList.remove("hidden");
       $("qc-decision-body")?.classList.add("hidden");
@@ -6504,9 +6735,19 @@
       }
     }
 
+    if (sess.current_hand && sess.current_hand.hand_number) {
+      quickCapture.selectedHandNumber = sess.current_hand.hand_number;
+    }
+    if ($("qc-outcome-net")) $("qc-outcome-net").value = "";
+    const sdEl = $("qc-outcome-showdown");
+    if (sdEl) {
+      sdEl.checked = false;
+      delete sdEl.dataset.touched;
+    }
     renderQcSessionBadge(sess);
     renderQcPlayers(sess.players || []);
     renderQcHistory(sess.history || []);
+    renderQcOutcomePanel(sess);
   }
 
   async function analyzeQuickCapture() {
@@ -6565,6 +6806,15 @@
     $("btn-qc-end")?.addEventListener("click", endQuickSession);
     $("btn-qc-analyze")?.addEventListener("click", analyzeQuickCapture);
     $("btn-qc-clear-img")?.addEventListener("click", () => { clearQcImage(); setQcStatus("Imagen limpiada."); });
+    document.querySelectorAll("#qc-outcome-box .qc-outcome-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = btn.dataset.qcOutcome;
+        if (kind) submitQcOutcome(kind);
+      });
+    });
+    $("qc-outcome-showdown")?.addEventListener("change", (e) => {
+      e.target.dataset.touched = "1";
+    });
 
     // Rake quick presets synced with custom numeric inputs
     document.querySelectorAll("#qc-rake-presets .qc-rake-chip").forEach((btn) => {
