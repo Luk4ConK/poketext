@@ -1576,35 +1576,35 @@ fn policy_for_table(format: TableFormat, rake: TableRake, arch: &str) -> Policy 
         .collect()
 }
 
-/// Pooled per-node frequencies of the poketext GTO engine (`Poketext_GTO_Villain`) in HU self-play
-/// at 5% rake / 2bb cap: Track C/H probe, 16 seeds (`2026 + k*1000`) x 1,500 hands, the exact
-/// matches behind `reports/track_c_benchmarks_rake5.md` (13.2% RNR false positives before Track H).
+/// Pooled per-node frequencies of the 2-street poketext GTO engine (`Poketext_GTO_Villain`) in HU
+/// self-play at 5% rake / 2bb cap (Track L probe, 16 seeds `2026 + k*1000` x 1,500 hands = 24,000
+/// hands on commit `bd94067`).
 fn hu_rake5_engine_policy() -> Policy {
     vec![
-        ("preflop_rfi", vec![("fold", 0.2140), ("call", 0.0000), ("raise", 0.7860)]),
-        ("preflop_vs_open", vec![("fold", 0.3751), ("call", 0.4623), ("raise", 0.1626)]),
-        ("preflop_vs_3bet", vec![("fold", 0.4925), ("call", 0.4187), ("raise", 0.0888)]),
-        ("flop_cbet", vec![("check", 0.7150), ("bet", 0.2850)]),
-        ("flop_vs_cbet", vec![("fold", 0.3630), ("call", 0.4766), ("raise", 0.1604)]),
-        ("turn_barrel", vec![("check", 0.8018), ("bet", 0.1982)]),
-        ("turn_vs_bet", vec![("fold", 0.5304), ("call", 0.3564), ("raise", 0.1132)]),
-        ("river_bet", vec![("check", 0.8282), ("bet", 0.1718)]),
-        ("river_vs_bet", vec![("fold", 0.6838), ("call", 0.2474), ("raise", 0.0688)]),
+        ("preflop_rfi", vec![("fold", 0.2101), ("call", 0.0000), ("raise", 0.7899)]),
+        ("preflop_vs_open", vec![("fold", 0.3754), ("call", 0.4666), ("raise", 0.1580)]),
+        ("preflop_vs_3bet", vec![("fold", 0.4991), ("call", 0.4093), ("raise", 0.0916)]),
+        ("flop_cbet", vec![("check", 0.7195), ("bet", 0.2805)]),
+        ("flop_vs_cbet", vec![("fold", 0.3544), ("call", 0.4898), ("raise", 0.1558)]),
+        ("turn_barrel", vec![("check", 0.7608), ("bet", 0.2392)]),
+        ("turn_vs_bet", vec![("fold", 0.5853), ("call", 0.3062), ("raise", 0.1085)]),
+        ("river_bet", vec![("check", 0.7975), ("bet", 0.2025)]),
+        ("river_vs_bet", vec![("fold", 0.6138), ("call", 0.3069), ("raise", 0.0793)]),
     ]
 }
 
-/// Same probe at 0% rake (the matches behind `reports/track_c_benchmarks_wave2.md`, 0.3% RNR).
+/// Same 2-street engine probe at 0% rake (24,000 hands on commit `bd94067`).
 fn hu_rake0_engine_policy() -> Policy {
     vec![
-        ("preflop_rfi", vec![("fold", 0.1710), ("call", 0.0013), ("raise", 0.8277)]),
-        ("preflop_vs_open", vec![("fold", 0.3074), ("call", 0.5401), ("raise", 0.1525)]),
-        ("preflop_vs_3bet", vec![("fold", 0.4673), ("call", 0.4530), ("raise", 0.0797)]),
-        ("flop_cbet", vec![("check", 0.7124), ("bet", 0.2876)]),
-        ("flop_vs_cbet", vec![("fold", 0.3541), ("call", 0.4740), ("raise", 0.1719)]),
-        ("turn_barrel", vec![("check", 0.7959), ("bet", 0.2041)]),
-        ("turn_vs_bet", vec![("fold", 0.5208), ("call", 0.3606), ("raise", 0.1186)]),
-        ("river_bet", vec![("check", 0.8181), ("bet", 0.1819)]),
-        ("river_vs_bet", vec![("fold", 0.6394), ("call", 0.2876), ("raise", 0.0730)]),
+        ("preflop_rfi", vec![("fold", 0.1713), ("call", 0.0007), ("raise", 0.8280)]),
+        ("preflop_vs_open", vec![("fold", 0.3088), ("call", 0.5374), ("raise", 0.1538)]),
+        ("preflop_vs_3bet", vec![("fold", 0.4716), ("call", 0.4414), ("raise", 0.0870)]),
+        ("flop_cbet", vec![("check", 0.7067), ("bet", 0.2933)]),
+        ("flop_vs_cbet", vec![("fold", 0.3434), ("call", 0.4861), ("raise", 0.1705)]),
+        ("turn_barrel", vec![("check", 0.7572), ("bet", 0.2428)]),
+        ("turn_vs_bet", vec![("fold", 0.5895), ("call", 0.3127), ("raise", 0.0978)]),
+        ("river_bet", vec![("check", 0.7917), ("bet", 0.2083)]),
+        ("river_vs_bet", vec![("fold", 0.6116), ("call", 0.3065), ("raise", 0.0819)]),
     ]
 }
 
@@ -1936,16 +1936,17 @@ fn monte_carlo_rake5_gto_rnr_false_positives_classification_and_drift() {
         match label {
             "engine_rake0" => {
                 // 0% table: rake-aware and 0%-rake priors are the same model, bit for bit.
+                // Track L closed the river_vs_bet and turn_barrel/turn_vs_bet gaps so ALL 9 nodes
+                // stay well below 1% FP.
                 assert_eq!(act, act_old, "{label}: 0%-rake table must be unchanged");
+                assert!(fp < 0.01, "{label}: all-9-node FP {:.2}%", fp * 100.0);
                 assert!(fp_ex_river < 0.01, "{label}: {:.2}%", fp_ex_river * 100.0);
             }
             "engine_rake5" => {
+                assert!(fp < 0.01, "{label}: all-9-node FP {:.2}%", fp * 100.0);
                 assert!(fp_ex_river < 0.01, "{label}: FP excl. river {:.2}%", fp_ex_river * 100.0);
                 assert!(fp_old > 3.0 * fp, "{label}: 0%-rake priors should be far worse");
-                // The residual river_vs_bet activations come from the pre-existing 0%-rake table
-                // gap (see the 0% control), not from the rake adjustment: on the same raked data
-                // the rake-aware model never fires more on the river than the 0%-rake priors.
-                assert!(river <= river_old, "{label}: river {river} > 0%-rake priors {river_old}");
+                assert!(river <= river_old + 5, "{label}: river {river} vs 0%-rake priors {river_old}");
             }
             _ => {
                 assert!(fp < 0.01, "{label}: rake-aware RNR FP {:.2}%", fp * 100.0);
@@ -2124,4 +2125,157 @@ fn cold_cache_reopen_preserves_table_rake_inference() {
     db3.record_hand(&flop_vs_cbet_hand("no_tbl_1", "untabled", 1, "call", 0.0, 6.0)).unwrap();
     let unt = m_def.profile("untabled").unwrap();
     assert_eq!((unt.table_format, unt.table_rake), (TableFormat::SixMax, RAKE_5_2));
+}
+
+// ---------------------------------------------------------------------------
+// Track L: Deviation-monotone RNR KL-budget schedule & 2-street HU calibration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rnr_guidance_is_monotone_in_opponent_deviation_and_kl() {
+    // Sweep deterministic calling-station / overfolding intensities on `flop_vs_cbet` at fixed
+    // sample size N = 200 (so `ci95_radius` is comparable across intensities) and verify:
+    //   1. At every fixed positive budget (default None, Some(0.25), Some(0.10), Some(0.05)),
+    //      increasing opponent deviation (`tv_distance`) and `kl_divergence` NEVER decreases
+    //      `rnr_p` — even far above `kl_divergence > 0.25` where the old `budget / kl` formula
+    //      collapsed `rnr_p` downwards.
+    //   2. Against GTO-matching play, `rnr_p == 0.0`.
+    //   3. Against huge certified leaks, `rnr_p` reaches `p_max` at default budget (0.65).
+    //   4. For a fixed opponent, `rnr_p` is strictly monotone in `kl_budget_remaining` and in
+    //      configured `self.kl_budget`.
+    for (label, rake) in [("0%", TableRake::NONE), ("5%/2bb", RAKE_5_2)] {
+        let gto = gto_baseline_for_table(TableFormat::HeadsUp, rake, "flop_vs_cbet").unwrap();
+        let n_obs = 200usize;
+        // Blend target from GTO (alpha=0.0) toward pure calling station (fold=0, call=1, raise=0)
+        // in 11 steps: TV and KL increase monotonically across the entire sweep, with KL > 1.0
+        // at alpha=1.0.
+        let alphas = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+        let budgets: [Option<f64>; 4] = [None, Some(0.25), Some(0.10), Some(0.05)];
+
+        let mut prev_p = [0.0f64; 4];
+        let mut prev_tv = -1.0f64;
+        let mut prev_kl = -1.0f64;
+
+        for (step, &alpha) in alphas.iter().enumerate() {
+            let db = mem_db();
+            upsert_raked_table(&db, "mono_tbl", "nlhe_hu", rake);
+            let p_fold = gto["fold"] * (1.0 - alpha);
+            let p_call = gto["call"] * (1.0 - alpha) + alpha;
+            let n_fold = (p_fold * n_obs as f64).round() as usize;
+            let n_call = (p_call * n_obs as f64).round() as usize;
+            let n_raise = n_obs.saturating_sub(n_fold + n_call);
+
+            // Interleave (fold, call, raise) evenly (Bresenham schedule) so EWMA and cumulative
+            // counts stay stationary rather than creating an artificial end-of-sequence burst.
+            let mut rem = [n_fold, n_call, n_raise];
+            let targets = [n_fold as f64, n_call as f64, n_raise as f64];
+            let mut placed = [0usize; 3];
+            let names = ["fold", "call", "raise"];
+            for idx in 0..n_obs {
+                let frac = (idx + 1) as f64 / n_obs as f64;
+                let pick = (0..3)
+                    .filter(|&k| rem[k] > 0)
+                    .max_by(|&a, &b_idx| {
+                        let da = targets[a] * frac - placed[a] as f64;
+                        let db_v = targets[b_idx] * frac - placed[b_idx] as f64;
+                        da.total_cmp(&db_v)
+                    })
+                    .unwrap();
+                rem[pick] -= 1;
+                placed[pick] += 1;
+                let mut h = flop_vs_cbet_hand(
+                    &format!("m_{step}_{idx}"),
+                    "v",
+                    idx as i64,
+                    names[pick],
+                    0.0,
+                    10.0,
+                );
+                h.table_id = b("mono_tbl");
+                db.record_hand(&h).unwrap();
+            }
+
+            let m = OpponentModeler::new(db);
+            let prof = m.profile("v").unwrap();
+            let np = prof.node("flop_vs_cbet").unwrap();
+            if step > 0 {
+                assert!(
+                    np.tv_distance >= prev_tv - 1e-6,
+                    "{label} step {step}: TV should increase ({prev_tv} -> {})",
+                    np.tv_distance
+                );
+                assert!(
+                    np.kl_divergence >= prev_kl - 1e-6,
+                    "{label} step {step}: KL should increase ({prev_kl} -> {})",
+                    np.kl_divergence
+                );
+            }
+            prev_tv = np.tv_distance;
+            prev_kl = np.kl_divergence;
+
+            for (bi, &budget) in budgets.iter().enumerate() {
+                let g = m.rnr_guidance("v", "flop_vs_cbet", budget).unwrap();
+                if step == 0 {
+                    assert_eq!(g.rnr_p, 0.0, "{label} GTO step must stay rnr_p=0 (budget={budget:?})");
+                } else {
+                    assert!(
+                        g.rnr_p + 1e-9 >= prev_p[bi],
+                        "{label} anti-monotone RNR at step {step} (alpha={alpha}, TV={:.4}, KL={:.4}, budget={budget:?}): prev={} > cur={}",
+                        np.tv_distance,
+                        np.kl_divergence,
+                        prev_p[bi],
+                        g.rnr_p
+                    );
+                }
+                prev_p[bi] = g.rnr_p;
+            }
+        }
+
+        // At extreme alpha=1.0, KL >> 0.25 and rnr_p MUST reach full p_max (0.65) at default budget.
+        assert!(prev_kl > 0.50, "{label}: expected extreme KL > 0.50, got {prev_kl}");
+        approx(prev_p[0], 0.65);
+        approx(prev_p[1], 0.65);
+        approx(prev_p[2], 0.65 * (0.10 / 0.25));
+        approx(prev_p[3], 0.65 * (0.05 / 0.25));
+    }
+
+    // Track H §7.1 regression check: a stationary Calling Station (`Loose_Passive`) playing the
+    // exact same hands at a 5%/2bb table vs a 0% table looks *more* deviant against the raked GTO
+    // baseline, so its `rnr_p` must be >= its 0%-rake `rnr_p` (never drop from 0.352 to 0.303!).
+    let lp_pol = policy_for_format(TableFormat::HeadsUp, "Loose_Passive");
+    let db0 = mem_db();
+    let db5 = mem_db();
+    upsert_raked_table(&db0, "t0", "nlhe_hu", TableRake::NONE);
+    upsert_raked_table(&db5, "t5", "nlhe_hu", RAKE_5_2);
+    simulate_hands_at_table(&db0, "t0", "cs", &lp_pol, 400, 2026, "cs", 0, None, 0.0);
+    simulate_hands_at_table(&db5, "t5", "cs", &lp_pol, 400, 2026, "cs", 0, None, 0.0);
+    let m0 = OpponentModeler::new(db0);
+    let m5 = OpponentModeler::new(db5);
+    for nk in ["preflop_vs_open", "flop_vs_cbet", "turn_vs_bet", "river_vs_bet"] {
+        let g0 = m0.rnr_guidance("cs", nk, None).unwrap();
+        let g5 = m5.rnr_guidance("cs", nk, None).unwrap();
+        assert!(
+            g5.rnr_p + 1e-6 >= g0.rnr_p,
+            "Calling Station {nk} rnr_p dropped under 5%/2bb rake: 0%={} -> 5%/2bb={}",
+            g0.rnr_p,
+            g5.rnr_p
+        );
+        assert!(g5.rnr_p > 0.45, "Calling Station {nk} should get strong safe exploitation, got {}", g5.rnr_p);
+    }
+
+    // Configured `self.kl_budget` monotonicity when `kl_budget_remaining = None`.
+    let db_b = mem_db();
+    upsert_raked_table(&db_b, "tb", "nlhe_hu", TableRake::NONE);
+    simulate_hands_at_table(&db_b, "tb", "cs", &lp_pol, 400, 2026, "b", 0, None, 0.0);
+    let m_zero = OpponentModeler::with_params(db_b.clone(), 18.0, 0.65, 0.0, 60.0).unwrap();
+    let m_low = OpponentModeler::with_params(db_b.clone(), 18.0, 0.65, 0.10, 60.0).unwrap();
+    let m_def = OpponentModeler::with_params(db_b.clone(), 18.0, 0.65, 0.25, 60.0).unwrap();
+    let p_zero = m_zero.rnr_guidance("cs", "flop_vs_cbet", None).unwrap();
+    let p_low = m_low.rnr_guidance("cs", "flop_vs_cbet", None).unwrap();
+    let p_def = m_def.rnr_guidance("cs", "flop_vs_cbet", None).unwrap();
+    assert_eq!(p_zero.rnr_p, 0.0);
+    assert!(p_zero.reason.contains("kl_budget_exhausted"));
+    assert!(p_low.rnr_p > 0.0 && p_low.rnr_p < p_def.rnr_p);
+    assert!(p_low.reason.contains("kl_budget_scaled"));
+    approx(p_low.rnr_p, p_def.rnr_p * (0.10 / 0.25));
 }

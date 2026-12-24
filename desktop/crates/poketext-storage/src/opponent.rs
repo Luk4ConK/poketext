@@ -242,18 +242,20 @@ pub const ARCHETYPES: ArchetypeTable = [
 /// Alias for 6-max archetype priors.
 pub const ARCHETYPES_6MAX: ArchetypeTable = ARCHETYPES;
 
-/// Calibrated Heads-Up (2-max, 100bb) NLHE archetype distributions grounded in solver fundamentals.
+/// Calibrated Heads-Up (2-max, 100bb) NLHE archetype distributions grounded in 2-street
+/// Turn->River solver equilibrium fundamentals.
 ///
 /// Rationale (HU 100bb):
-/// - `GTO_Reg`: BTN opens ~83% (82% raise / 1% limp / 17% fold); BB defends ~70% vs 2.5x open
-///   (55% call / 15% 3-bet / 30% fold) -> ~77% overall VPIP, ~52% overall PFR.
+/// - `GTO_Reg`: BTN opens ~83% (82.5% raise / 0.5% limp / 17% fold); BB defends ~69% vs 2.5x open
+///   (54% call / 15% 3-bet / 31% fold) -> ~76% overall VPIP, ~52% overall PFR.
 ///   BTN defends ~53% vs BB 3-bet (44% call / 9% 4-bet / 47% fold).
 ///   Unopened postflop nodes (`flop_cbet`, `turn_barrel`, `river_bet`) in `classify_node_key`
-///   aggregate BOTH OOP checks to the IP aggressor (~90% check) and IP/aggressor bets (~50% flop,
-///   ~30% turn, ~26% river). Since ~1.90 unopened decisions occur per street (`1.0 OOP + 0.90 IP`),
-///   the exact aggregate equilibrium bet rates are ~29% flop, ~19% turn, and ~19% river.
-///   Facing bets, wide HU ranges defend near solver MDF (~36% flop / 52% turn / 58% river fold
-///   given larger turn/river bet sizings).
+///   aggregate BOTH OOP checks to the IP aggressor and IP/aggressor bets. Under the coupled
+///   2-street Turn->River DCFR+ solver (Track I), turn semi-bluffing and pot-building increase
+///   aggregate turn betting from ~19% (1-street approximation) to ~24% (`0.76/0.24`), reverse
+///   implied odds tighten turn facing-bet defense from ~52% to ~58.5% fold (`0.585/0.315/0.10`),
+///   and river equilibrium sits at `0.79/0.21` unopened and `0.61/0.31/0.08` facing a bet
+///   (closing the 6pp river_vs_bet gap noted in Track H §7.2).
 /// - `TAG`: Tighter than HU GTO (~58% BTN VPIP / 54% RFI, ~54% BB defend / 14% 3-bet) with
 ///   higher postflop c-betting (~54%) and tighter facing-bet defense.
 /// - `LAG`: Wider/more aggressive than HU GTO (~90% BTN VPIP / 85% RFI, 30% 3-bet, 58% c-bet,
@@ -270,15 +272,15 @@ pub const ARCHETYPES_HU: ArchetypeTable = [
     (
         "GTO_Reg",
         [
-            ("preflop_rfi", three!(0.17, 0.01, 0.82)),
-            ("preflop_vs_open", three!(0.30, 0.55, 0.15)),
+            ("preflop_rfi", three!(0.17, 0.005, 0.825)),
+            ("preflop_vs_open", three!(0.31, 0.54, 0.15)),
             ("preflop_vs_3bet", three!(0.47, 0.44, 0.09)),
             ("flop_cbet", two!(0.71, 0.29)),
-            ("flop_vs_cbet", three!(0.36, 0.47, 0.17)),
-            ("turn_barrel", two!(0.81, 0.19)),
-            ("turn_vs_bet", three!(0.52, 0.36, 0.12)),
-            ("river_bet", two!(0.81, 0.19)),
-            ("river_vs_bet", three!(0.58, 0.34, 0.08)),
+            ("flop_vs_cbet", three!(0.345, 0.485, 0.17)),
+            ("turn_barrel", two!(0.76, 0.24)),
+            ("turn_vs_bet", three!(0.585, 0.315, 0.10)),
+            ("river_bet", two!(0.79, 0.21)),
+            ("river_vs_bet", three!(0.61, 0.31, 0.08)),
         ],
     ),
     (
@@ -1075,6 +1077,9 @@ fn node_index(node_key: &str) -> Option<usize> {
 // ---------------------------------------------------------------------------
 // Modeler
 // ---------------------------------------------------------------------------
+
+/// Reference KL budget corresponding to full `p_max` RNR exploitation.
+const DEFAULT_KL_BUDGET: f64 = 0.25;
 
 /// 3-Level Hierarchical Bayesian Opponent Modeler with Confidence-Scheduled RNR.
 pub struct OpponentModeler {
@@ -1916,9 +1921,18 @@ impl OpponentModeler {
         if budget <= 0.0 {
             rnr_p = 0.0;
             reasons.push("kl_budget_exhausted");
-        } else if node_post.kl_divergence > budget {
-            rnr_p *= budget / node_post.kl_divergence;
-            reasons.push("kl_budget_scaled");
+        } else {
+            // Deviation-monotone KL budget scaling (Track L):
+            // Dividing by `node_post.kl_divergence` made `rnr_p` decrease whenever an opponent
+            // became *more* deviant (`KL > budget`), penalizing exploitation against extreme
+            // leaks like calling stations and maniacs. Because RNR(p) already bounds hero's own
+            // exploitability monotonically in `rnr_p <= p_max`, scale `rnr_p` smoothly with the
+            // remaining budget fraction instead.
+            let budget_ref = self.kl_budget.max(DEFAULT_KL_BUDGET);
+            if budget < budget_ref {
+                rnr_p *= budget / budget_ref;
+                reasons.push("kl_budget_scaled");
+            }
         }
 
         rnr_p = rnr_p.min(self.p_max).max(0.0);

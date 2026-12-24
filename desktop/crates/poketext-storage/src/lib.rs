@@ -99,6 +99,29 @@
 //!    `OpponentModeler::{with_default_rake, profile_for_table, rnr_guidance_for_table}` and the
 //!    typed `OpponentProfile::table_rake` field. JSON outputs keep identical keys; the existing
 //!    `*_for_format` methods override only the format (rake is still read from the `tables` row).
+//!
+//! # 2-Street HU Calibration & Deviation-Monotone RNR Schedule (Track L)
+//!
+//! 6. **2-street Turn→River HU equilibrium calibration (`ARCHETYPES_HU["GTO_Reg"]`)**:
+//!    Track I replaced the 1-street expected-equity turn solver with a coupled 2-street
+//!    Turn→River DCFR+ subgame solver. True multi-street equilibrium increases aggregate HU
+//!    `turn_barrel` betting (`0.19 -> 0.243`), tightens `turn_vs_bet` folding (`0.52 -> 0.590`)
+//!    due to river reverse implied odds, and shifts river equilibrium to `0.79/0.21` unopened and
+//!    `0.61/0.31/0.08` facing a bet (also closing the `river_vs_bet` calibration gap flagged in
+//!    Track H §7.2). Realigning `ARCHETYPES_HU["GTO_Reg"]` to the 2-street equilibrium eliminates
+//!    the `4.26%` (0% rake) and `3.39%` (5%/2bb rake) HU self-play RNR false positives while
+//!    improving separation from all 5 non-GTO HU archetypes and preserving 6-max / Full Ring
+//!    priors and `matches_python_modeler_output` byte-for-byte.
+//! 7. **Deviation-monotone RNR KL-budget schedule (`build_rnr_guidance`)**:
+//!    The Python-spec rule `if kl_divergence > budget { rnr_p *= budget / kl_divergence; }` was
+//!    anti-monotone in villain deviation: extreme leaks (`calling_station`, `tilt`) with large
+//!    villain KL received *lower* `rnr_p` than mild leaks, costing `-23.3 bb/100` against
+//!    `calling_station` under raked baselines (Track H §7.1). Because RNR(`p`) already bounds
+//!    hero's exploitability monotonically via `p <= p_max`, `build_rnr_guidance` now keeps `rnr_p`
+//!    monotonically non-decreasing in opponent deviation (0 inside the 95% anytime Wilson radius,
+//!    ramping smoothly up to `p_max`) and scales `rnr_p` smoothly by `budget / max(self.kl_budget, 0.25)`
+//!    whenever a tighter KL budget is passed (`budget <= 0` still zeroes `rnr_p` with
+//!    `"kl_budget_exhausted"`).
 
 pub mod db;
 pub mod opponent;
