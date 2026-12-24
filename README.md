@@ -81,7 +81,7 @@ Cómo se arma el spot:
 - Los stacks se cargan como estaban **al empezar la calle** (stack visible + apuesta en frente), convertidos a bb.
 - En flop, turn o river se excluyen los jugadores que ya foldearon y se reubica el botón para que el primero en actuar siga siendo el mismo. Sus apuestas pasan al pozo como dinero muerto.
 - El mazo queda en modo manual: Hero = `human` y el resto = `manual`, para reproducir la mano calle por calle.
-
+**Objetivo de rendimiento:** el programa busca funcionar lo más rápido posible, aplicando todas las optimizaciones necesarias para operar con la mínima latencia y el máximo rendimiento, al nivel de un programa en vivo o mejor.
 También por CLI:
 ```powershell
 python -m poketext read-screenshot mano.png --bb 0.5 --units currency
